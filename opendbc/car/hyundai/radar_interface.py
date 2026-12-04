@@ -364,7 +364,7 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
       if (0, self.trigger_msg) not in self.updated_messages:
         return None
 
-      rr = self._update(self.updated_messages)
+      rr = self._update(self.rcp, self.updated_messages)
       self.updated_messages.clear()
       return rr
 
@@ -413,7 +413,7 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
     if not radar_cycle_complete:
       return None
 
-    rr = self._update(self.updated_messages)
+    rr = self._update(self.rcp, self.updated_messages)
     self.updated_messages.clear()
     return rr
 
@@ -510,13 +510,13 @@ class RadarInterface(RadarInterfaceBase, RadarInterfaceExt):
           del self.pts[track_key]
     return track_count
 
-  def _update(self, updated_messages):
+  def _update(self, rcp, updated_messages):
     ret = structs.RadarData()
     ret.radarTracksAvailable = self.radar_tracks_available
 
     if self.CP_SP.flags & HyundaiFlagsSP.RADAR_LEAD_ONLY:
-      if self.use_radar_interface_ext and self.rcp is not None:
-        return self.update_ext(ret)
+      if self.use_radar_interface_ext and rcp is not None:
+        return self.update_ext(rcp, ret)
       return ret
 
     active_radar_parsers: list[HyundaiRadarParserConfig] = []
