@@ -1,5 +1,7 @@
+import math
+
 import numpy as np
-from opendbc.car import CanBusBase
+from opendbc.car import CanBusBase, structs
 from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.hyundai.hyundaican import hyundai_checksum
@@ -229,15 +231,88 @@ def create_fca_warning_light(packer, CAN, frame):
   return ret
 
 
-def create_adrv_messages(packer, CAN, frame, can_canfd_blended):
+# ADRV_0x51 on CAN_CANFD_BLENDED cars (2023 Palisade HDA2): the ADAS driving ECU (ADRV) sends the car's motion to
+# the front radar on A-CAN at 100 Hz. Under openpilot longitudinal the ADRV is muted and openpilot sends this frame;
+# an empty frame leaves the radar blind (no objects in 0x210-0x21F). Layout read from 3.1 M frames of the car's own
+# ADRV (stock cruise, 2026-12), little endian:
+#   0-1 CRC16, 2 counter, 3 drive state (0x09 forward gear, 0x08 otherwise), 4-5 s16 yaw rate 0.01 deg/s (= ESP12),
+#   6-7 s16 steering angle 0.1 deg, 8-9 u16 speed 0.01 m/s, 12-13 14-bit signed path radius in m (+-8191 straight,
+#   -8192 stopped), 16 bit 1 ACC engaged and moving (>= 0.3 m/s), 18 bits 0-6 speed in whole m/s, 28 status (0x50
+#   mostly when ACC engaged, else 0x10).
+#   The ADRV's own target (14, 15, 17, 18 bit 7 - 21 bits 0-4, 22, 24-27) is sent as "no target", as the ADRV sends
+#   it when it tracks nothing: openpilot does not replace the ADRV's target selection.
+ADRV_0x51_RADIUS_MIN = 10
+ADRV_0x51_RADIUS_STRAIGHT = 8191
+ADRV_0x51_RADIUS_STOPPED = -8192
+ADRV_0x51_ACC_MOVING_SPEED = 30  # 0.01 m/s
+ADRV_0x51_FORWARD_GEARS = (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.sport,
+                           structs.CarState.GearShifter.low, structs.CarState.GearShifter.manumatic)
+
+
+def _clip_int(x: float, lo: int, hi: int) -> int:
+  return max(lo, min(hi, int(round(x))))
+
+
+def adrv_0x51_can_canfd_blended_data(counter: int, forward_gear: bool, reverse_gear: bool, speed: float,
+                                     yaw_rate_deg: float, steer_angle_deg: float, acc_engaged: bool) -> bytes:
+  # speed in m/s (not signed), yaw rate in deg/s and steering angle in deg, both left-positive as on ESP12 / SAS11
+  yaw = _clip_int(yaw_rate_deg * 100., -0x8000, 0x7FFF)
+  steer = _clip_int(steer_angle_deg * 10., -0x8000, 0x7FFF)
+  spd = _clip_int(speed * 100., 0, 0xFFFF)
+
+  if spd == 0:
+    radius = ADRV_0x51_RADIUS_STOPPED
+  elif yaw == 0:
+    radius = ADRV_0x51_RADIUS_STRAIGHT
+  else:
+    r = (-spd if reverse_gear else spd) / 100. / math.radians(yaw / 100.)
+    radius = int(math.copysign(min(max(abs(round(r)), ADRV_0x51_RADIUS_MIN), ADRV_0x51_RADIUS_STRAIGHT), r))
+
+  dat = bytearray(32)
+  dat[2] = counter & 0xFF
+  dat[3] = 0x09 if forward_gear else 0x08
+  dat[4:6] = yaw.to_bytes(2, 'little', signed=True)
+  dat[6:8] = steer.to_bytes(2, 'little', signed=True)
+  dat[8:10] = spd.to_bytes(2, 'little')
+  dat[12:14] = (radius & 0x3FFF).to_bytes(2, 'little')
+  dat[14] = 0xFF  # no target
+  dat[15] = 0xFF  # no target
+  dat[16] = 0x02 if acc_engaged and spd >= ADRV_0x51_ACC_MOVING_SPEED else 0x00  # the ADRV clears it at a stop
+  dat[18] = 0x80 | min(spd // 100, 0x7F)  # bit 7: lowest bit of the target distance (none = all ones)
+  dat[19] = 0xFF  # target distance: none
+  dat[20] = 0x03  # target distance (bits 0-1): none; target relative speed (bits 2-7): 0
+  dat[21] = 0xE0  # target relative speed (bits 0-4): 0
+  dat[22] = 0xFF
+  dat[25] = 0x40
+  dat[26] = 0x1F
+  dat[28] = 0x50 if acc_engaged else 0x10
+
+  crc = hkg_can_fd_checksum(0x51, None, dat)
+  dat[0:2] = crc.to_bytes(2, 'little')
+  return bytes(dat)
+
+
+def create_adrv_0x51_can_canfd_blended(packer, CAN, CS, acc_engaged):
+  # the counter comes from the packer, so it runs exactly as the empty frame's did
+  counter = packer.make_can_msg("ADRV_0x51", CAN.ACAN, {})[1][2]
+  gear = CS.out.gearShifter
+  dat = adrv_0x51_can_canfd_blended_data(counter, gear in ADRV_0x51_FORWARD_GEARS, gear == structs.CarState.GearShifter.reverse,
+                                         CS.adrv_speed, CS.adrv_yaw_rate, CS.out.steeringAngleDeg, acc_engaged)
+  return 0x51, dat, CAN.ACAN
+
+
+def create_adrv_messages(packer, CAN, frame, can_canfd_blended, CS=None, acc_engaged=False):
   # messages needed to car happy after disabling
   # the ADAS Driving ECU to do longitudinal control
 
   ret = []
 
-  values = {
-  }
-  ret.append(packer.make_can_msg("ADRV_0x51", CAN.ACAN, values))
+  if can_canfd_blended and CS is not None:
+    ret.append(create_adrv_0x51_can_canfd_blended(packer, CAN, CS, acc_engaged))
+  else:
+    values = {
+    }
+    ret.append(packer.make_can_msg("ADRV_0x51", CAN.ACAN, values))
 
   #ret.extend(create_fca_warning_light(packer, CAN, frame))
 

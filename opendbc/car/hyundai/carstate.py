@@ -67,6 +67,10 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     self.cruise_info = {}
     self.dawStatus = 5
 
+    # ego data for ADRV_0x51, which openpilot sends to the front radar on CAN_CANFD_BLENDED cars under openpilot long
+    self.adrv_speed = 0.0  # m/s, mean of the rear wheels
+    self.adrv_yaw_rate = 0.0  # deg/s, ESP12, left-positive
+
     # On some cars, CLU15->CF_Clu_VehicleSpeed can oscillate faster than the dash updates. Sample at 5 Hz
     self.cluster_speed = 0
     self.cluster_speed_counter = CLUSTER_SAMPLE_RATE
@@ -152,6 +156,10 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
       ret.dawStatus = cp.vl["ALERTS_364"]["DAW_Status"]
       self.dawStatus = cp.vl["ALERTS_364"]["DAW_Status"]
+      if self.CP.openpilotLongitudinalControl:
+        # the muted ADRV took these from the same ECUs: speed matches the rear wheels, yaw rate matches ESP12
+        self.adrv_speed = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"] + cp.vl["WHL_SPD11"]["WHL_SPD_RR"]) / 2. * CV.KPH_TO_MS
+        self.adrv_yaw_rate = cp.vl["ESP12"]["YAW_RATE"]
     else:
       ret.dawStatus = 6
       self.dawStatus = 6
