@@ -41,3 +41,5 @@ class HyundaiFlagsSP(IntFlag):
   CCNC = 2 ** 11
   RADAR_LEAD_ONLY = 2 ** 12
   RADAR_FULL_RADAR = 2 ** 13
+  # fork-only (pal23sp): a high bit, clear of the flags sunnypilot adds next (CarParamsSP.flags is a UInt32)
+  STOCK_LIKE_ACC = 2 ** 30  # stock-like cruise: target from the radar + car camera, stock-like law (stock_acc/)

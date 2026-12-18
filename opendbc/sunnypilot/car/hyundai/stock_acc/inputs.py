@@ -1,0 +1,279 @@
+"""
+Inputs of the stock-like cruise.
+
+The front radar's track list (0x210-0x21F) and the car camera's object list (0x180/0x181 on the camera bus) are read
+by parsers private to this mode. They are not CarState parsers, so a radar or camera dropout cannot clear
+carState.canValid. All times are CAN timestamps (ns, the time stamp of the can packet), never step counts.
+
+The radar tracks are decoded with the functions of opendbc/car/hyundai/radar_interface.py (one implementation);
+this parser also keeps the raw fields the radar interface drops.
+"""
+import math
+from collections import deque
+from dataclasses import dataclass, replace
+
+from opendbc.can import CANParser
+from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.radar_interface import RADAR_210_21F, decode_radar_track, get_detected_radar_tracks, \
+                                                get_radar_track_motion_state, get_radar_track_state, get_track_ts_nanos, \
+                                                is_radar_track_valid
+
+CAMERA_DBC = "hyundai_camera_objects_180_181_generated"
+CAMERA_MSGS = (("CAM_OBJECTS_180", 0x180), ("CAM_OBJECTS_181", 0x181))
+CAMERA_FREQUENCY = 33
+CAMERA_SLOT_PREFIXES = ("1_", "2_")
+CAMERA_STATUS_IN_LANE = 0x2D  # only in the first slot of 0x180
+
+# Car camera field scales: a fit of logged frames against the radar (untracked/c3x_logs_2026-12-17/analysis_carcam/common.py,
+# vfit.txt). The relative speed fit is suspect (odd offset; wraps beyond about -23 m/s closing): raw values are kept too.
+CAMERA_DIST_SCALE = 0.05244
+CAMERA_DIST_OFFSET = -0.17
+CAMERA_LAT_SCALE = 0.0941  # left positive
+CAMERA_VREL_SCALE = 0.01204
+CAMERA_VREL_OFFSET = 2.304
+
+RADAR_CYCLE_HISTORY = 100
+
+
+@dataclass(frozen=True, slots=True)
+class RadarTrack:
+  slot: int  # 0-31: (address - 0x210) * 2 + slot in the frame
+  valid: bool  # measured or coasted: the rule of the radar interface
+  d_rel: float  # m
+  y_rel: float  # m
+  v_rel: float  # m/s
+  motion_state: int  # 0 unknown, 1 stationary, 2 moving, 3 stopped, 4 oncoming
+  age: int  # radar's track age count
+  state: int  # lifecycle as the radar interface reads it (STATE, or STATE_ALT mapped)
+  # raw fields the radar interface drops
+  state_raw: int
+  state_alt: int
+  track_quality: int
+  coast_age: int
+  rcs: int
+  rel_accel: float  # m/s^2
+  rel_lat_speed: float  # m/s
+  object_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class RadarFrame:
+  t_nanos: int = 0  # CAN time of the packet that completed the cycle, 0 = no complete cycle yet
+  age_s: float = math.inf  # time since then, at the latest CAN packet
+  tracks: tuple[RadarTrack, ...] = ()  # every non-empty slot received in this cycle
+  cycles: int = 0  # complete cycles seen
+
+  @property
+  def valid_tracks(self) -> tuple[RadarTrack, ...]:
+    return tuple(trk for trk in self.tracks if trk.valid)
+
+  @property
+  def n_valid(self) -> int:
+    return sum(1 for trk in self.tracks if trk.valid)
+
+
+@dataclass(frozen=True, slots=True)
+class CamObject:
+  slot: int  # 0 = 0x180 first slot, 1 = 0x180 second, 2 = 0x181 first, 3 = 0x181 second
+  t_nanos: int  # CAN time of the frame
+  status: int  # raw: 0 empty, 0x2d in-lane object (slot 0 only), 0x23 other object
+  age: int  # raw: frames, saturates at 255
+  d_rel: float  # m (fit)
+  y_rel: float  # m, left positive (fit)
+  v_rel: float  # m/s (fit, suspect)
+  long_dist_raw: int
+  lat_dist_raw: int
+  rel_speed_raw: int
+  byte_2: int  # raw, meaning unknown
+  byte_3: int  # raw, meaning unknown
+
+  @property
+  def present(self) -> bool:
+    return self.status != 0
+
+  @property
+  def in_lane(self) -> bool:
+    return self.slot == 0 and self.status == CAMERA_STATUS_IN_LANE
+
+
+@dataclass(frozen=True, slots=True)
+class CamFrame:
+  t_nanos_180: int = 0  # 0 = not received yet
+  t_nanos_181: int = 0
+  age_s: float = math.inf  # age of the older of the two frames, at the latest CAN packet
+  objects: tuple[CamObject, ...] = ()  # present objects only
+
+
+@dataclass(frozen=True, slots=True)
+class Ego:
+  v_ego: float = 0.0  # m/s
+  a_ego: float = 0.0  # m/s^2
+  yaw_rate: float = 0.0  # rad/s, left positive
+  steering_angle_deg: float = 0.0
+  gas_pressed: bool = False
+  brake_pressed: bool = False
+  standstill: bool = False
+  left_blinker: bool = False
+  right_blinker: bool = False
+
+  @staticmethod
+  def from_car_state(CS) -> 'Ego':
+    out = CS.out
+    return Ego(v_ego=float(out.vEgo), a_ego=float(out.aEgo), yaw_rate=math.radians(float(getattr(CS, "adrv_yaw_rate", 0.0))),
+               steering_angle_deg=float(out.steeringAngleDeg), gas_pressed=bool(out.gasPressed), brake_pressed=bool(out.brakePressed),
+               standstill=bool(out.standstill), left_blinker=bool(out.leftBlinker), right_blinker=bool(out.rightBlinker))
+
+
+@dataclass(frozen=True, slots=True)
+class Cruise:
+  enabled: bool = False  # openpilot engaged (CC.enabled)
+  long_active: bool = False  # CC.longActive
+  override: bool = False  # CC.cruiseControl.override (gas override)
+  set_speed: float = 0.0  # m/s (hudControl.setSpeed)
+  gap: int = 0  # 1-3, hudControl.leadDistanceBars
+  main_on: bool = False
+
+  @staticmethod
+  def from_car_control(CC, CS) -> 'Cruise':
+    return Cruise(enabled=bool(CC.enabled), long_active=bool(CC.longActive), override=bool(CC.cruiseControl.override),
+                  set_speed=float(CC.hudControl.setSpeed), gap=int(CC.hudControl.leadDistanceBars),
+                  main_on=bool(getattr(CS, "main_cruise_enabled", False)))
+
+
+class RadarTrackParser:
+  """Own CANParser on the radar's 0x210-0x21F frames; snapshots the 32 slots when a cycle completes (frame 0x21F)."""
+
+  def __init__(self, CP):
+    self.spec = RADAR_210_21F
+    detected = next((rt for rt in get_detected_radar_tracks(CP) if rt.spec is RADAR_210_21F), None)
+    self.bus = detected.bus if detected is not None else CanBus(CP).ACAN
+    self.start_addr = self.spec.start_addr
+    self.end_addr = self.spec.end_addr
+    self.msg_names = tuple(f"RADAR_TRACK_{addr:x}" for addr in self.spec.address_range)
+    self.parser = CANParser(self.spec.dbc_name, [(name, self.spec.frequency) for name in self.msg_names], self.bus)
+    self.cycle_times: deque[int] = deque(maxlen=RADAR_CYCLE_HISTORY)  # CAN time of each complete cycle
+    self.cycles = 0
+    self.frame = RadarFrame()
+
+  def update(self, batches: list) -> None:
+    # parse packet by packet: a cycle completes at the time of the packet that carries its last frame
+    prev_cycle = self.cycle_times[-1] if self.cycle_times else 0
+    completed = False
+    for t, frames in batches:
+      if self.end_addr in self.parser.update([(t, frames)]):
+        if completed:
+          prev_cycle = self.cycle_times[-1]
+        self.cycle_times.append(t)
+        self.cycles += 1
+        completed = True
+    if completed:
+      # one snapshot of the newest cycle (more than one cycle per step only after a CAN backlog, e.g. at start)
+      self._snapshot(prev_cycle)
+
+  def _snapshot(self, prev_cycle: int) -> None:
+    t_nanos = self.cycle_times[-1]
+    spec, parser = self.spec, self.parser
+    tracks = []
+    for i, name in enumerate(self.msg_names):
+      msg = parser.vl[name]
+      for j, prefix in enumerate(spec.track_prefixes):
+        ts = get_track_ts_nanos(parser, name, spec, prefix)
+        if ts == 0 or ts <= prev_cycle:
+          continue  # not received in this cycle (lost or failed its checksum)
+        state = get_radar_track_state(spec, msg, prefix)
+        if state == 0:
+          continue
+        d_rel, y_rel, v_rel = decode_radar_track(spec, msg, prefix)
+        tracks.append(RadarTrack(
+          slot=i * 2 + j, valid=is_radar_track_valid(spec, msg, prefix), d_rel=float(d_rel), y_rel=float(y_rel), v_rel=float(v_rel),
+          motion_state=get_radar_track_motion_state(spec, msg, prefix), age=int(msg[f"{prefix}AGE"]), state=state,
+          state_raw=int(msg[f"{prefix}STATE"]), state_alt=int(msg[f"{prefix}STATE_ALT"]),
+          track_quality=int(msg[f"{prefix}TRACK_QUALITY"]), coast_age=int(msg[f"{prefix}COAST_AGE"]), rcs=int(msg[f"{prefix}RCS"]),
+          rel_accel=float(msg[f"{prefix}REL_ACCEL"]), rel_lat_speed=float(msg[f"{prefix}REL_LAT_SPEED"]),
+          object_id=int(msg[f"{prefix}OBJECT_ID"]),
+        ))
+    self.frame = RadarFrame(t_nanos=t_nanos, tracks=tuple(tracks), cycles=self.cycles)
+
+
+class CameraObjectParser:
+  """Own CANParser on the car camera's object list (new DBC, HKG CAN-FD checksum and counter checked)."""
+
+  def __init__(self, CP):
+    self.bus = CanBus(CP).CAM
+    self.parser = CANParser(CAMERA_DBC, [(name, CAMERA_FREQUENCY) for name, _ in CAMERA_MSGS], self.bus)
+    self.frame = CamFrame()
+
+  def update(self, batches: list) -> None:
+    if not batches or not self.parser.update(batches):
+      return
+    parser = self.parser
+    objects = []
+    ts = []
+    for m, (name, _) in enumerate(CAMERA_MSGS):
+      t_msg = parser.ts_nanos[name]["COUNTER"]
+      ts.append(t_msg)
+      if t_msg == 0:
+        continue
+      msg = parser.vl[name]
+      for j, prefix in enumerate(CAMERA_SLOT_PREFIXES):
+        status = int(msg[f"{prefix}STATUS"])
+        if status == 0:
+          continue
+        dist_raw = int(msg[f"{prefix}LONG_DIST_RAW"])
+        lat_raw = int(msg[f"{prefix}LAT_DIST_RAW"])
+        vrel_raw = int(msg[f"{prefix}REL_SPEED_RAW"])
+        objects.append(CamObject(
+          slot=m * 2 + j, t_nanos=t_msg, status=status, age=int(msg[f"{prefix}AGE"]),
+          d_rel=dist_raw * CAMERA_DIST_SCALE + CAMERA_DIST_OFFSET, y_rel=lat_raw * CAMERA_LAT_SCALE,
+          v_rel=vrel_raw * CAMERA_VREL_SCALE + CAMERA_VREL_OFFSET, long_dist_raw=dist_raw, lat_dist_raw=lat_raw,
+          rel_speed_raw=vrel_raw, byte_2=int(msg[f"{prefix}BYTE_2"]), byte_3=int(msg[f"{prefix}BYTE_3"]),
+        ))
+    self.frame = CamFrame(t_nanos_180=ts[0], t_nanos_181=ts[1], objects=tuple(objects))
+
+
+class StockAccInputs:
+  """Splits each card step's CAN packets once into radar and camera frames and updates both parsers."""
+
+  def __init__(self, CP):
+    self.radar = RadarTrackParser(CP)
+    self.camera = CameraObjectParser(CP)
+    self.t_nanos = 0  # CAN time of the latest packet seen
+    self.radar_frame = self.radar.frame
+    self.camera_frame = self.camera.frame
+
+  def update(self, can_packets) -> None:
+    radar_bus, radar_start, radar_end = self.radar.bus, self.radar.start_addr, self.radar.end_addr
+    cam_bus = self.camera.bus
+    radar_batches = []
+    cam_batches = []
+    for t, frames in can_packets:
+      radar_frames = []
+      cam_frames = []
+      for frame in frames:
+        addr, bus = frame[0], frame[2]
+        if bus == radar_bus and radar_start <= addr <= radar_end:
+          radar_frames.append(frame)
+        elif bus == cam_bus and (addr == 0x180 or addr == 0x181):
+          cam_frames.append(frame)
+      if radar_frames:
+        radar_batches.append((t, radar_frames))
+      if cam_frames:
+        cam_batches.append((t, cam_frames))
+      if t > self.t_nanos:
+        self.t_nanos = t
+
+    if radar_batches:
+      self.radar.update(radar_batches)
+    if cam_batches:
+      self.camera.update(cam_batches)
+
+    radar = self.radar.frame
+    self.radar_frame = replace(radar, age_s=self._age_s(radar.t_nanos))
+    cam = self.camera.frame
+    oldest = min(cam.t_nanos_180, cam.t_nanos_181)
+    self.camera_frame = replace(cam, age_s=self._age_s(oldest))
+
+  def _age_s(self, t_nanos: int) -> float:
+    if t_nanos == 0:
+      return math.inf
+    return max(self.t_nanos - t_nanos, 0) * 1e-9
