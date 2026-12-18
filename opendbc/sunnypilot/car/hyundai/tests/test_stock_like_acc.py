@@ -659,50 +659,50 @@ class TestStockTargetSelector(unittest.TestCase):
     return r, out
 
   def test_carry_over_of_a_track_that_is_not_moving(self):
-    # (v2.1) a carry-over track slower than RS_VMOV over ground (here a stopped car, v_rel = -v_ego) with the ego above V_STAND
-    # takes the target only if it is in the path by itself from earlier cycles and now inside W_IN
+    # (v2.2) a carry-over track slower than RS_VMOV over ground (here a stopped car, v_rel = -v_ego) with the ego above V_STAND
+    # takes the target only from inside the path's enter window now (|off| < W_IN); no dwell time (version 2.1 also required
+    # it to be in the path by itself from earlier cycles). It inherits "was moving" and "in the path"
     ids = lambda out: [o.track_id if o.present else None for o in out]  # noqa: E731
-    # in the path by itself since cycle 5 (never moving: never taken by itself above V_STAND): carried, inherits "was moving"
+    # in the path since cycle 5 (never moving: never taken by itself above V_STAND): carried, inherits "was moving"
     r, out = self.carry_run([(2, 5, 0.6, 0.0, -20.0, 1)])
     self.assertEqual(ids(out[15:]), [1] * 5 + [2] * 20)
     self.assertTrue(r.sel.objs[2].ever_moving)
-    # a new track at the loss: not in the path by itself yet. Carried once it is (T_IN later, within RS_T), not at once
-    r, out = self.carry_run([(2, 20, 0.6, 0.0, -20.0, 1)])
-    self.assertEqual(ids(out[19:]), [1] + [None] * 5 + [2] * 15)
-    # ... started 3 cycles before the loss: not yet in the path at the loss, carried 2 cycles later
-    r, out = self.carry_run([(2, 17, 0.6, 0.0, -20.0, 1)])
-    self.assertEqual(ids(out[19:]), [1, None, None] + [2] * 18)
-    # in the path by itself, but at the loss 1.7 m beside the path (beyond W_IN, inside the leave window; within RS_DY of the
-    # lead, 1.0 m beside): not carried while there; carried when it comes back inside W_IN within RS_T
+    # a new track at the loss, and one started 3 cycles before it (not yet in the path by itself): carried at once
+    for k_from in (20, 17):
+      r, out = self.carry_run([(2, k_from, 0.6, 0.0, -20.0, 1)])
+      self.assertEqual(ids(out[19:]), [1] + [2] * 20, k_from)
+      self.assertTrue(r.sel.objs[2].in_path and r.sel.objs[2].ever_moving)
+    # at the loss 1.7 m beside the path (beyond W_IN; within RS_DY of the lead, 1.0 m beside): not carried while there;
+    # carried when it comes back inside W_IN within RS_T
     r, out = self.carry_run([(2, 5, lambda k: 1.7 if 18 <= k < 30 else 1.0, 0.0, -20.0, 1)], lead_y=1.0)
-    self.assertEqual(r.sel.objs[2].ever_moving, True)
     self.assertEqual(ids(out[19:]), [1] + [None] * 10 + [2] * 10)
     r, out = self.carry_run([(2, 5, lambda k: 1.7 if k >= 18 else 1.0, 0.0, -20.0, 1)], lead_y=1.0)
+    self.assertEqual(ids(out[19:]), [1] + [None] * 20)
+    r, out = self.carry_run([(2, 20, 1.7, 0.0, -20.0, 1)], lead_y=1.0)  # a new track there
     self.assertEqual(ids(out[19:]), [1] + [None] * 20)
     # the offset is to the path: in a left curve (1.13 deg/s, the path 0.8 m left at the loss, 40 m) a track 1.7 m left is
     # 0.9 m beside the path and is carried
     r, out = self.carry_run([(2, 5, 1.7, 0.0, -20.0, 1)], lead_y=1.2, yaw_deg=1.13)
     self.assertEqual(ids(out[19:]), [1] + [2] * 20)
-    # the rule applies only to tracks slower than RS_VMOV and above V_STAND: a new moving track (5 m/s over ground) and a new
-    # stopped track with the ego below V_STAND are carried at once (version 2)
-    r, out = self.carry_run([(2, 20, 0.6, 0.0, -15.0, 2)], vl=-15.0)
+    # the rule applies only to tracks slower than RS_VMOV and above V_STAND: beyond W_IN (1.7 m) a moving track (5 m/s over
+    # ground) and a stopped track with the ego below V_STAND are carried at once (version 2)
+    r, out = self.carry_run([(2, 20, 1.7, 0.0, -15.0, 2)], vl=-15.0, lead_y=1.0)
     self.assertEqual(ids(out[19:]), [1] + [2] * 20)
-    r, out = self.carry_run([(2, 20, 0.6, 0.0, -2.9, 1)], v=0.1 + 2.9, vl=-2.9)  # 0.1 m/s over ground, ego 3 m/s
+    r, out = self.carry_run([(2, 20, 1.7, 0.0, -2.9, 1)], v=0.1 + 2.9, vl=-2.9, lead_y=1.0)  # 0.1 m/s over ground, ego 3 m/s
     self.assertEqual(ids(out[19:]), [1] + [2] * 20)
-    r, out = self.carry_run([(2, 20, 0.6, 0.0, -14.0, 1)], v=14.0, vl=-14.0)
+    r, out = self.carry_run([(2, 20, 1.7, 0.0, -14.0, 1)], v=14.0, vl=-14.0, lead_y=1.0)
     self.assertEqual(ids(out[19:]), [1] + [2] * 20)
-    r, out = self.carry_run([(2, 20, 0.6, 0.0, -17.1, 1)], vl=-17.1)  # 2.9 m/s over ground: not moving
+    r, out = self.carry_run([(2, 20, 1.7, 0.0, -17.1, 1)], vl=-17.1, lead_y=1.0)  # 2.9 m/s over ground: not moving
     self.assertEqual(ids(out[20:21]), [None])
-    r, out = self.carry_run([(2, 20, 0.6, 0.0, -16.9, 1)], vl=-16.9)  # 3.1 m/s: moving
+    r, out = self.carry_run([(2, 20, 1.7, 0.0, -16.9, 1)], vl=-16.9, lead_y=1.0)  # 3.1 m/s: moving
     self.assertEqual(ids(out[20:21]), [2])
-    # it does not inherit "in the path": only visible where the leave window lies inside the enter window (W_OUT < W_IN, not
-    # the stock values; there an object 1.05 m beside the path enters and leaves it in turn). The inherited "in the path" also
-    # restarts the leave timer; without it the carried track leaves the path in the same cycle
+    # it inherits "in the path", which also restarts the leave timer: visible where the leave window lies inside the enter
+    # window (W_OUT < W_IN, not the stock values; there an object 1.05 m beside the path enters and leaves it in turn). In
+    # version 2.1 the carried track left the path in the same cycle
     params = dict(W_IN=2.0, W_OUT=1.0, W_D_OUT=0.0)
-    r, out = self.carry_run([(2, 5, 1.05, 0.0, -20.0, 1)], params=params, n=21)
-    self.assertEqual((r.sel.lost, out[20].present, r.sel.objs[2].in_path, r.sel.objs[2].ever_moving), (None, False, False, True))
-    r, out = self.carry_run([(2, 5, 1.05, 0.0, -15.0, 2)], params=params, vl=-15.0, n=21)  # a moving track inherits it
-    self.assertTrue(out[20].present and out[20].track_id == 2)
+    for vr in (-20.0, -15.0):  # stopped, moving
+      r, out = self.carry_run([(2, 5, 1.05, 0.0, vr, 1 if vr == -20.0 else 2)], params=params, vl=vr, n=21)
+      self.assertTrue(out[20].present and out[20].track_id == 2, vr)
 
   def test_carry_over_to_the_best_match(self):
     # (v2.1) among several carry-over tracks the smallest distance error wins, ties by the smallest lateral error, then input
@@ -1962,9 +1962,10 @@ class TestPartlySilentRadar(unittest.TestCase):
 
   def test_target_frame_lost_for_n_cycles(self):
     _, plain = self.approach(0)
-    # from 3 cycles on the parser gives the lead a new track id when its frame returns. Version 2.1 of the selector carries the
-    # target to it only once that new track is in the path by itself (a stopped car above V_STAND, rule 6): T_IN later
-    for n_lost, no_target_cycles, stale_s in ((1, 0, 0.0), (2, 0, 0.0), (3, 6, 0.0), (6, 9, 0.05), (15, 18, 0.50)):
+    # from 3 cycles on the parser gives the lead a new track id when its frame returns; the selector's carry-over (rule 6)
+    # moves the target to it in the first cycle it is back (version 2.2; version 2.1 waited T_IN and lost it at 16-19 cycles)
+    for n_lost, no_target_cycles, stale_s in ((1, 0, 0.0), (2, 0, 0.0), (3, 1, 0.0), (6, 4, 0.05), (15, 13, 0.50), (16, 14, 0.55),
+                                              (19, 17, 0.70)):
       k0, rows = self.approach(n_lost)
       self.assertGreater(rows[k0][4], 16.0)
       self.assertEqual(sum(1 for r in rows[k0:] if not r[0]) // 5, no_target_cycles, n_lost)
@@ -1984,13 +1985,6 @@ class TestPartlySilentRadar(unittest.TestCase):
         # up to 0.15 s: the same on every step as with the radar judged by its cycle age alone (before the per-frame timer)
         with mock.patch.object(RadarFrame, 'health_age_s', property(lambda f: f.age_s)):
           self.assertTrue(rows == self.approach(n_lost)[1], n_lost)
-    # known gap of version 2.1 (task 8 of 2026-12-18, open): 16-19 cycles (0.80-0.95 s). The new track is not in the path by
-    # itself before the carry-over window (RS_T) closes, the stopped lead is not taken again above V_STAND, and the loss is too
-    # short for the input fault: no target to the end (in this ideal car the ego does not stop)
-    for n_lost in (16, 19):
-      k0, rows = self.approach(n_lost)
-      self.assertFalse(any(r[0] for r in rows[k0 + 10:]), n_lost)  # (two cycles carried by the parser)
-      self.assertFalse(any(r[2] for r in rows), n_lost)
     # 21 cycles (1.05 s): an input fault 1.0 s after the last valid arrival (in the car openpilot disengages with an alert)
     k0, rows = self.approach(21)
     fault = [k for k, r in enumerate(rows) if r[2]]

@@ -2,7 +2,7 @@
 Target selection of the stock-like cruise: which radar track the car follows.
 
 StockTargetSelector is the target choice of the Palisade's own adaptive cruise (the "ADRV" unit), identified from logs:
-a port of the reference model untracked/c3x_logs_2026-12-17/stockacc_target/stock_target.py, version 2.1 of 2026-12-18
+a port of the reference model untracked/c3x_logs_2026-12-17/stockacc_target/stock_target.py, version 2.2 of 2026-12-18
 (class StockTarget, report.txt in that folder) with the same arithmetic in the same order. On held-out stock-cruise routes
 the reference has the same target as the car's unit in 98.2-98.6 % of the engaged radar cycles. The mode calls it once per
 complete radar cycle (about 20 Hz), engaged or not, as the unit runs; the target is held between cycles.
@@ -53,7 +53,7 @@ class TargetSelector(ABC):
     """Clear internal state (optional)."""
 
 
-# The parameter block of the reference (stock_target.py P, version 2.1), with its comments.
+# The parameter block of the reference (stock_target.py P, version 2.2), with its comments.
 # Parameter sources: coordinate-descent fit on each half of the 52 stock-cruise routes. Each comment gives the two halves'
 # values; where they differ, the value here lies between them. The version-2 parameters (D_ARC to RS_BORN) were chosen on
 # each half with the study's candidate model (cand.py).
@@ -82,7 +82,7 @@ STOCK_TARGET_PARAMS = dict(
                     # routes; 1.0 covers the second track of the 12-17 queue event (it started 0.4 s before the loss)
   # (v2.1) 12-18, after the third code review
   RS_VMOV=3.0,      # m/s, a carry-over track slower than this (absolute speed) is "not moving": above V_STAND it may take the target
-                    # only if it is in the path by itself and inside the enter window W_IN (it does not inherit "in the path")
+                    # only from inside the enter window W_IN (v2.2: no dwell time; it inherits "in the path" like a moving track)
 )
 
 MOTION_STATIONARY = 1
@@ -124,10 +124,11 @@ class StockTargetSelector(TargetSelector):
        such a track: no target. (The radar sometimes replaces a track by a second track on the same car; the second one is
        often classed stationary, and without this rule a slow queue car is dropped until the ego is below V_STAND.)
        (v2.1) Among several such tracks the one with the smallest distance error wins (ties: smallest lateral error, then
-       input order). A track with absolute speed below RS_VMOV qualifies above V_STAND only if it is already in the path by
-       itself (rule 2) and now inside the enter window (|off| < W_IN); it inherits "was moving" but not "in the path". This
-       stops a hand-over to a parked car beside the path; a stopped car in the lane (the 12-17 queue: off 0.46 m at the
-       hand-over) is still taken over.
+       input order). (v2.2) A track with absolute speed below RS_VMOV qualifies above V_STAND only if it is inside the enter
+       window now (|off| < W_IN); it then inherits "was moving" and "in the path" like any carry-over track (version 2.1 also
+       required it to be in the path by itself from earlier cycles, which delayed or lost a stopped lead whose track came back
+       under a new id). This stops a hand-over to a parked car beside the path; a stopped car in the lane (the 12-17 queue:
+       off 0.46 m) is still taken over.
   Inputs: the valid radar tracks (STATE 3 or 4) in slot order, the car camera's present objects with their slot status,
   the ego speed and the yaw rate in deg/s (ESP12, left positive)."""
 
@@ -176,7 +177,6 @@ class StockTargetSelector(TargetSelector):
       if o is not None and self.last_seen is not None:  # true only in the first cycle without the track
         self.lost = (self.last_seen[0], self.last_seen[1], self.last_seen[2], self.last_seen[3], o.ever_moving)
     carry = None
-    carry_path = True
     if self.lost is not None:
       tl, dl, yl, vl, _ = self.lost
       best_err = None
@@ -189,19 +189,16 @@ class StockTargetSelector(TargetSelector):
         err_y = abs(trk.y_rel - yl)
         if not (err_d < p['RS_DD'] and err_y < p['RS_DY'] and abs(trk.v_rel - vl) < p['RS_DV']):
           continue
-        # (v2.1) a track that is not moving (absolute speed below RS_VMOV) takes the target above V_STAND only if it is in the
-        # path by itself (rule 2, from earlier cycles) and now inside the enter window; it then does not inherit "in the path"
-        inherit = True
+        # (v2.2) a track that is not moving (absolute speed below RS_VMOV) takes the target above V_STAND only if it is inside
+        # the path's enter window now (|off| < W_IN); like a moving track it then inherits "in the path" and "was moving"
         if abs(v_ego + trk.v_rel) < p['RS_VMOV'] and v_ego > p['V_STAND']:
           dc = min(trk.d_rel, p['D_ARC'])
-          if abs(trk.y_rel - curv * dc * dc / 2) >= p['W_IN'] or o is None or not o.in_path:
+          if abs(trk.y_rel - curv * dc * dc / 2) >= p['W_IN']:
             continue
-          inherit = False
         # (v2.1) the best match: smallest distance error, then smallest lateral error, then the first in input order
         if best_err is None or (err_d, err_y) < best_err:
           best_err = (err_d, err_y)
           carry = i
-          carry_path = inherit
 
     best = None
     for trk in tracks:
@@ -212,9 +209,8 @@ class StockTargetSelector(TargetSelector):
         o = self.objs[i] = _Obj(t)
       if i == carry:
         o.ever_moving = o.ever_moving or self.lost[4]
-        if carry_path:
-          o.in_path = True
-          o.t_out = 0.0
+        o.in_path = True
+        o.t_out = 0.0
         self.target = i
         self.lost = None
       if trk.motion_state == MOTION_MOVING:
