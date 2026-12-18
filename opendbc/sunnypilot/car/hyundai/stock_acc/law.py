@@ -1,17 +1,301 @@
 """
-Control law of the stock-like cruise: the cruise frame's acceleration request for a target.
+Control law of the stock-like cruise: the cruise frame's acceleration request, jerk limits, comfort bands, stop request,
+target status and reference distance, as the car's own cruise unit (the ADRV) computes them.
 
-The real law (identified from logs) replaces PlaceholderLaw. It is called at 50 Hz, the rate of the cruise frames.
+StockAccel is a line-by-line port of the reference model of the stock-cruise control-law study
+(untracked/c3x_logs_2026-12-17/stockacc_accel/stock_accel.py, class StockAccel, identified from 52 stock-cruise routes; the
+design and the scores are in report.txt there). Same arithmetic in the same order, in plain Python (no numpy in the 50 Hz path):
+  - _interp is numpy.interp for one value (same search, same formula, same end values);
+  - _hat finds the cell with bisect_left, as numpy.searchsorted does;
+  - the reference rounds aReqRaw and aReqValue with round(x, 2). When x came out of numpy arithmetic (a numpy scalar), numpy
+    rounds as rint(x * 100) / 100, which differs from Python's round in rare ties. The port keeps track of that ("_np" flags) and
+    rounds each value the way the reference does (on the study's 2.6 million frames no tie occurred).
+The parity test (tests/test_stock_like_acc_law.py, TestLawParity) checks every output field on recorded inputs.
+
+The law, in short (the reference's own summary):
+  1. Speed control: the cluster-speed error to the set speed, in steps of 0.5 mph, times a fixed gain per step
+     (+0.07 m/s^2 per step below the set speed, -0.08 per step above it), capped by an acceleration limit that falls with speed.
+  2. Distance control (only with a target): a lookup table of (gap error / speed, relative speed, speed) plus a lead-acceleration
+     term and an ego-acceleration term; gap error = distance - reference distance of the gap policy (gap_policy()).
+     Below it, a kinematic floor -K_KIN * closing^2 / (2 (d - S_KIN)) that only matters beyond the measured range.
+  3. aReqRaw = min(speed control, distance control), bounded to [A_MIN(v), A_MAX(v)]; the target counts as "followed" (status 2)
+     while the distance control is the lower one.
+  4. aReqValue moves toward aReqRaw at JerkUpperLimit (up) and JerkLowerLimit (down); both limits are scheduled on speed and on
+     the sign / depth of aReqRaw.
+  5. Stop and go: StopReq when the car is nearly stopped behind a target and the law asks to brake; aReqRaw = aReqValue = 0 while
+     held; release when the law asks to move off (the lead pulls away) or on gas.
+
+StockLikeLaw adapts StockAccel to the mode (AccLaw interface): it runs once per sent cruise frame (50 Hz), engaged or not.
 """
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
-from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalState
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
+from opendbc.sunnypilot.car.hyundai.stock_acc.law_fit import FIT
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target
 
+# ===================== PARAMETERS (the reference's block) =====================
+DT = 0.02                       # 50 Hz, the period of the ADRV's 0x420 frames
+MPH = 0.44704
+
+# --- speed control (no target, or target farther than the speed control wants): measured in speed_law section of report.txt
+SPEED_STEP_MPH = 0.5            # the unit's speed error is counted in steps of 0.5 mph of the cluster speed (CLU11 Vanz)
+K_POS_STEP = 0.07               # m/s^2 per step below the set speed (profile A, 62 % of engaged time); profile B: 0.0625 below
+K_POS_STEP_B = (0.0625, 0.055)  #   55 mph and 0.055 above (a hidden per-engagement state of the unit, not on the bus)
+K_NEG_STEP = 0.08               # m/s^2 per step above the set speed (all routes)
+SPEED_NEG_MIN = -0.70           # the speed control never asks below -0.70 (overspeed, no target)
+
+# fitted tables: law_fit.py (FIT)
+
+# --- gap policy scale per level (1.0 = the stock unit; the adjustable following time goes here later)
+GAP_SCALE = {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0}
+
+# --- kinematic floor of the distance control (extrapolation beyond the data; see report.txt, limits)
+K_KIN = 1.3                     # the stock request was at least 1.3-1.6 x the constant deceleration needed (p10) at need 0.3-1.8
+S_KIN = 4.0                     # m, standstill margin of that need
+# --- braking floor
+A_FLOOR_V = (0.0, 12.0, 20.0, 40.0)    # the unit's deepest aReqRaw in 9.5 h: -4.30 at 11.6 m/s; below -3.5 only 3.5 s in 12 runs, all at
+A_FLOOR = (-4.3, -4.3, -3.55, -3.55)    #   6-12 m/s. Above 12 m/s nothing below -3.5 was seen: the -3.55 there is NOT measured
+A_FLOOR_PANDA = -3.5            # the safety limit of the car code; set to None to see the unit's own floor
+# --- stop and go (stop_go section of report.txt)
+V_STOPREQ = 0.85                # m/s: StopReq is set below this speed when the law asks to brake (onsets at 0.46-0.83 m/s)
+RESTART_A = 0.05                # m/s^2: the hold ends when the law asks for more than this (lead pulled away)
+# --- inputs
+TARGET_JUMP = 3.0               # m: a distance jump against rel*dt larger than this is a new target (resets the lead filter)
+AL_WINDOW = 25                  # frames (0.5 s): lead acceleration = slope of the lead speed over this window
+AXF_TAU = 0.3                   # s: low-pass of the ego acceleration
+# ===============================================================================
+
+NO_TARGET_REF = 204.6  # m, the reference distance the unit sends without a target (0x421 ObjDist_Ref)
+
+
+def _prep(fit):
+  """tables as float lists (the reference: numpy arrays); G as nested lists [ix][ir][iv]"""
+  def conv(v):
+    return [conv(x) for x in v] if isinstance(v, list) else float(v)
+  return {k: (conv(v) if isinstance(v, list) else v) for k, v in fit.items()}
+
+
+_FIT = _prep(FIT)
+
+
+def _interp(x, xp, fp):
+  """numpy.interp(x, xp, fp) for one x, to the last bit (numpy/_core/src/multiarray/compiled_base.c, arr_interp)"""
+  if x != x:
+    return x
+  if x < xp[0]:
+    return fp[0]
+  if x > xp[-1] or x == xp[-1]:
+    return fp[-1]
+  j = bisect_right(xp, x) - 1  # xp[j] <= x < xp[j + 1]
+  if xp[j] == x:
+    return fp[j]
+  slope = (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j])
+  r = slope * (x - xp[j]) + fp[j]
+  if r != r:
+    r = slope * (x - xp[j + 1]) + fp[j + 1]
+    if r != r and fp[j] == fp[j + 1]:
+      r = fp[j]
+  return r
+
+
+def _hat(x, kn):
+  """index and weight of x in the knot list kn (clamped)"""
+  x = min(max(x, kn[0]), kn[-1])
+  j = bisect_left(kn, x) - 1
+  j = min(max(j, 0), len(kn) - 2)
+  return j, (x - kn[j]) / (kn[j + 1] - kn[j])
+
+
+# min / max of two values that also return the "numpy scalar" flag of the value chosen (Python's min keeps the first value
+# unless the second is smaller, max unless the second is larger)
+def _min(a, a_np, b, b_np):
+  return (b, b_np) if b < a else (a, a_np)
+
+
+def _max(a, a_np, b, b_np):
+  return (b, b_np) if b > a else (a, a_np)
+
+
+def _round2(x, x_np):
+  """round(x, 2) of the reference: numpy's rounding for a numpy scalar, Python's otherwise"""
+  return round(x * 100.0) / 100.0 if x_np else round(x, 2)
+
+
+def gap_policy(v, level, profile3='rise', fit=None):
+  """reference (desired) distance in m for speed v (m/s) and gap level 1-4, as the unit sends it in 0x421 ObjDist_Ref.
+  Level 3 has two profiles: 'flat' (about 1.98 s at every speed) while level 3 is still the level the car started with, and
+  'rise' (1.6 s in town rising to 2.16 s at 28 m/s) once the driver has changed the gap level in this drive (StockAccel tracks it).
+  GAP_SCALE multiplies the speed-dependent part."""
+  f = fit or _FIT
+  key = 'ref%d' % level if level != 3 else ('ref3' if profile3 == 'rise' else 'ref3flat')
+  kn = f['ref_v']
+  tab = f[key]
+  s0 = tab[0]
+  ref = _interp(v, kn, tab)
+  return s0 + GAP_SCALE.get(level, 1.0) * (ref - s0)
+
+
+def _speed_law(vclu_mph, vset_mph, v, profile, f):
+  e = vset_mph - vclu_mph
+  if e > 0:
+    n = float(math.ceil(e / SPEED_STEP_MPH - 1e-9))
+    k = K_POS_STEP if profile == 'A' else (K_POS_STEP_B[0] if vset_mph < 55 else K_POS_STEP_B[1])
+    return _min(k * n, True, _interp(v, f['amax_v'], f['amax']), False)
+  n = float(math.floor(-e / SPEED_STEP_MPH + 1e-9))
+  return _max(-K_NEG_STEP * n, True, SPEED_NEG_MIN, False)
+
+
+def speed_law(vclu_mph, vset_mph, v, profile='A', fit=None):
+  """speed control: cluster-speed error to the set speed counted in 0.5 mph steps"""
+  return _speed_law(vclu_mph, vset_mph, v, profile, fit or _FIT)[0]
+
+
+def _distance_law(d, rel, v, ref, al, axf, f):
+  x = (d - ref) / max(v, 5.0)
+  kx, kr, kv = f['g_x'], f['g_r'], f['g_v']
+  G = f['G']                               # nested lists [ix][ir][iv]
+  jx, wx = _hat(x, kx)
+  jr, wr = _hat(rel, kr)
+  jv, wv = _hat(v, kv)
+  a = 0.0
+  for dx, fx in ((0, 1 - wx), (1, wx)):
+    for dr, fr in ((0, 1 - wr), (1, wr)):
+      for dv, fv in ((0, 1 - wv), (1, wv)):
+        w = fx * fr * fv
+        if w:
+          a += w * G[jx + dx][jr + dr][jv + dv]
+  a += _interp(al, f['a_al'], f['A_al']) + f['c_axf'] * axf
+  a_np = True  # the reference's table entries are numpy scalars
+  c = max(-rel, 0.0)
+  if c > 0:
+    a, a_np = _min(a, a_np, -K_KIN * c * c / (2.0 * max(d - S_KIN, 0.5)), False)
+  return a, a_np
+
+
+def distance_law(d, rel, v, ref, al, axf, fit=None):
+  """distance control: table G(x = gap error / max(v, 5), rel, v) + A(lead accel) + c * filtered ego accel, then the kinematic floor"""
+  return _distance_law(d, rel, v, ref, al, axf, fit or _FIT)[0]
+
+
+class StockAccel:
+  """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
+
+  def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True):
+    """create once per drive (ignition cycle): the level-3 profile depends on whether the gap level was changed in this drive.
+    gap3_profile: 'auto' (that rule), or 'rise' / 'flat' to force one."""
+    self.f = _prep(fit) if fit else _FIT
+    self.speed_profile = speed_profile
+    self.gap3_profile = gap3_profile
+    self.panda_floor = panda_floor
+    self.gap_changed = False                  # the driver changed the gap level in this drive (kept over reset())
+    self.prev_gap = 0
+    self.reset()
+
+  def reset(self):
+    self.areq = 0.0
+    self.areq_np = False
+    self.last_sign = 0
+    self.axf = 0.0
+    self.vl_hist = []
+    self.prev_d = None
+    self.prev_rel = 0.0
+    self.stopreq = False
+    self.engaged_prev = False
+
+  # ---- schedules of the jerk limits and comfort bands (fitted tables, speed in m/s)
+  def _jerks(self, raw, v, followed):
+    f = self.f
+    if raw >= 0:
+      ju = _interp(v, f['jk_v'], f['ju_pos_f'] if followed else f['ju_pos_n'])
+    else:
+      ju = _interp(v, f['jk_v'], f['ju_neg'])
+    if raw > 0:
+      jl = _interp(v, f['jk_v'], f['jl_pos'])
+    else:
+      jl = _interp(raw, f['jl_neg_raw'], f['jl_neg'])
+    return round(ju, 1), round(jl, 1)
+
+  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False):
+    """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
+    vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target;
+    gas: driver presses the accelerator; brake: driver brakes."""
+    f = self.f
+    self.axf += (ax - self.axf) * (DT / AXF_TAU)
+    # lead acceleration: slope of the lead speed over the last AL_WINDOW frames of the same target
+    if target:
+      if self.prev_d is None or abs(d - self.prev_d - rel * DT) > TARGET_JUMP:
+        self.vl_hist = []
+      self.vl_hist.append(v + rel)
+      if len(self.vl_hist) > AL_WINDOW + 1:
+        self.vl_hist.pop(0)
+      self.prev_d = d
+    else:
+      self.vl_hist = []
+      self.prev_d = None
+    al = (self.vl_hist[-1] - self.vl_hist[0]) / (DT * AL_WINDOW) if len(self.vl_hist) == AL_WINDOW + 1 else 0.0
+
+    if gap_level and self.prev_gap and gap_level != self.prev_gap:
+      self.gap_changed = True
+    if gap_level:
+      self.prev_gap = gap_level
+    p3 = self.gap3_profile if self.gap3_profile != 'auto' else ('rise' if self.gap_changed else 'flat')
+    ref = gap_policy(v, gap_level, p3, f) if target else NO_TARGET_REF
+    a_s, s_np = _speed_law(vclu_mph, vset_mph, v, self.speed_profile, f)
+    a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f) if target else (9.9, False)
+    followed = target and a_d < a_s
+    raw, raw_np = _min(a_s, s_np, a_d, d_np)
+    floor = _interp(v, A_FLOOR_V, A_FLOOR)
+    if self.panda_floor and A_FLOOR_PANDA is not None:
+      floor = max(floor, A_FLOOR_PANDA)
+    raw, raw_np = _max(raw, raw_np, floor, False)
+    raw, raw_np = _min(raw, raw_np, _interp(v, f['amax_v'], f['amax']), False)
+
+    out = dict(status=(2 if followed else 1) if target else 0, ref=ref, a_speed=a_s, a_dist=a_d, al=al)
+    if not engaged:
+      self.areq = 0.0
+      self.areq_np = False
+      self.stopreq = False
+      out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
+                 ComfortBandLower=0.0, stopreq=0)
+      self.engaged_prev = False
+      return out
+    if not self.engaged_prev:
+      self.areq = 0.0
+      self.areq_np = False  # the unit starts its ramp from 0 at engagement
+    self.engaged_prev = True
+
+    # stop and go
+    if self.stopreq:
+      if raw > RESTART_A or gas:
+        self.stopreq = False
+    elif target and v < V_STOPREQ and raw < 0 and d < 8.0:
+      self.stopreq = True
+    if self.stopreq:
+      raw = 0.0
+      raw_np = False
+
+    ju, jl = self._jerks(raw, v, followed)
+    if gas:
+      self.areq = 0.0
+      self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
+    elif raw > self.areq:
+      self.areq, self.areq_np = _min(raw, raw_np, self.areq + ju * DT, self.areq_np)
+    else:
+      self.areq, self.areq_np = _max(raw, raw_np, self.areq - jl * DT, self.areq_np)
+    if self.stopreq:
+      self.areq = 0.0
+      self.areq_np = False
+    cbl = _interp(v, f['jk_v'], f['cbl_f']) if followed else 0.0
+    out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
+               ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(self.stopreq))
+    return out
+
+
+# ===================== the mode's interface =====================
 
 @dataclass(frozen=True, slots=True)
 class AccOutput:
@@ -22,29 +306,71 @@ class AccOutput:
   comfort_upper: float = 0.0  # m/s^2 (ComfortBandUpper)
   comfort_lower: float = 0.0  # m/s^2 (ComfortBandLower)
   stop_req: bool = False  # StopReq
+  status: int = 0  # target status (SCC14 ObjStatus): 0 no target, 1 target seen, 2 target followed
+  ref_distance: float = NO_TARGET_REF  # m, the reference distance of the gap policy (SCC12 ACC_ObjDist_Ref)
 
   def finite(self) -> bool:
     return all(math.isfinite(v) for v in (self.a_req_raw, self.a_req_value, self.jerk_upper, self.jerk_lower,
-                                          self.comfort_upper, self.comfort_lower))
+                                          self.comfort_upper, self.comfort_lower, self.ref_distance))
 
 
 class AccLaw(ABC):
   @abstractmethod
   def update(self, t: float, target: Target, ego: Ego, cruise: Cruise) -> AccOutput:
-    """t: CAN time in s. Called at 50 Hz."""
+    """t: CAN time in s. Called once per sent cruise frame (50 Hz), engaged or not."""
 
   def reset(self) -> None:
-    """Clear the ramp state. Called whenever the request is forced to zero (not longActive, or gas pressed)."""
+    """Clear the ramp state. Called whenever the shaping step forced the request to zero (not longActive, or gas pressed)."""
 
 
-class PlaceholderLaw(AccLaw):
-  """Behaviour-neutral stand-in: returns today's values (the tuning state of the car controller)."""
+# the output while the main switch is off (the unit's frames then: no request, no target, JerkLowerLimit 1.0)
+MAIN_OFF_OUTPUT = AccOutput(a_req_raw=0.0, a_req_value=0.0, jerk_upper=FIT['ju_off'], jerk_lower=1.0, comfort_upper=0.0,
+                            comfort_lower=0.0, stop_req=False, status=0, ref_distance=NO_TARGET_REF)
 
-  def __init__(self, reference: Callable[[], LongitudinalState]):
-    self.reference = reference
+
+class StockLikeLaw(AccLaw):
+  """StockAccel on the mode's inputs. Create one per card start: the level-3 profile follows the gap-level changes of the drive.
+
+  Inputs, as the study read them (bus 1 of the blended Palisade; CarState fields from carstate.py, see Ego / Cruise):
+    engaged   Cruise.enabled: openpilot engaged with its longitudinal control, = ACCMode 1 or 2 of the sent SCC12 (2 = gas
+              override), as the study's engaged = ACCMode > 0; the gas override itself is the gas input
+    v         Ego.v_wheels_rear: mean of WHL_SPD11 WHL_SPD_RL / RR (km/h, 0.03125) / 3.6
+    vclu_mph  Ego.v_cluster_mph: CLU11 CF_Clu_Vanz (0.5) + CF_Clu_VanzDecimal (0.125), mph
+    ax        Ego.a_long_esp: ESP12 LONG_ACCEL (0.01, -10.23), m/s^2
+    vset_mph  Cruise.set_speed_mph: the VSetDis value the car controller sends (integer, in the cluster's unit), in mph
+    gap_level Cruise.gap: hudControl.leadDistanceBars (the TauGapSet the car controller sends)
+    gas       Ego.gas_pressed: carState.gasPressed = EMS16 CF_Ems_AclAct on this car
+    brake     Ego.driver_braking: TCS13 DriverBraking (the reference does not use it)
+    target    the target of the mode (present, distance, relative speed)
+  The study's driving of the model: while the main switch is off the model is not updated (reset once if it was engaged);
+  the frame then carries MAIN_OFF_OUTPUT."""
+
+  def __init__(self, params: StockAccParams = DEFAULT_PARAMS, fit=None):
+    self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile)
+    self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
 
   def update(self, t: float, target: Target, ego: Ego, cruise: Cruise) -> AccOutput:
-    tuning = self.reference()
-    return AccOutput(a_req_raw=tuning.desired_accel, a_req_value=tuning.actual_accel, jerk_upper=tuning.jerk_upper,
-                     jerk_lower=tuning.jerk_lower, comfort_upper=tuning.comfort_band_upper,
-                     comfort_lower=tuning.comfort_band_lower, stop_req=bool(tuning.stopping))
+    m = self.model
+    gap = cruise.gap
+    if not cruise.main_on or not 1 <= gap <= 4:
+      if cruise.main_on and cruise.enabled:
+        raise ValueError(f"gap level out of range: {gap}")
+      if m.engaged_prev:
+        m.reset()
+      self.last = None
+      return MAIN_OFF_OUTPUT
+    o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
+                 vset_mph=cruise.set_speed_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
+                 gas=ego.gas_pressed, brake=ego.driver_braking)
+    self.last = o
+    return AccOutput(a_req_raw=o['aReqRaw'], a_req_value=o['aReqValue'], jerk_upper=o['JerkUpperLimit'], jerk_lower=o['JerkLowerLimit'],
+                     comfort_upper=o['ComfortBandUpper'], comfort_lower=o['ComfortBandLower'], stop_req=bool(o['stopreq']),
+                     status=o['status'], ref_distance=o['ref'])
+
+  def reset(self) -> None:
+    # the ramp only: the model's filters and the gap-change memory stay (the reference zeroes the ramp itself on gas and when
+    # not engaged; this covers the frames where openpilot is engaged but its longitudinal control is not active)
+    m = self.model
+    m.areq = 0.0
+    m.areq_np = False
+    m.stopreq = False

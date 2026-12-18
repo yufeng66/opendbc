@@ -1,0 +1,368 @@
+"""
+Tests of the stock-like cruise law (opendbc/sunnypilot/car/hyundai/stock_acc/law.py): the branches of the port, the adapter
+to the mode, and the parity with the reference model on recorded inputs.
+"""
+import math
+import os
+import random
+import unittest
+
+import numpy as np
+
+from opendbc.sunnypilot.car.hyundai.stock_acc import law as L
+from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import FIT, MAIN_OFF_OUTPUT, AccOutput, StockAccel, StockLikeLaw, distance_law, \
+                                                         gap_policy, speed_law
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import StockAccParams
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "data", "stock_law_parity.npz")
+MPH = 0.44704
+
+
+def run(m, n, **kw):
+  """n frames of StockAccel.update with the same inputs; returns the outputs"""
+  args = dict(engaged=True, v=20.0, vclu_mph=20.0 / MPH, ax=0.0, vset_mph=20.0 / MPH, gap_level=2, target=False, d=0.0, rel=0.0)
+  args.update(kw)
+  return [m.update(**args) for _ in range(n)]
+
+
+class TestNumpyEquivalents(unittest.TestCase):
+  def test_interp_is_numpy_interp(self):
+    rng = random.Random(4)
+    tables = [(FIT["amax_v"], FIT["amax"]), (FIT["jl_neg_raw"], FIT["jl_neg"]), (FIT["ref_v"], FIT["ref3"]), (L.A_FLOOR_V, L.A_FLOOR),
+              (FIT["a_al"], FIT["A_al"])]
+    for xp, fp in tables:
+      xp_f, fp_f = [float(x) for x in xp], [float(x) for x in fp]
+      xs = [rng.uniform(xp_f[0] - 3, xp_f[-1] + 3) for _ in range(3000)] + xp_f + [xp_f[0] - 1e-12, xp_f[-1] + 1e-12]
+      for x in xs:
+        self.assertEqual(L._interp(x, xp_f, fp_f), float(np.interp(x, xp, fp)), (x, xp))
+    self.assertTrue(math.isnan(L._interp(math.nan, [0.0, 1.0], [0.0, 1.0])))
+
+  def test_hat_is_searchsorted(self):
+    rng = random.Random(5)
+    for kn in (FIT["g_x"], FIT["g_r"], FIT["g_v"]):
+      kn_f = [float(x) for x in kn]
+      for x in [rng.uniform(kn_f[0] - 2, kn_f[-1] + 2) for _ in range(2000)] + kn_f:
+        xc = min(max(x, kn_f[0]), kn_f[-1])
+        j = min(max(int(np.searchsorted(np.asarray(kn, float), xc)) - 1, 0), len(kn) - 2)
+        self.assertEqual(L._hat(x, kn_f), (j, (xc - kn_f[j]) / (kn_f[j + 1] - kn_f[j])))
+
+  def test_round_like_numpy_for_numpy_values(self):
+    self.assertEqual(L._round2(0.165, True), float(round(np.float64(0.165), 2)))  # 0.16 (numpy) ...
+    self.assertEqual(L._round2(0.165, False), round(0.165, 2))  # ... 0.17 (Python)
+    self.assertNotEqual(L._round2(0.165, True), L._round2(0.165, False))
+    rng = random.Random(6)
+    for _ in range(20000):
+      x = rng.randint(-40000, 40000) / 10000.0 + rng.choice((0.0, 0.005, -0.005))
+      self.assertEqual(L._round2(x, True), float(round(np.float64(x), 2)))
+
+
+class TestLawBranches(unittest.TestCase):
+  def test_parameter_block(self):
+    self.assertEqual((L.DT, L.SPEED_STEP_MPH, L.K_POS_STEP, L.K_POS_STEP_B, L.K_NEG_STEP, L.SPEED_NEG_MIN),
+                     (0.02, 0.5, 0.07, (0.0625, 0.055), 0.08, -0.70))
+    self.assertEqual((L.K_KIN, L.S_KIN, L.A_FLOOR_V, L.A_FLOOR, L.A_FLOOR_PANDA), (1.3, 4.0, (0.0, 12.0, 20.0, 40.0),
+                                                                                    (-4.3, -4.3, -3.55, -3.55), -3.5))
+    self.assertEqual((L.V_STOPREQ, L.RESTART_A, L.TARGET_JUMP, L.AL_WINDOW, L.AXF_TAU), (0.85, 0.05, 3.0, 25, 0.3))
+    self.assertEqual(L.GAP_SCALE, {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0})
+    self.assertEqual((len(FIT["G"]), len(FIT["G"][0]), len(FIT["G"][0][0])), (len(FIT["g_x"]), len(FIT["g_r"]), len(FIT["g_v"])))
+
+  def test_speed_law_below_and_above_the_set_speed(self):
+    v = 27.0
+    # 0.5 mph steps: a started step counts below the set speed, only full steps above it
+    self.assertAlmostEqual(speed_law(60.0, 65.0, v), 0.70)
+    self.assertAlmostEqual(speed_law(64.625, 65.0, v), 0.07)
+    self.assertAlmostEqual(speed_law(64.5, 65.0, v), 0.07)
+    self.assertAlmostEqual(speed_law(64.375, 65.0, v), 0.14)
+    self.assertEqual(speed_law(65.0, 65.0, v), 0.0)
+    self.assertEqual(speed_law(65.375, 65.0, v), 0.0)
+    self.assertAlmostEqual(speed_law(65.5, 65.0, v), -0.08)
+    self.assertAlmostEqual(speed_law(66.0, 65.0, v), -0.16)
+    self.assertEqual(speed_law(80.0, 65.0, v), -0.70)  # never below SPEED_NEG_MIN
+    # profile B
+    self.assertAlmostEqual(speed_law(48.0, 50.0, v, profile='B'), 4 * 0.0625)
+    self.assertAlmostEqual(speed_law(68.0, 70.0, v, profile='B'), 4 * 0.055)
+
+  def test_speed_law_cap(self):
+    # far below the set speed: capped by amax(v)
+    for v in (5.0, 13.4, 25.0, 39.0):
+      self.assertEqual(speed_law(10.0, 80.0, v), float(np.interp(v, FIT["amax_v"], FIT["amax"])))
+    self.assertAlmostEqual(speed_law(10.0, 80.0, 13.4), 1.72 + 0.7 * (1.9 - 1.72))
+
+  def test_distance_law_at_table_points(self):
+    # on the knots, with no lead acceleration, no ego acceleration and no closing speed: exactly the table value
+    for ix, ir, iv in ((7, 7, 4), (5, 9, 2), (9, 8, 7), (11, 12, 8), (6, 7, 2)):
+      v, rel, x = FIT["g_v"][iv], FIT["g_r"][ir], FIT["g_x"][ix]
+      ref = 30.0
+      a = distance_law(ref + x * max(v, 5.0), rel, v, ref, 0.0, 0.0)
+      self.assertAlmostEqual(a, FIT["G"][ix][ir][iv], places=9, msg=(ix, ir, iv))
+    # halfway between two speed knots: the mean
+    v = (FIT["g_v"][4] + FIT["g_v"][5]) / 2
+    a = distance_law(30.0 + 0.3 * v, 0.0, v, 30.0, 0.0, 0.0)
+    self.assertAlmostEqual(a, (FIT["G"][7][7][4] + FIT["G"][7][7][5]) / 2, places=9)
+    # the ego-acceleration term
+    self.assertAlmostEqual(distance_law(35.4, 0.0, 18.0, 30.0, 0.0, 1.0) - distance_law(35.4, 0.0, 18.0, 30.0, 0.0, 0.0), FIT["c_axf"])
+
+  def test_kinematic_floor(self):
+    # closing at 10 m/s, 10 m away: -1.3 * 100 / (2 * (10 - 4)), far below the table
+    self.assertEqual(distance_law(10.0, -10.0, 30.0, 40.0, 0.0, 0.0), -1.3 * 10.0 * 10.0 / (2.0 * 6.0))
+    # margin floor 0.5 m
+    self.assertEqual(distance_law(3.0, -2.0, 10.0, 10.0, 0.0, 0.0), -1.3 * 2.0 * 2.0 / (2.0 * 0.5))
+    # no closing speed: no floor
+    self.assertGreater(distance_law(10.0, 0.0, 30.0, 40.0, 0.0, 0.0), -4.0)
+
+  def test_lead_acceleration_and_its_reset_on_a_target_jump(self):
+    m = StockAccel()
+    out = []
+    d, rel = 40.0, 0.0
+    for _ in range(40):  # the lead speeds up at 1.0 m/s^2 while the ego speed stays
+      out.append(m.update(True, 20.0, 20.0 / MPH, 0.0, 70.0, 2, True, d, rel))
+      d += rel * L.DT
+      rel += 1.0 * L.DT
+    self.assertEqual([o["al"] for o in out[:25]], [0.0] * 25)
+    self.assertAlmostEqual(out[25]["al"], 1.0, places=9)
+    self.assertAlmostEqual(out[39]["al"], 1.0, places=9)
+    # the term: A_al(1.0)
+    ref = out[39]["ref"]
+    self.assertAlmostEqual(distance_law(ref, 0.0, 20.0, ref, 1.0, 0.0) - distance_law(ref, 0.0, 20.0, ref, 0.0, 0.0), FIT["A_al"][6])
+    # a jump of more than 3 m against rel * dt: a new target, the window starts again
+    o = m.update(True, 20.0, 20.0 / MPH, 0.0, 70.0, 2, True, d + 3.5, rel)
+    self.assertEqual(o["al"], 0.0)
+    self.assertEqual(len(m.vl_hist), 1)
+    # no target: cleared
+    m.update(True, 20.0, 20.0 / MPH, 0.0, 70.0, 2, False, 0.0, 0.0)
+    self.assertEqual((m.vl_hist, m.prev_d), ([], None))
+
+  def test_floors_by_speed(self):
+    for v, panda, floor in ((10.0, True, -3.5), (10.0, False, -4.3), (25.0, False, -3.55), (16.0, False, -3.925)):
+      m = StockAccel(panda_floor=panda)
+      o = run(m, 1, v=v, vclu_mph=v / MPH, vset_mph=v / MPH, target=True, d=8.0, rel=-12.0)[0]
+      self.assertEqual(o["aReqRaw"], round(floor, 2), msg=(v, panda))
+    # the cap: amax(v)
+    m = StockAccel()
+    o = run(m, 1, v=30.0, vclu_mph=10.0, vset_mph=80.0)[0]
+    self.assertEqual(o["aReqRaw"], round(float(np.interp(30.0, FIT["amax_v"], FIT["amax"])), 2))
+
+  def test_ramp_at_the_jerk_limits_and_start_at_zero(self):
+    m = StockAccel()
+    run(m, 3, engaged=False)
+    self.assertEqual(m.areq, 0.0)
+    # far below the set speed, no target: raw = amax(v), aReqValue climbs at JerkUpperLimit from 0 at engagement
+    out = run(m, 60, v=20.0, vclu_mph=40.0, vset_mph=70.0)
+    raw = float(np.interp(20.0, FIT["amax_v"], FIT["amax"]))
+    ju = round(float(np.interp(20.0, FIT["jk_v"], FIT["ju_pos_n"])), 1)
+    self.assertEqual(out[0]["JerkUpperLimit"], ju)
+    areq = 0.0
+    for o in out:
+      areq = min(raw, areq + ju * L.DT)
+      self.assertEqual(o["aReqRaw"], round(raw, 2))
+      self.assertAlmostEqual(o["aReqValue"], areq, delta=0.005 + 1e-9)
+    # above the set speed: raw -0.16, the ramp goes down at JerkLowerLimit (scheduled on raw)
+    out = run(m, 200, v=20.0, vclu_mph=71.0, vset_mph=70.0)
+    jl = round(float(np.interp(-0.16, FIT["jl_neg_raw"], FIT["jl_neg"])), 1)
+    self.assertEqual(out[0]["JerkLowerLimit"], jl)
+    self.assertAlmostEqual(out[0]["aReqValue"], areq - jl * L.DT, delta=0.005 + 1e-9)
+    self.assertEqual(out[-1]["aReqValue"], -0.16)
+    # disengaged: the unit's off values; engaged again: from 0
+    o = run(m, 1, engaged=False)[0]
+    self.assertEqual((o["aReqRaw"], o["aReqValue"], o["JerkUpperLimit"], o["JerkLowerLimit"], o["stopreq"]), (0.0, 0.0, FIT["ju_off"], 1.0, 0))
+    o = run(m, 1, vclu_mph=71.0, vset_mph=70.0)[0]
+    self.assertEqual(o["aReqValue"], round(-jl * L.DT, 2))
+
+  def test_gas_override(self):
+    m = StockAccel()
+    run(m, 30, vclu_mph=40.0, vset_mph=70.0)
+    self.assertGreater(m.areq, 0.3)
+    o = run(m, 1, vclu_mph=40.0, vset_mph=70.0, gas=True)[0]
+    self.assertEqual(o["aReqValue"], 0.0)
+    self.assertGreater(o["aReqRaw"], 1.0)  # the raw request stays (the frame zeroes it under the override)
+    o = run(m, 1, vclu_mph=40.0, vset_mph=70.0)[0]
+    self.assertEqual(o["aReqValue"], round(o["JerkUpperLimit"] * L.DT, 2))  # from 0
+
+  def test_stop_request_and_release(self):
+    m = StockAccel()
+    o = run(m, 1, v=0.5, vclu_mph=0.0, vset_mph=30.0, target=True, d=5.0, rel=-0.3)[0]
+    self.assertEqual((o["stopreq"], o["aReqRaw"], o["aReqValue"]), (1, 0.0, 0.0))
+    # held at standstill with the lead stopped
+    out = run(m, 50, v=0.0, vclu_mph=0.0, vset_mph=30.0, target=True, d=4.0, rel=0.0)
+    self.assertTrue(all(o["stopreq"] == 1 and o["aReqValue"] == 0.0 and o["aReqRaw"] == 0.0 for o in out))
+    # the lead pulls away: the law asks for more than RESTART_A, the hold ends, the ramp starts from 0
+    for _ in range(400):
+      o = run(m, 1, v=0.0, vclu_mph=0.0, vset_mph=30.0, target=True, d=12.0, rel=2.0)[0]
+      if not o["stopreq"]:
+        break
+    self.assertEqual(o["stopreq"], 0)
+    self.assertGreater(o["aReqRaw"], L.RESTART_A)
+    self.assertEqual(o["aReqValue"], round(min(o["aReqRaw"], o["JerkUpperLimit"] * L.DT), 2))
+    # no stop request without a target, above V_STOPREQ, or beyond 8 m
+    for kw in (dict(target=False), dict(v=0.9, vclu_mph=2.0), dict(d=8.5)):
+      args = dict(v=0.5, vclu_mph=0.0, vset_mph=0.0, target=True, d=5.0, rel=-0.3) | kw
+      self.assertEqual(run(StockAccel(), 1, **args)[0]["stopreq"], 0, kw)
+    # gas releases the hold
+    m = StockAccel()
+    run(m, 5, v=0.0, vclu_mph=0.0, vset_mph=30.0, target=True, d=4.0, rel=-0.1)
+    self.assertTrue(m.stopreq)
+    self.assertEqual(run(m, 1, v=0.0, vclu_mph=0.0, vset_mph=30.0, target=True, d=4.0, rel=-0.1, gas=True)[0]["stopreq"], 0)
+
+  def test_gap_levels_and_the_level3_rule_over_a_reset(self):
+    v = 20.0
+    refs = [gap_policy(v, k) for k in (1, 2, 4)]
+    self.assertEqual(refs, sorted(refs))
+    self.assertEqual(gap_policy(v, 3, 'rise'), float(np.interp(v, FIT["ref_v"], FIT["ref3"])))
+    self.assertEqual(gap_policy(v, 3, 'flat'), float(np.interp(v, FIT["ref_v"], FIT["ref3flat"])))
+    m = StockAccel()
+    o = run(m, 1, gap_level=3, target=True, d=40.0)[0]
+    self.assertEqual(o["ref"], gap_policy(v, 3, 'flat'))  # the level the drive started with
+    o = run(m, 1, gap_level=2, target=True, d=40.0)[0]  # the driver changes the level
+    self.assertEqual(o["ref"], gap_policy(v, 2))
+    o = run(m, 1, gap_level=3, target=True, d=40.0)[0]
+    self.assertEqual(o["ref"], gap_policy(v, 3, 'rise'))
+    m.reset()  # main switch off and on: the drive's memory stays
+    self.assertTrue(m.gap_changed)
+    self.assertEqual(run(m, 1, gap_level=3, target=True, d=40.0)[0]["ref"], gap_policy(v, 3, 'rise'))
+    # level 0 (unknown) does not count as a change
+    m = StockAccel()
+    run(m, 1, gap_level=0)
+    run(m, 1, gap_level=3, target=True, d=40.0)
+    self.assertFalse(m.gap_changed)
+    # forced profiles
+    for p3 in ('rise', 'flat'):
+      self.assertEqual(run(StockAccel(gap3_profile=p3), 1, gap_level=3, target=True, d=40.0)[0]["ref"], gap_policy(v, 3, p3))
+    # no target
+    self.assertEqual(run(StockAccel(), 1)[0]["ref"], 204.6)
+
+  def test_status_and_comfort_band(self):
+    m = StockAccel()
+    o = run(m, 1)[0]
+    self.assertEqual((o["status"], o["ComfortBandLower"]), (0, 0.0))
+    o = run(m, 1, target=True, d=200.0, rel=5.0, vclu_mph=40.0, vset_mph=40.0)[0]  # far: the speed control is lower
+    self.assertEqual(o["status"], 1)
+    o = run(m, 1, target=True, d=15.0, rel=-1.0)[0]  # near: followed
+    self.assertEqual(o["status"], 2)
+    self.assertAlmostEqual(o["ComfortBandLower"], round(float(np.interp(20.0, FIT["jk_v"], FIT["cbl_f"])) / 0.02) * 0.02)
+    o = run(m, 1, engaged=False, target=True, d=15.0, rel=-1.0)[0]  # status also while not engaged (the unit sends it)
+    self.assertEqual(o["status"], 2)
+
+
+def ego(v=20.0, vclu=None, ax=0.0, gas=False, brake=False):
+  return Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH if vclu is None else vclu, a_long_esp=ax, gas_pressed=gas, driver_braking=brake)
+
+
+def cruise(enabled=True, main_on=True, gap=2, vset_mph=60.0):
+  return Cruise(enabled=enabled, long_active=enabled, main_on=main_on, gap=gap, set_speed_mph=vset_mph)
+
+
+class TestStockLikeLaw(unittest.TestCase):
+  def test_inputs_reach_the_model(self):
+    law = StockLikeLaw()
+    calls = []
+    orig = law.model.update
+
+    def spy(**kw):
+      calls.append(kw)
+      return orig(**kw)
+    law.model.update = spy
+    tgt = Target(True, TargetSource.RADAR, 3, 25.0, -1.5)
+    out = law.update(1.0, tgt, Ego(v_ego=19.0, v_wheels_rear=20.0, v_cluster_mph=45.5, a_long_esp=0.3, gas_pressed=True, driver_braking=True),
+                     cruise(gap=3, vset_mph=55.0))
+    self.assertEqual(calls[-1], dict(engaged=True, v=20.0, vclu_mph=45.5, ax=0.3, vset_mph=55.0, gap_level=3, target=True, d=25.0, rel=-1.5,
+                                     gas=True, brake=True))
+    o = law.last
+    self.assertEqual(out, AccOutput(o["aReqRaw"], o["aReqValue"], o["JerkUpperLimit"], o["JerkLowerLimit"], o["ComfortBandUpper"],
+                                    o["ComfortBandLower"], bool(o["stopreq"]), o["status"], o["ref"]))
+    law.update(1.02, NO_TARGET, ego(), cruise())
+    self.assertEqual((calls[-1]["target"], calls[-1]["engaged"]), (False, True))
+    law.update(1.04, NO_TARGET, ego(), cruise(enabled=False))
+    self.assertFalse(calls[-1]["engaged"])
+
+  def test_main_off(self):
+    law = StockLikeLaw()
+    for _ in range(10):
+      law.update(0.0, NO_TARGET, ego(ax=0.5), cruise(vset_mph=80.0))
+    self.assertTrue(law.model.engaged_prev)
+    self.assertNotEqual(law.model.axf, 0.0)
+    self.assertEqual(law.update(0.0, NO_TARGET, ego(ax=1.0), cruise(main_on=False)), MAIN_OFF_OUTPUT)
+    self.assertFalse(law.model.engaged_prev)  # reset once
+    self.assertEqual(law.model.axf, 0.0)
+    self.assertIsNone(law.last)
+    law.update(0.0, NO_TARGET, ego(ax=1.0), cruise(main_on=False))
+    self.assertEqual(law.model.axf, 0.0)  # not updated while off
+    self.assertEqual((MAIN_OFF_OUTPUT.a_req_raw, MAIN_OFF_OUTPUT.a_req_value, MAIN_OFF_OUTPUT.status, MAIN_OFF_OUTPUT.ref_distance),
+                     (0.0, 0.0, 0, 204.6))
+
+  def test_gap_out_of_range(self):
+    law = StockLikeLaw()
+    self.assertEqual(law.update(0.0, NO_TARGET, ego(), cruise(enabled=False, gap=0)), MAIN_OFF_OUTPUT)
+    with self.assertRaises(ValueError):
+      law.update(0.0, NO_TARGET, ego(), cruise(enabled=True, gap=0))
+    with self.assertRaises(ValueError):
+      law.update(0.0, NO_TARGET, ego(), cruise(enabled=True, gap=5))
+
+  def test_reset_is_the_ramp_only(self):
+    law = StockLikeLaw()
+    for g in (3, 2, 3):
+      for _ in range(30):
+        law.update(0.0, NO_TARGET, ego(vclu=40.0, ax=0.5), cruise(gap=g, vset_mph=70.0))
+    m = law.model
+    self.assertGreater(m.areq, 0.3)
+    axf, gap_changed = m.axf, m.gap_changed
+    m.stopreq = True
+    law.reset()
+    self.assertEqual((m.areq, m.stopreq), (0.0, False))
+    self.assertEqual((m.axf, m.gap_changed, m.engaged_prev), (axf, gap_changed, True))
+
+  def test_params(self):
+    law = StockLikeLaw(StockAccParams(speed_profile='B', gap3_profile='rise'))
+    self.assertEqual((law.model.speed_profile, law.model.gap3_profile), ('B', 'rise'))
+    law = StockLikeLaw()
+    self.assertEqual((law.model.speed_profile, law.model.gap3_profile), ('A', 'auto'))
+
+
+class TestLawParity(unittest.TestCase):
+  """The in-tree law (through StockLikeLaw, as the mode calls it) against the reference model on recorded inputs: five
+  60 s windows of stock-cruise drives (stop and go with a gas override and gap changes, main switch off and on, level 3 before
+  and after a change, level 1 on the highway). Fixture and generator: untracked/stockacc_build/make_law_fixture.py (the
+  reference's outputs, run fresh per window). Every output field must match on every frame within 1e-6."""
+
+  def test_every_field_on_every_frame(self):
+    z = np.load(FIXTURE)
+    v = ((z["wrl"].astype(np.int64) * 0.03125 + 0.0) / 3.6 + (z["wrr"].astype(np.int64) * 0.03125 + 0.0) / 3.6) / 2
+    vanz8 = z["vanz8"].astype(np.int64)
+    vanz = ((vanz8 >> 2) * 0.5 + 0.0) + ((vanz8 & 3) * 0.125 + 0.0)
+    esp = z["esp"].astype(np.int64) * 0.01 + -10.23
+    objd = z["objd"].astype(np.int64) * 0.1 + 0.0
+    rel = (z["relraw"].astype(np.int64) * 1.0 + 0.0) * 0.1025 - 16.8
+    win = z["win"]
+    n = len(win)
+    checked = 0
+    stops = 0
+    law = None
+    for i in range(n):
+      if i == 0 or win[i] != win[i - 1]:
+        law = StockLikeLaw()
+      present = bool(z["noobj"][i] == 0)
+      tgt = Target(present, TargetSource.RADAR if present else TargetSource.NONE, 0 if present else -1, float(objd[i]), float(rel[i]))
+      e = Ego(v_wheels_rear=float(v[i]), v_cluster_mph=float(vanz[i]), a_long_esp=float(esp[i]), gas_pressed=bool(z["aclact"][i] > 0),
+              driver_braking=bool(z["drvbrk"][i] > 0))
+      c = Cruise(enabled=bool(z["accmode"][i] > 0), main_on=bool(z["main"][i] > 0), gap=int(z["gap"][i]), set_speed_mph=float(z["vset"][i]))
+      out = law.update(i * 0.02, tgt, e, c)
+      if not z["run"][i]:
+        self.assertEqual(out, MAIN_OFF_OUTPUT, i)
+        continue
+      exp = (z["raw100"][i] / 100, z["areq100"][i] / 100, z["ju10"][i] / 10, z["jl10"][i] / 10, z["cbu50"][i] / 50, z["cbl50"][i] / 50,
+             int(z["stopreq"][i]), int(z["status"][i]), float(z["ref"][i]))
+      got = (out.a_req_raw, out.a_req_value, out.jerk_upper, out.jerk_lower, out.comfort_upper, out.comfort_lower, int(out.stop_req),
+             out.status, out.ref_distance)
+      for name, a, b in zip(("aReqRaw", "aReqValue", "JerkUpper", "JerkLower", "ComfortUpper", "ComfortLower", "StopReq", "status", "ref"),
+                            got, exp, strict=True):
+        self.assertLessEqual(abs(a - b), 1e-6, f"frame {i} {name}: {a} != {b}")
+      checked += 1
+      stops += out.stop_req
+    self.assertEqual(n, 21000)
+    self.assertGreater(checked, 17000)
+    self.assertGreater(stops, 500)
+
+
+if __name__ == "__main__":
+  unittest.main()

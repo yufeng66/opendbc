@@ -12,6 +12,7 @@ import numpy as np
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import gen_empty_fingerprint, structs
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.car_helpers import interfaces
 from opendbc.can.dbc import DBC
 from opendbc.car.hyundai.radar_interface import RadarInterface
@@ -631,7 +632,7 @@ class TestStockLikeAcc(unittest.TestCase):
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertFalse(acc.faulted)
     self.assertEqual(acc.target, acc.selector.target)
-    self.assertEqual(acc.cruise, Cruise(enabled=True, long_active=True, set_speed=25.0, gap=2, main_on=True))
+    self.assertEqual(acc.cruise, Cruise(enabled=True, long_active=True, set_speed=25.0, gap=2, main_on=True, set_speed_mph=56.0))
     self.assertEqual((acc.lead_data.lead_distance, acc.lead_data.lead_rel_speed, acc.lead_data.lead_visible), (30.0, -1.0, True))
     self.assertEqual((acc.tuning.desired_accel, acc.tuning.actual_accel, acc.tuning.jerk_upper), (1.0, 0.8, 3.0))
     # the law runs only on frames that send the cruise frame; the selector only on radar cycles
@@ -793,6 +794,22 @@ def decode_scc(sends):
       out[SCC_MSGS[addr]] = vals
   return out
 
+PT_PACKER = CANPacker("hyundai_palisade_2023_generated")
+ECAN = 1
+
+
+def chassis_frames(v, a=0.0, gas=False, mph=True, brake=False):
+  """bus 1 frames the stock-like cruise law reads: rear wheel speeds, cluster speed, ESP12 acceleration, gas, driver brake"""
+  kph = v * 3.6
+  vanz = v * (CV.MS_TO_MPH if mph else CV.MS_TO_KPH)
+  return [PT_PACKER.make_can_msg("WHL_SPD11", ECAN, {"WHL_SPD_FL": kph, "WHL_SPD_FR": kph, "WHL_SPD_RL": kph, "WHL_SPD_RR": kph + 0.5}),
+          PT_PACKER.make_can_msg("ESP12", ECAN, {"LONG_ACCEL": a, "YAW_RATE": 0.0}),
+          PT_PACKER.make_can_msg("CLU11", ECAN, {"CF_Clu_SPEED_UNIT": 1 if mph else 0, "CF_Clu_Vanz": math.floor(vanz * 2) / 2,
+                                                 "CF_Clu_VanzDecimal": round((vanz % 0.5) / 0.125) % 4 * 0.125}),
+          PT_PACKER.make_can_msg("EMS16", ECAN, {"CF_Ems_AclAct": 1 if gas else 0}),
+          PT_PACKER.make_can_msg("TCS13", ECAN, {"DriverBraking": 1 if brake else 0})]
+
+
 class Sequence:
   """A varied drive: radar cycles at 20 Hz, camera frames at 33 Hz, engagement changes, accel, lead and HUD changes.
   The inputs are realistic for the shaping rules: accel is 0 while not longActive (LongControl off), longActive
@@ -813,7 +830,11 @@ class Sequence:
                                   7: track(70.0, 3.5, 2.0), 12: track(25.0, -3.4, 0.0, state=1)})
     if k % 3 == 0:
       frames += self.cam.frames({0: {"STATUS": 0x2D, "AGE": min(k, 255), "LONG_DIST_RAW": 700, "LAT_DIST_RAW": 3, "REL_SPEED_RAW": -100}})
-    return [(t, frames)] if frames else []
+    frames += chassis_frames(self.speed(k), 0.8 * math.sin(k / 90))
+    return [(t, frames)]
+
+  def speed(self, k):
+    return max(0.0, 18.0 + 12.0 * math.sin(k / 350) + (0.0 if k < 2600 else -18.0 * (k - 2600) / 100))
 
   def controls(self, k):
     phase = (k // 400) % 4  # 0 off, 1 engaged, 2 engaged + gas override (longActive off), 3 engaged
@@ -839,74 +860,138 @@ class Sequence:
     return CC.as_reader(), CC_SP
 
 
-class TestFlagOnEqualsFlagOff(unittest.TestCase):
-  def test_frames_identical(self):
+# fields of the cruise frame that come from the mode (the rest is today's)
+LAW_FIELDS = {"SCC11": {"aReqRaw", "aReqValue", "JerkUpperLimit", "JerkLowerLimit", "ComfortBandUpper", "ComfortBandLower"},
+              "SCC12": {"StopReq", "ACC_ObjDist_Ref"}, "SCC14": {"ObjStatus"}}
+CLUSTER_FIELDS = {"SCC12": {"ACC_ObjDist"}, "SCC14": {"ACC_ObjRelSpd", "ObjValid"}}
+
+
+def without(dec, *field_sets):
+  skip = {name: set().union(*(fs.get(name, set()) for fs in field_sets)) | {"CHECKSUM"} for name in dec}
+  return {name: {k: v for k, v in vals.items() if k not in skip[name]} for name, vals in dec.items()}
+
+
+def non_scc(sends):
+  return [s for s in sends if s[0] not in SCC_MSGS]
+
+
+class TestFrames(unittest.TestCase):
+  def check_law_fields(self, dec, acc, k):
+    out = acc.output
+    self.assertAlmostEqual(dec["SCC11"]["aReqRaw"], out.a_req_raw, delta=0.005 + 1e-9, msg=k)
+    self.assertAlmostEqual(dec["SCC11"]["aReqValue"], out.a_req_value, delta=0.005 + 1e-9, msg=k)
+    self.assertAlmostEqual(dec["SCC11"]["JerkUpperLimit"], out.jerk_upper, delta=0.05 + 1e-9, msg=k)
+    self.assertAlmostEqual(dec["SCC11"]["JerkLowerLimit"], out.jerk_lower, delta=0.05 + 1e-9, msg=k)
+    self.assertAlmostEqual(dec["SCC11"]["ComfortBandUpper"], out.comfort_upper, delta=0.01 + 1e-9, msg=k)
+    self.assertAlmostEqual(dec["SCC11"]["ComfortBandLower"], out.comfort_lower, delta=0.01 + 1e-9, msg=k)
+    self.assertEqual(dec["SCC12"]["StopReq"], int(out.stop_req), k)
+    self.assertAlmostEqual(dec["SCC12"]["ACC_ObjDist_Ref"], out.ref_distance, delta=0.05 + 1e-9, msg=k)
+    self.assertEqual(dec["SCC14"]["ObjStatus"], out.status, k)
+    # cluster fields: the selector's held target
+    tgt = acc.target
+    self.assertEqual(dec["SCC12"]["ACC_ObjDist"], int(tgt.d_rel) if tgt.present else 0, k)
+    self.assertEqual(dec["SCC14"]["ObjValid"], 0 if tgt.present else 1, k)
+
+  def test_param_off_is_todays_path_and_param_on_sends_the_law(self):
     for tuning in (0, 1, 2):  # HyundaiLongitudinalTuning off / dynamic / predictive
       with self.subTest(tuning=tuning):
         ci_off = make_ci(stock_like=False, long_tuning=tuning)
         ci_on = make_ci(stock_like=True, long_tuning=tuning)
+        ci_flt = make_ci(stock_like=True, long_tuning=tuning)  # mode faulted from the start: today's path
+        ci_flt.CC.stock_acc.latch_fault("test")
         self.assertIsNone(ci_off.CC.stock_acc)
-        self.assertIsNotNone(ci_on.CC.stock_acc)
+        acc = ci_on.CC.stock_acc
         seq = Sequence()
         n_cruise = 0
-        n_target = 0
         accels = set()
-        prev_accel_off = 0.0
+        stats = dict(status2=0, stop=0, target=0, ref=0)
         for k in range(seq.n):
           packets = seq.packets(k)
           cs_off, _ = ci_off.update(packets)
           cs_on, _ = ci_on.update(packets)
-          self.assertEqual(cs_off.accFaulted, cs_on.accFaulted)
-          n_target += ci_on.CC.stock_acc.selector_target.present
+          cs_flt, _ = ci_flt.update(packets)
+          self.assertFalse(cs_off.accFaulted or cs_on.accFaulted)
+          self.assertTrue(cs_flt.accFaulted)
           CC, CC_SP = seq.controls(k)
           now = (k + 1) * 10 * MS
           act_off, sends_off = ci_off.apply(CC, CC_SP, now)
           act_on, sends_on = ci_on.apply(CC, copy.deepcopy(CC_SP), now)
-          self.assertEqual(sends_off, sends_on, f"frame {k}")
-          # carOutput reports the aReqValue sent; today's path reports its newest value, which goes out on the next
-          # even frame: the two differ only on odd frames that update today's 20 Hz tuning
-          self.assertAlmostEqual(act_on.accel, ci_on.CC.stock_acc.tuning.actual_accel, places=5)  # carOutput is a float32
-          if k % 2 == 0 or k % 5 != 0:
-            self.assertEqual(act_off.accel, act_on.accel, f"frame {k}")
-          else:
-            self.assertEqual(prev_accel_off, act_on.accel, f"frame {k}")
-          prev_accel_off = act_off.accel
-          n_cruise += sum(1 for addr, _, _ in sends_on if addr == 0x420)
+          act_flt, sends_flt = ci_flt.apply(CC, copy.deepcopy(CC_SP), now)
+          # param off and the fallback after a fault: the same frames (today's path)
+          self.assertEqual(sends_off, sends_flt, f"frame {k}")
+          self.assertEqual(act_off.accel, act_flt.accel, f"frame {k}")
+          # param on: every frame other than the cruise frame is today's; in the cruise frame only the mode's fields differ
+          self.assertEqual(non_scc(sends_off), non_scc(sends_on), f"frame {k}")
+          dec_off, dec_on = decode_scc(sends_off), decode_scc(sends_on)
+          self.assertEqual(dec_off.keys(), dec_on.keys())
+          self.assertEqual(without(dec_off, LAW_FIELDS, CLUSTER_FIELDS), without(dec_on, LAW_FIELDS, CLUSTER_FIELDS), f"frame {k}")
+          if dec_on:
+            self.check_law_fields(dec_on, acc, k)
+            n_cruise += 1
+            stats["status2"] += dec_on["SCC14"]["ObjStatus"] == 2
+            stats["stop"] += dec_on["SCC12"]["StopReq"]
+            stats["target"] += acc.target.present
+            stats["ref"] += dec_on["SCC12"]["ACC_ObjDist_Ref"] < 200
+          # carOutput reports the aReqValue sent (a float32)
+          self.assertAlmostEqual(act_on.accel, acc.tuning.actual_accel, places=5)
           accels.add(round(act_on.accel, 2))
-        self.assertFalse(ci_on.CC.stock_acc.faulted, ci_on.CC.stock_acc.fault_reason)
+        self.assertFalse(acc.faulted, acc.fault_reason)
         self.assertEqual(n_cruise, seq.n // 2)  # SCC11 at 50 Hz
-        self.assertGreater(len(accels), 50)  # the sequence really varies the request
-        self.assertGreater(ci_on.CC.stock_acc.inputs.radar_frame.cycles, 500)
-        self.assertGreater(n_target, seq.n * 0.9)  # the real selector runs and follows track 0; the frames do not show it
+        self.assertGreater(len(accels), 50)  # the law's request really varies
+        self.assertGreater(acc.inputs.radar_frame.cycles, 500)
+        self.assertGreater(stats["target"], n_cruise * 0.9)
+        self.assertGreater(stats["status2"], 100)
+        self.assertGreater(stats["ref"], n_cruise * 0.9)
+
+  def test_law_inputs_from_the_car(self):
+    # the law's inputs come from the bus-1 frames, decoded as in the study
+    ci = make_ci()
+    acc = ci.CC.stock_acc
+    seq = Sequence(400)
+    for k in range(seq.n):
+      ci.update(seq.packets(k))
+      CC, CC_SP = seq.controls(k)
+      ci.apply(CC, CC_SP, k)
+    ego = Ego.from_car_state(ci.CS)
+    v = seq.speed(seq.n - 1)
+    kph = math.floor(v * 3.6 / 0.03125 + 0.5) * 0.03125
+    kph_rr = math.floor((v * 3.6 + 0.5) / 0.03125 + 0.5) * 0.03125
+    self.assertEqual(ego.v_wheels_rear, (kph / 3.6 + kph_rr / 3.6) / 2)
+    mph = v * CV.MS_TO_MPH
+    self.assertAlmostEqual(ego.v_cluster_mph, mph, delta=0.07)
+    self.assertEqual(ego.v_cluster_mph % 0.125, 0.0)
+    self.assertAlmostEqual(ego.a_long_esp, 0.8 * math.sin((seq.n - 1) / 90), delta=0.006)
+    self.assertFalse(ci.CS.is_metric)
+    cruise = acc.cruise
+    self.assertEqual(cruise.set_speed_mph, float(math.floor(CC.hudControl.setSpeed * CV.MS_TO_MPH + 0.5)))
+    self.assertTrue(cruise.main_on)
 
   def test_cluster_from_selector_option(self):
-    # debug option: the cluster fields carry the selector's target; every other field is today's
+    # off: the cluster fields are today's lead data; everything else is the same as with the option on (the default)
     ci_off = make_ci(stock_like=False)
     ci_on = make_ci(stock_like=True)
-    acc = ci_on.CC.stock_acc
-    acc.params = StockAccParams(cluster_from_selector=True)
+    ci_opt = make_ci(stock_like=True)
+    self.assertTrue(ci_on.CC.stock_acc.params.cluster_from_selector)
+    ci_opt.CC.stock_acc.params = replace(DEFAULT_PARAMS, cluster_from_selector=False)
     seq = Sequence(1200)
-    cluster = {"SCC12": {"ACC_ObjDist", "CHECKSUM"}, "SCC14": {"ACC_ObjRelSpd", "ObjValid", "ObjStatus", "CHECKSUM"}}
     n_checked = 0
     for k in range(seq.n):
       packets = seq.packets(k)
-      ci_off.update(packets)
-      ci_on.update(packets)
+      for ci in (ci_off, ci_on, ci_opt):
+        ci.update(packets)
       CC, CC_SP = seq.controls(k)
       _, sends_off = ci_off.apply(CC, CC_SP, k)
       _, sends_on = ci_on.apply(CC, copy.deepcopy(CC_SP), k)
-      dec_off, dec_on = decode_scc(sends_off), decode_scc(sends_on)
-      self.assertEqual(dec_off.keys(), dec_on.keys())
-      for name in dec_on:
-        skip = cluster.get(name, set())
-        self.assertEqual({k_: v for k_, v in dec_off[name].items() if k_ not in skip},
-                         {k_: v for k_, v in dec_on[name].items() if k_ not in skip}, (k, name))
-      if "SCC12" in dec_on and acc.target.present:
-        self.assertEqual(dec_on["SCC12"]["ACC_ObjDist"], int(acc.target.d_rel))
-        self.assertAlmostEqual(dec_on["SCC14"]["ACC_ObjRelSpd"], acc.target.v_rel, delta=0.1)
-        self.assertEqual(dec_on["SCC14"]["ObjValid"], 0)
-        n_checked += 1
-    self.assertGreater(n_checked, 400)
+      _, sends_opt = ci_opt.apply(CC, copy.deepcopy(CC_SP), k)
+      dec_off, dec_on, dec_opt = decode_scc(sends_off), decode_scc(sends_on), decode_scc(sends_opt)
+      if not dec_on:
+        continue
+      self.assertEqual(without(dec_on, CLUSTER_FIELDS), without(dec_opt, CLUSTER_FIELDS), k)
+      for name, fields in CLUSTER_FIELDS.items():
+        for f in fields:
+          self.assertEqual(dec_opt[name][f], dec_off[name][f], (k, f))
+      n_checked += 1
+    self.assertEqual(n_checked, 600)
 
 
 class TestFaultPath(unittest.TestCase):
@@ -920,6 +1005,7 @@ class TestFaultPath(unittest.TestCase):
 
     seq = Sequence()
     fault_at = 900
+    n_diff = 0
     for k in range(1200):
       if k == fault_at:
         ci_on.CC.stock_acc.selector = Boom()
@@ -929,9 +1015,14 @@ class TestFaultPath(unittest.TestCase):
       self.assertEqual(cs_on.accFaulted, k >= fault_at, k)  # k = 900 has a radar cycle: the selector raises in this update
       self.assertFalse(cs_off.accFaulted)
       CC, CC_SP = seq.controls(k)
-      _, sends_off = ci_off.apply(CC, CC_SP, k)
-      _, sends_on = ci_on.apply(CC, CC_SP, k)
-      self.assertEqual(sends_off, sends_on)  # before the fault the placeholders, after it today's path
+      act_off, sends_off = ci_off.apply(CC, CC_SP, k)
+      act_on, sends_on = ci_on.apply(CC, copy.deepcopy(CC_SP), k)
+      if k >= fault_at:
+        self.assertEqual(sends_off, sends_on, k)  # after the fault: today's path
+        self.assertEqual(act_off.accel, act_on.accel, k)
+      else:
+        n_diff += sends_off != sends_on
+    self.assertGreater(n_diff, 100)  # before it: the law's frames
     self.assertTrue(ci_on.CC.stock_acc.faulted)
     self.assertFalse(ci_on.CC.stock_acc_active)
 

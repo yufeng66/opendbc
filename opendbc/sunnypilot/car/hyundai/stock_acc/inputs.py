@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 
 from opendbc.can import CANParser
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.radar_interface import RADAR_210_21F, decode_radar_track, get_detected_radar_tracks, \
                                                 get_radar_track_motion_state, get_radar_track_state, get_track_ts_nanos, \
@@ -127,15 +128,24 @@ class Ego:
   standstill: bool = False
   left_blinker: bool = False
   right_blinker: bool = False
+  # inputs of the control law, decoded as in its study (stockacc_accel/build.py, lib.py): CarState.stock_acc_chassis, bus 1
+  v_wheels_rear: float = 0.0  # m/s, mean of WHL_SPD11 WHL_SPD_RL and WHL_SPD_RR (km/h) / 3.6
+  v_cluster_mph: float = 0.0  # mph, CLU11 CF_Clu_Vanz + CF_Clu_VanzDecimal (converted from km/h on a metric cluster: untested)
+  a_long_esp: float = 0.0  # m/s^2, ESP12 LONG_ACCEL
+  driver_braking: bool = False  # TCS13 DriverBraking
 
   @staticmethod
   def from_car_state(CS, out=None) -> 'Ego':
     # out: the CarState of this step when CS.out is not yet updated (the car interface's hook)
     out = CS.out if out is None else out
     yaw_rate_deg = float(getattr(CS, "adrv_yaw_rate", 0.0))
+    whl_rl, whl_rr, vanz, long_accel, driver_braking = getattr(CS, "stock_acc_chassis", (0.0, 0.0, 0.0, 0.0, 0.0))
+    v_cluster_mph = vanz * CV.KPH_TO_MPH if getattr(CS, "is_metric", False) else vanz
     return Ego(v_ego=float(out.vEgo), a_ego=float(out.aEgo), yaw_rate=math.radians(yaw_rate_deg), yaw_rate_deg=yaw_rate_deg,
                steering_angle_deg=float(out.steeringAngleDeg), gas_pressed=bool(out.gasPressed), brake_pressed=bool(out.brakePressed),
-               standstill=bool(out.standstill), left_blinker=bool(out.leftBlinker), right_blinker=bool(out.rightBlinker))
+               standstill=bool(out.standstill), left_blinker=bool(out.leftBlinker), right_blinker=bool(out.rightBlinker),
+               v_wheels_rear=(whl_rl / 3.6 + whl_rr / 3.6) / 2, v_cluster_mph=float(v_cluster_mph), a_long_esp=float(long_accel),
+               driver_braking=bool(driver_braking))
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,12 +156,19 @@ class Cruise:
   set_speed: float = 0.0  # m/s (hudControl.setSpeed)
   gap: int = 0  # 1-3, hudControl.leadDistanceBars
   main_on: bool = False
+  set_speed_mph: float = 0.0  # the set speed of the sent SCC12 VSetDis, in mph (below)
 
   @staticmethod
   def from_car_control(CC, CS) -> 'Cruise':
+    main_on = bool(getattr(CS, "main_cruise_enabled", False))
+    # VSetDis as the car controller sends it: hudControl.setSpeed in the cluster's unit, rounded by the packer (8 bits, factor
+    # 1), 0 while the main switch is off; in mph for the law (a metric cluster sends km/h: converted, untested)
+    is_metric = bool(getattr(CS, "is_metric", False))
+    set_speed_in_units = CC.hudControl.setSpeed * (CV.MS_TO_KPH if is_metric else CV.MS_TO_MPH)
+    vsetdis = (int(math.floor(set_speed_in_units + 0.5)) & 0xFF) if main_on else 0
     return Cruise(enabled=bool(CC.enabled), long_active=bool(CC.longActive), override=bool(CC.cruiseControl.override),
-                  set_speed=float(CC.hudControl.setSpeed), gap=int(CC.hudControl.leadDistanceBars),
-                  main_on=bool(getattr(CS, "main_cruise_enabled", False)))
+                  set_speed=float(CC.hudControl.setSpeed), gap=int(CC.hudControl.leadDistanceBars), main_on=main_on,
+                  set_speed_mph=vsetdis * CV.KPH_TO_MPH if is_metric else float(vsetdis))
 
 
 class RadarTrackParser:

@@ -5,18 +5,21 @@ StockLikeAcc runs inside the Hyundai car controller (card). StockLikeAccCarContr
 controller; update_stock_like_acc_inputs is the hook of the car interface's update().
 
 The target selector runs in the hook, once per complete radar cycle, engaged or not (as the car's unit does); its
-target is held between cycles. The law runs in the car controller at 50 Hz.
+target is held between cycles. The law (StockLikeLaw, a port of the study's model of the car's own cruise) runs in the car
+controller once per sent cruise frame (50 Hz), engaged or not. One law per card start.
 
-Assembly while the law is a placeholder: the selector is the real one (StockTargetSelector), the law hands back today's
-request. The cluster fields of the cruise frame (object distance, relative speed, object valid) carry the selector's
-target only when StockAccParams.cluster_from_selector is set (a debug option, off); otherwise today's lead data. So
-the mode with its default parameters sends the frames of today's path.
+Frame fields from the mode: SCC11 aReqRaw, aReqValue, JerkUpperLimit, JerkLowerLimit, ComfortBandUpper, ComfortBandLower;
+SCC12 StopReq and ACC_ObjDist_Ref (the reference distance); SCC14 ObjStatus (0 no target, 1 target seen, 2 followed); with
+StockAccParams.cluster_from_selector (on) also the cluster fields SCC12 ACC_ObjDist, SCC14 ACC_ObjRelSpd and ObjValid from
+the selector's held target. Every other field is today's.
 
 Fault path: an exception anywhere in the mode, a NaN or inf, or the radar stale for longer than radar_fault_s while
 engaged latches a fault. Then the car controller sends today's frames (its own tuning and lead data) and CarState
 reports accFaulted, so openpilot disengages with an alert. The latch holds until card restarts.
 """
 import math
+from collections import deque
+from dataclasses import replace
 
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import HyundaiFlags
@@ -24,7 +27,7 @@ from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData, CanLeadD
 from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalState
 from opendbc.sunnypilot.car.hyundai.stock_acc import stock_like_acc_enabled
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, PlaceholderLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
@@ -35,6 +38,50 @@ def object_gap(d_rel: float, present: bool) -> int:
   if not present or d_rel == 0:
     return 0
   return 2 if d_rel < 20 else 3 if d_rel < 25 else 4 if d_rel < 30 else 5
+
+
+TARGET_TIMINGS = ('held', 'delayed', 'delayed_quantized')
+TARGET_HISTORY = 16  # radar cycles kept for the delayed target (0.8 s at 20 Hz)
+
+
+def quantize_target(target: Target) -> Target:
+  """the unit's own field resolution: distance as 0x421 ACC_ObjDist (11 bits x 0.1 m), relative speed as 0x389 (9 bits,
+  raw x 0.1025 - 16.8 m/s, the study's decoding)"""
+  d_raw = min(max(int(math.floor(target.d_rel / 0.1 + 0.5)), 0), 2047)
+  v_raw = min(max(int(math.floor((target.v_rel + 16.8) / 0.1025 + 0.5)), 0), 511)
+  return replace(target, d_rel=d_raw * 0.1, v_rel=v_raw * 0.1025 - 16.8)
+
+
+class TargetTiming:
+  """The target the law gets (StockAccParams.target_timing): the held target, or the target of target_delay_s ago (the
+  latest radar cycle at or before that time), optionally quantised like the unit's fields."""
+
+  def __init__(self, timing: str = 'held', delay_s: float = 0.10):
+    if timing not in TARGET_TIMINGS:
+      raise ValueError(f"unknown target timing {timing!r}")
+    self.timing = timing
+    self.delay_nanos = int(round(delay_s * 1e9))
+    self.history: deque[tuple[int, Target]] = deque(maxlen=TARGET_HISTORY)
+
+  def push(self, t_nanos: int, target: Target) -> None:
+    """the selector's target of the radar cycle completed at t_nanos"""
+    self.history.append((t_nanos, target))
+
+  def target(self, t_nanos: int, held: Target, radar_stale: bool) -> Target:
+    """held: the selector's held target; no target while the radar is stale (for every timing)"""
+    if radar_stale:
+      return NO_TARGET
+    if self.timing == 'held':
+      return held
+    cut = t_nanos - self.delay_nanos
+    target = NO_TARGET
+    for t_cycle, cycle_target in reversed(self.history):
+      if t_cycle <= cut:
+        target = cycle_target
+        break
+    if self.timing == 'delayed_quantized' and target.present:
+      target = quantize_target(target)
+    return target
 
 
 class StockLikeAcc:
@@ -50,13 +97,20 @@ class StockLikeAcc:
     self.selector_target: Target = NO_TARGET  # the selector's output at the latest radar cycle, held between cycles
     self.selector_cycle = 0  # RadarFrame.cycles at the latest selector call
     self.cruise = Cruise()  # cruise state of the latest car controller step (the selector runs before it)
-    self.target: Target = NO_TARGET  # the target the law gets: the selector's, or none while the radar is stale
+    self.target: Target = NO_TARGET  # the held target: the selector's, or none while the radar is stale (cluster fields)
+    self.law_target: Target = NO_TARGET  # the target the law gets (StockAccParams.target_timing)
     self.output = AccOutput()  # last shaped output
     self.radar_stale = True
     self._radar_empty_since = 0  # CAN time the radar-empty condition began, 0 = not active
 
     self.lead_data: LeadData = self._lead_data(NO_TARGET)
     self.tuning = LongitudinalState()
+
+    try:
+      self.timing = TargetTiming(params.target_timing, params.target_delay_s)
+    except ValueError as e:
+      self.timing = TargetTiming()
+      self.latch_fault(f"parameters: {e!r}")
 
   # *** fault ***
   def latch_fault(self, reason: str) -> None:
@@ -99,6 +153,7 @@ class StockLikeAcc:
       self.latch_fault(f"target not finite: {target}")
       return
     self.selector_target = target
+    self.timing.push(radar.t_nanos, target)
 
   # *** control step (car controller) ***
   def step(self, CC, CS, run_law: bool) -> None:
@@ -135,7 +190,8 @@ class StockLikeAcc:
       self.lead_data = self._lead_data(target)
 
     if run_law:
-      out = self.law.update(t, target, ego, cruise)
+      self.law_target = self.timing.target(t_nanos, self.selector_target, self.radar_stale)
+      out = self.law.update(t, self.law_target, ego, cruise)
       shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed),
                                         force_decel=bool(CC.driverMonitoringEscalation), planner_accel=float(CC.actuators.accel),
                                         allow_positive=not self.radar_stale)
@@ -172,8 +228,8 @@ class StockLikeAccCarController:
   def __init__(self, CP, CP_SP):
     self.stock_acc: StockLikeAcc | None = None
     if stock_like_acc_enabled(CP, CP_SP):
-      # the real target selector; the law is a placeholder that hands back today's request (behaviour-neutral)
-      self.stock_acc = StockLikeAcc(CP, StockTargetSelector(), PlaceholderLaw(lambda: self.tuning))
+      # one target selector and one law per card start (the law keeps the gap-level changes of the drive)
+      self.stock_acc = StockLikeAcc(CP, StockTargetSelector(), StockLikeLaw(DEFAULT_PARAMS), DEFAULT_PARAMS)
 
   @property
   def stock_acc_active(self) -> bool:
@@ -185,12 +241,14 @@ class StockLikeAccCarController:
     if self.stock_acc is not None:
       self.stock_acc.step(CC, CS, run_law=self.frame % 2 == 0)
 
-  def stock_acc_frame_data(self) -> tuple[LeadData, LongitudinalState]:
-    """(lead_data, tuning) for the blended cruise frame. The lead data is the selector's only with the debug option."""
+  def stock_acc_frame_data(self) -> tuple[LeadData, LongitudinalState, int | None, float | None]:
+    """(lead_data, tuning, ObjStatus, ACC_ObjDist_Ref) for the blended cruise frame; None = today's field. The lead data is
+    the selector's with cluster_from_selector (on), else today's."""
     acc = self.stock_acc
     if acc is not None and not acc.faulted:
-      return (acc.lead_data if acc.params.cluster_from_selector else self.lead_data), acc.tuning
-    return self.lead_data, self.tuning
+      out = acc.output
+      return (acc.lead_data if acc.params.cluster_from_selector else self.lead_data), acc.tuning, out.status, out.ref_distance
+    return self.lead_data, self.tuning, None, None
 
   def stock_acc_reported_accel(self) -> float:
     """The acceleration reported in carOutput: the aReqValue sent."""

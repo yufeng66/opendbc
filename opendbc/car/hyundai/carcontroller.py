@@ -249,11 +249,12 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
           stopping = stopping and CS.out.vEgoRaw < 0.1
           jerk = 3.0 if actuators.longControlState == LongCtrlState.pid else 1.0
           use_fca = self.CP.flags & HyundaiFlags.USE_FCA.value
-          lead_data, tuning = StockLikeAccCarController.stock_acc_frame_data(self)
+          lead_data, tuning, obj_status, obj_dist_ref = StockLikeAccCarController.stock_acc_frame_data(self)
           can_sends.extend(hyundaican.create_acc_commands_can_canfd_blended(self.packer, CC.enabled, accel, jerk, int(self.frame / 2),
                                                       lead_data, hud_control, set_speed_in_units, stopping,
                                                       CC.cruiseControl.override, use_fca, self.CP,
-                                                      CS.main_cruise_enabled, tuning, self.CAN, CS.out.vEgo, self.ESCC))
+                                                      CS.main_cruise_enabled, tuning, self.CAN, CS.out.vEgo, self.ESCC,
+                                                      obj_status=obj_status, obj_dist_ref=obj_dist_ref))
         else:
           can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
                                                          set_speed_in_units, hud_control, self.lead_data, CS.main_cruise_enabled, self.tuning))

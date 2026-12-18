@@ -160,6 +160,11 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
         # the muted ADRV took these from the same ECUs: speed matches the rear wheels, yaw rate matches ESP12
         self.adrv_speed = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"] + cp.vl["WHL_SPD11"]["WHL_SPD_RR"]) / 2. * CV.KPH_TO_MS
         self.adrv_yaw_rate = cp.vl["ESP12"]["YAW_RATE"]
+        # inputs of the stock-like cruise law (sunnypilot/car/hyundai/stock_acc, Ego), the signals of its study: rear wheel
+        # speeds (km/h), cluster speed (CLU11 Vanz + its 0.125 fraction), ESP12 longitudinal acceleration, TCS13 DriverBraking
+        self.stock_acc_chassis = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"],
+                                  cp.vl["CLU11"]["CF_Clu_Vanz"] + cp.vl["CLU11"]["CF_Clu_VanzDecimal"],
+                                  cp.vl["ESP12"]["LONG_ACCEL"], cp.vl["TCS13"]["DriverBraking"])
     else:
       ret.dawStatus = 6
       self.dawStatus = 6

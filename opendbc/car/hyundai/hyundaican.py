@@ -133,7 +133,9 @@ def create_lfahda_mfc(packer, enabled, lfa_icon):
 
 def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, idx, lead_data: LeadData,
                                           hud_control, set_speed, stopping, long_override, use_fca, CP,
-                                          main_cruise_enabled, tuning, CAN, v_ego, ESCC: EnhancedSmartCruiseControl = None):
+                                          main_cruise_enabled, tuning, CAN, v_ego, ESCC: EnhancedSmartCruiseControl = None,
+                                          obj_status: int | None = None, obj_dist_ref: float | None = None):
+  # obj_status / obj_dist_ref: SCC14 ObjStatus and SCC12 ACC_ObjDist_Ref from the stock-like cruise (None: today's fields)
   commands = []
   bus = CAN.ECAN
 
@@ -150,7 +152,7 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
   def get_scc12_values():
     # time_gap_s = GAP_MAP_S.get(hud_control.leadDistanceBars, 1.9)
     # desired_distance_m = (v_ego * time_gap_s) + STATIONARY_OFFSET_M
-    return {
+    values = {
       "MainMode_ACC": 1 if main_cruise_enabled else 0,
       "ACCMode_Inactive": 0 if enabled else 1,
       "TauGapSet": hud_control.leadDistanceBars,
@@ -160,12 +162,15 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
       "StopReq": 1 if tuning.stopping else 0,
       # "ACC_ObjDist_Ref": int(desired_distance_m), #this is the cars desired distance
     }
+    if obj_dist_ref is not None:
+      values["ACC_ObjDist_Ref"] = obj_dist_ref
+    return values
 
   def get_scc14_values():
     return {
       "ACC_ObjRelSpd": lead_data.lead_rel_speed,
       "ObjValid": 0 if int(lead_data.lead_visible) == 1 else 1,
-      "ObjStatus": 2 if enabled and int(lead_data.lead_visible) == 1 else 1 if enabled else 0,
+      "ObjStatus": (2 if enabled and int(lead_data.lead_visible) == 1 else 1 if enabled else 0) if obj_status is None else obj_status,
     }
 
   def get_fca11_values():

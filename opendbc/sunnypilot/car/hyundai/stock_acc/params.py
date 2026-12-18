@@ -16,10 +16,24 @@ class StockAccParams:
   # target selector, no object ahead for the radar-empty check)
   camera_stale_s: float = 0.3
 
-  # debug option: the cluster fields of the cruise frame (object distance, relative speed, object valid) carry the target
-  # selector's target instead of today's lead data. Off: the mode sends the frames of today's path while the law is a
-  # placeholder. Display only: the acceleration fields do not depend on it.
-  cluster_from_selector: bool = False
+  # the cluster fields of the cruise frame (object distance, relative speed, object valid) carry the target selector's
+  # target (on), or today's lead data of the car controller (off). Display only: the acceleration fields do not depend on it.
+  cluster_from_selector: bool = True
+
+  # control law (law.py): hidden states of the car's own unit that no bus signal shows (with the car's "Based on Driving
+  # Style" on, the unit learns them). speed_profile: speed-control gain, 'A' (0.07 m/s^2 per 0.5 mph step) or 'B'
+  # (0.0625 below 55 mph set speed, 0.055 above). gap3_profile: reference distance of gap level 3, 'auto' (flat until the gap
+  # level is changed in the drive, then rise), 'rise' or 'flat'.
+  speed_profile: str = 'A'
+  gap3_profile: str = 'auto'
+
+  # the target the law gets (the cluster fields always show the held target):
+  #   'held': the selector's latest target, raw radar track values, held between radar cycles
+  #   'delayed': the same, target_delay_s later
+  #   'delayed_quantized': delayed and quantised like the unit's own fields (distance 0.1 m, relative speed 0.1025 m/s)
+  # choice: the end-to-end replay of 2026-12-18 (untracked/stockacc_build/e2e_law.py)
+  target_timing: str = 'held'
+  target_delay_s: float = 0.10
 
   # "radar alive but empty": the radar sends complete cycles with zero valid tracks while the camera reports an object
   # ahead, continuously for longer than radar_empty_fault_s while engaged -> latched fault. None = check off.
