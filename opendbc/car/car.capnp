@@ -174,7 +174,7 @@ struct CarState {
   standstill @18 :Bool;
   wheelSpeeds @2 :WheelSpeeds;
 
-  dawStatus @62 :UInt8;
+  dawStatus @62 :UInt8;  # unused since the driver attention (DAW) alert was removed, kept for old logs
 
   gasPressed @4 :Bool;    # this is user pedal only
 

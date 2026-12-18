@@ -65,7 +65,6 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     self.buttons_counter = 0
 
     self.cruise_info = {}
-    self.dawStatus = 5
 
     # ego data for ADRV_0x51, which openpilot sends to the front radar on CAN_CANFD_BLENDED cars under openpilot long
     self.adrv_speed = 0.0  # m/s, mean of the rear wheels
@@ -154,8 +153,6 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     ret.accFaulted = cp.vl["TCS13"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
 
     if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
-      ret.dawStatus = cp.vl["ALERTS_364"]["DAW_Status"]
-      self.dawStatus = cp.vl["ALERTS_364"]["DAW_Status"]
       if self.CP.openpilotLongitudinalControl:
         # the muted ADRV took these from the same ECUs: speed matches the rear wheels, yaw rate matches ESP12
         self.adrv_speed = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"] + cp.vl["WHL_SPD11"]["WHL_SPD_RR"]) / 2. * CV.KPH_TO_MS
@@ -165,9 +162,6 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
         self.stock_acc_chassis = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"],
                                   cp.vl["CLU11"]["CF_Clu_Vanz"] + cp.vl["CLU11"]["CF_Clu_VanzDecimal"],
                                   cp.vl["ESP12"]["LONG_ACCEL"], cp.vl["TCS13"]["DriverBraking"])
-    else:
-      ret.dawStatus = 6
-      self.dawStatus = 6
 
     if self.CP.flags & (HyundaiFlags.HYBRID | HyundaiFlags.EV | HyundaiFlags.FCEV):
       if self.CP.flags & HyundaiFlags.FCEV:
