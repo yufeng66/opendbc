@@ -23,9 +23,9 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc, up
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CAMERA_DBC, CAMERA_DIST_OFFSET, CAMERA_DIST_SCALE, CAMERA_LAT_SCALE, \
                                                            CAMERA_VREL_OFFSET, CAMERA_VREL_SCALE, CamFrame, CamObject, Cruise, Ego, \
                                                            RadarFrame, RadarTrack, StockAccInputs
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
-from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import NonFiniteOutput, shape_output
+from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import NonFiniteOutput, raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, STOCK_TARGET_PARAMS, StockTargetSelector, Target, \
                                                            TargetSelector, TargetSource
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
@@ -269,12 +269,14 @@ class TestInputs(unittest.TestCase):
 class TestShaping(unittest.TestCase):
   P = DEFAULT_PARAMS
 
-  def shape(self, out, long_active=True, gas=False, force_decel=False, planner=0.0, allow_positive=True):
-    return shape_output(out, self.P, long_active=long_active, gas_pressed=gas, force_decel=force_decel,
-                        planner_accel=planner, allow_positive=allow_positive)
+  def shape(self, out, long_active=True, gas=False):
+    return shape_output(out, self.P, long_active=long_active, gas_pressed=gas)
+
+  def bound(self, stale=False, force_decel=False, planner=0.0):
+    return raw_upper_bound(self.P, radar_stale=stale, force_decel=force_decel, planner_accel=planner)
 
   def test_passthrough_unchanged(self):
-    out = AccOutput(-1.234, -0.987, 3.0, 5.0, 0.04, 0.02, True)
+    out = AccOutput(-1.234, -0.987, 3.0, 5.0, 0.04, 0.02, True, 2, 33.3)
     shaped, reset = self.shape(out)
     self.assertEqual(shaped, out)
     self.assertFalse(reset)
@@ -284,30 +286,25 @@ class TestShaping(unittest.TestCase):
     self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
     self.assertEqual((self.P.accel_min, self.P.accel_max), (-3.5, 2.0))
 
-  def test_zero_when_inactive_or_gas(self):
-    out = AccOutput(a_req_raw=1.5, a_req_value=-2.0, jerk_upper=3.0, jerk_lower=5.0)
+  def test_zero_and_no_stop_request_when_inactive_or_gas(self):
+    out = AccOutput(a_req_raw=1.5, a_req_value=-2.0, jerk_upper=3.0, jerk_lower=5.0, stop_req=True, status=2, ref_distance=20.0)
     for long_active, gas in ((False, False), (True, True), (False, True)):
-      shaped, reset = self.shape(out, long_active=long_active, gas=gas, force_decel=True, planner=-1.0)
+      shaped, reset = self.shape(out, long_active=long_active, gas=gas)
       self.assertTrue(reset)
-      self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (0.0, 0.0))
-      self.assertEqual((shaped.jerk_upper, shaped.jerk_lower), (3.0, 5.0))
+      self.assertEqual((shaped.a_req_raw, shaped.a_req_value, shaped.stop_req), (0.0, 0.0, False))
+      self.assertEqual((shaped.jerk_upper, shaped.jerk_lower, shaped.status, shaped.ref_distance), (3.0, 5.0, 2, 20.0))
+    shaped, reset = self.shape(out)
+    self.assertTrue(shaped.stop_req)
+    self.assertFalse(reset)
 
-  def test_driver_monitoring_escalation(self):
-    out = AccOutput(a_req_raw=0.5, a_req_value=-0.2)
-    shaped, _ = self.shape(out, force_decel=True, planner=-1.0)
-    self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (-1.0, -1.0))
-    shaped, _ = self.shape(out, force_decel=True, planner=-0.1)
-    self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (-0.1, -0.2))
-    shaped, _ = self.shape(out, force_decel=False, planner=-1.0)
-    self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (0.5, -0.2))
-    shaped, _ = self.shape(out, force_decel=True, planner=-8.0)  # still clipped to the car's limit
-    self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (-3.5, -3.5))
-
-  def test_no_positive_request(self):
-    shaped, _ = self.shape(AccOutput(a_req_raw=1.0, a_req_value=0.3), allow_positive=False)
-    self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (0.0, 0.0))
-    shaped, _ = self.shape(AccOutput(a_req_raw=-1.0, a_req_value=-0.3), allow_positive=False)
-    self.assertEqual((shaped.a_req_raw, shaped.a_req_value), (-1.0, -0.3))
+  def test_bounds(self):
+    self.assertEqual(self.bound(), 2.0)  # the car's limit
+    self.assertEqual(self.bound(stale=True), 0.0)  # no positive request while the radar is stale
+    self.assertEqual(self.bound(force_decel=True, planner=-1.0), -1.0)  # not above openpilot's request
+    self.assertEqual(self.bound(force_decel=True, planner=1.0), 1.0)
+    self.assertEqual(self.bound(stale=True, force_decel=True, planner=0.5), 0.0)
+    self.assertEqual(self.bound(force_decel=False, planner=-1.0), 2.0)
+    self.assertEqual(self.bound(force_decel=True, planner=-8.0), -3.5)  # never below the car's limit
 
   def test_jerk_and_comfort_ranges(self):
     shaped, _ = self.shape(AccOutput(jerk_upper=20.0, jerk_lower=-1.0, comfort_upper=3.0, comfort_lower=-0.5))
@@ -315,11 +312,12 @@ class TestShaping(unittest.TestCase):
 
   def test_non_finite(self):
     for bad in (math.nan, math.inf, -math.inf):
-      for field in ("a_req_raw", "a_req_value", "jerk_upper", "jerk_lower", "comfort_upper", "comfort_lower"):
+      for field in ("a_req_raw", "a_req_value", "jerk_upper", "jerk_lower", "comfort_upper", "comfort_lower", "ref_distance"):
         with self.assertRaises(NonFiniteOutput):
           self.shape(replace(AccOutput(), **{field: bad}))
       with self.assertRaises(NonFiniteOutput):
-        self.shape(AccOutput(), force_decel=True, planner=bad)
+        self.bound(force_decel=True, planner=bad)
+      self.bound(force_decel=False, planner=bad)  # not used: no fault
 
 
 # *** the target selector ***
@@ -551,7 +549,9 @@ def fake_cc(enabled=True, long_active=True, accel=0.0, dm=False, set_speed=25.0,
 def fake_cs(v=20.0, gas=False, yaw_deg=0.0):
   out = SimpleNamespace(vEgo=v, aEgo=0.0, steeringAngleDeg=0.0, gasPressed=gas, brakePressed=False, standstill=False,
                         leftBlinker=False, rightBlinker=False)
-  return SimpleNamespace(out=out, adrv_yaw_rate=yaw_deg, main_cruise_enabled=True)
+  kph = v * 3.6
+  return SimpleNamespace(out=out, adrv_yaw_rate=yaw_deg, main_cruise_enabled=True, is_metric=False,
+                         stock_acc_chassis=(kph, kph, v * CV.MS_TO_MPH, 0.0, 0.0))
 
 
 def feed(acc, packets, cs=None):
@@ -579,8 +579,9 @@ class FixedLaw(AccLaw):
     self.resets = 0
     self.calls = 0
 
-  def update(self, t, target, ego, cruise):
+  def update(self, t, target, ego, cruise, raw_upper=math.inf):
     self.calls += 1
+    self.raw_upper = raw_upper
     return self.out
 
   def reset(self):
@@ -635,9 +636,12 @@ class TestStockLikeAcc(unittest.TestCase):
     self.assertEqual(acc.cruise, Cruise(enabled=True, long_active=True, set_speed=25.0, gap=2, main_on=True, set_speed_mph=56.0))
     self.assertEqual((acc.lead_data.lead_distance, acc.lead_data.lead_rel_speed, acc.lead_data.lead_visible), (30.0, -1.0, True))
     self.assertEqual((acc.tuning.desired_accel, acc.tuning.actual_accel, acc.tuning.jerk_upper), (1.0, 0.8, 3.0))
+    self.assertEqual(acc.law.raw_upper, 2.0)  # the car's limit
+    acc.step(fake_cc(dm=True, accel=-0.7), fake_cs(), run_law=True)
+    self.assertEqual(acc.law.raw_upper, -0.7)  # forced deceleration: openpilot's request bounds the law's
     # the law runs only on frames that send the cruise frame; the selector only on radar cycles
     acc.step(fake_cc(), fake_cs(), run_law=False)
-    self.assertEqual((acc.law.calls, len(acc.selector.calls)), (1, 1))
+    self.assertEqual((acc.law.calls, len(acc.selector.calls)), (2, 1))
     # the next selector call gets the cruise state of the latest step
     feed(acc, [(60 * MS, self.radar.cycle({0: track(30.0)}))])
     self.assertEqual(acc.selector.calls[-1][4].set_speed, 25.0)
@@ -675,7 +679,7 @@ class TestStockLikeAcc(unittest.TestCase):
     self.assertTrue(acc.radar_stale)
     self.assertEqual(acc.target, NO_TARGET)
     self.assertFalse(acc.lead_data.lead_visible)
-    self.assertEqual((acc.tuning.desired_accel, acc.tuning.actual_accel), (0.0, 0.0))  # no positive request
+    self.assertEqual(acc.law.raw_upper, 0.0)  # no positive request: the bound the law's ramp sees
     self.assertFalse(acc.faulted)
 
     # more than 1.0 s: a fault only while engaged
@@ -992,6 +996,144 @@ class TestFrames(unittest.TestCase):
           self.assertEqual(dec_opt[name][f], dec_off[name][f], (k, f))
       n_checked += 1
     self.assertEqual(n_checked, 600)
+
+
+def ramp_violations(frames):
+  """frames: [(aReqValue, JerkUpperLimit, JerkLowerLimit, reset)] of consecutive cruise frames. A change of aReqValue between
+  two frames must stay within the jerk limit of the frame x 0.02 s, plus the field's 0.01 m/s^2 resolution (the law rounds
+  aReqValue to 0.01). Exempt: a frame that resets the request to 0.0 (not longActive, gas, stop request)."""
+  bad = []
+  for k in range(1, len(frames)):
+    a0 = frames[k - 1][0]
+    a1, ju, jl, reset = frames[k]
+    if reset:
+      continue
+    limit = (ju if a1 > a0 else jl) * 0.02 + 0.01 + 1e-6
+    if abs(a1 - a0) > limit:
+      bad.append((k, a0, a1, ju, jl))
+  return bad
+
+
+class TestShapingProbes(unittest.TestCase):
+  """The review probes of 2026-12-18 with the real law: the request moves to a bound at the jerk limits, never in a step."""
+
+  def setUp(self):
+    self.CP = make_ci().CP
+    self.radar = RadarCan()
+    self.cam = CamCan()
+
+  def test_stale_radar_ramps_down_and_back(self):
+    acc = StockLikeAcc(self.CP, StockTargetSelector(), StockLikeLaw())
+    frames = []
+    for k in range(600):  # 10 ms steps, the law on even steps
+      t = T0 + k * 10 * MS
+      pk = self.radar.cycle({}) if (k % 5 == 0 and not 200 <= k < 280) else self.cam.frames({})  # radar silent 0.8 s
+      acc.update_inputs([(t, pk)], fake_cs(v=15.0), None)
+      acc.step(fake_cc(set_speed=30.0), fake_cs(v=15.0), run_law=k % 2 == 0)
+      if k % 2 == 0:
+        frames.append((acc.output.a_req_value, acc.output.jerk_upper, acc.output.jerk_lower, False))
+        if k == 198:
+          value_before = acc.output.a_req_value
+          self.assertGreater(value_before, 1.0)  # accelerating to the set speed
+        if k == 278:
+          self.assertTrue(acc.radar_stale)
+          self.assertEqual(acc.output.a_req_raw, 0.0)
+          self.assertLess(acc.output.a_req_value, value_before - 0.3)  # moving to the bound at the jerk limit
+    self.assertFalse(acc.faulted)
+    self.assertGreater(frames[-1][0], 1.0)  # back up
+    self.assertEqual(ramp_violations(frames), [])
+
+  def test_forced_deceleration_ramps(self):
+    acc = StockLikeAcc(self.CP, StockTargetSelector(), StockLikeLaw())
+    frames = []
+    for k in range(800):
+      t = T0 + k * 10 * MS
+      acc.update_inputs([(t, self.radar.cycle({}) if k % 5 == 0 else self.cam.frames({}))], fake_cs(v=15.0), None)
+      dm = 200 <= k < 500
+      acc.step(fake_cc(set_speed=30.0, dm=dm, accel=-1.2 if dm else 0.5), fake_cs(v=15.0), run_law=k % 2 == 0)
+      if k % 2 == 0:
+        frames.append((acc.output.a_req_value, acc.output.jerk_upper, acc.output.jerk_lower, False))
+        if k == 498:
+          self.assertEqual((acc.output.a_req_raw, acc.output.a_req_value), (-1.2, -1.2))
+    self.assertGreater(frames[-1][0], 0.5)
+    self.assertEqual(ramp_violations(frames), [])
+
+
+class TestShapingInFrames(unittest.TestCase):
+  """The shaping rules in the frames of the real CarController: gas, driver-monitoring escalation, stale radar and its
+  recovery, longActive dropping on arbitrary frames, a stop and go."""
+
+  def run_scenario(self):
+    ci = make_ci()
+    acc = ci.CC.stock_acc
+    radar, cam = RadarCan(), CamCan()
+    rng = np.random.default_rng(7)
+    inactive = set(rng.choice(np.arange(1000, 1400), 40, replace=False).tolist()) | set(range(2900, 2911))  # also during the stop hold
+    frames, checks = [], dict(stale=None, dm=None, gas=0, inactive=0, stop=0)
+    v = 15.0
+    d = 60.0
+    for k in range(3800):
+      t = (k + 1) * 10 * MS
+      gas = 800 <= k < 850
+      dm = 500 <= k < 700
+      # a lead that stops ahead of us from k = 1500; the car follows the law's request (open loop: an ideal plant)
+      lead_v = 15.0 if k < 1500 else max(0.0, 15.0 - (k - 1500) * 0.02) if k < 3200 else min(3.0, (k - 3200) * 0.02)
+      a_cmd = acc.tuning.actual_accel
+      v = max(0.0, v + a_cmd * 0.01)
+      d += (lead_v - v) * 0.01
+      frames_k = chassis_frames(v, a_cmd, gas=gas)
+      if k % 5 == 0 and not 300 <= k < 380:  # radar silent 0.8 s
+        frames_k += radar.cycle({0: track(d, 0.0, lead_v - v, NEW_SIGNAL_4=2, TRACK_QUALITY=90)})
+      if k % 3 == 0:
+        frames_k += cam.frames({})
+      ci.update([(t, frames_k)])
+      CC = structs.CarControl()
+      CC.enabled = k >= 50
+      CC.longActive = CC.enabled and not gas and k not in inactive
+      CC.cruiseControl.override = CC.enabled and not CC.longActive
+      CC.driverMonitoringEscalation = dm
+      CC.actuators.accel = -1.0 if dm else 0.3
+      CC.hudControl.leadDistanceBars = 2
+      CC.hudControl.setSpeed = 25.0
+      _, sends = ci.apply(CC.as_reader(), structs.CarControlSP(), t)
+      dec = decode_scc(sends)
+      if not dec:
+        continue
+      scc11, scc12 = dec["SCC11"], dec["SCC12"]
+      reset = not CC.longActive or gas or scc12["StopReq"] == 1
+      frames.append((scc11["aReqValue"], scc11["JerkUpperLimit"], scc11["JerkLowerLimit"], reset))
+      if not CC.longActive or gas:
+        self.assertEqual((scc11["aReqRaw"], scc11["aReqValue"], scc12["StopReq"]), (0.0, 0.0, 0), k)
+        checks["gas" if gas else "inactive"] += 1
+      self.assertTrue(0.0 <= scc11["JerkUpperLimit"] <= 12.7 and 0.0 <= scc11["JerkLowerLimit"] <= 12.7)
+      self.assertTrue(0.0 <= scc11["ComfortBandUpper"] <= 1.26 and 0.0 <= scc11["ComfortBandLower"] <= 1.26)
+      self.assertAlmostEqual(scc11["aReqValue"], acc.output.a_req_value, delta=0.006)
+      if k == 378:
+        checks["stale"] = (acc.radar_stale, scc11["aReqRaw"], scc11["aReqValue"])
+      if k == 698:
+        checks["dm"] = (scc11["aReqRaw"], scc11["aReqValue"])
+      checks["stop"] += scc12["StopReq"]
+      if k == 2898:
+        checks["held"] = scc12["StopReq"]
+      if k == 3798:
+        checks["end"] = (v, scc12["StopReq"], scc11["aReqValue"])
+    return acc, frames, checks
+
+  def test_frames(self):
+    acc, frames, checks = self.run_scenario()
+    self.assertFalse(acc.faulted, acc.fault_reason)
+    self.assertEqual(ramp_violations(frames), [])
+    stale, raw, value = checks["stale"]
+    self.assertTrue(stale)
+    self.assertLessEqual((raw, value), (0.0, 0.0))  # no positive request, reached at the jerk limit
+    self.assertLessEqual(checks["dm"][0], -1.0)  # not above openpilot's request during the forced deceleration
+    self.assertLessEqual(checks["dm"][1], -0.99)
+    self.assertEqual(checks["gas"], 25)
+    self.assertGreater(checks["inactive"], 10)
+    self.assertEqual(checks["held"], 1)  # stopped behind the lead (and StopReq 0 on the inactive frames after it, above)
+    self.assertGreater(checks["stop"], 100)  # the stop request of the stop and go reaches the frame ...
+    self.assertGreater(checks["end"][0], 0.5)  # ... and ends when the lead pulls away
+    self.assertEqual(checks["end"][1], 0)
 
 
 class TestFaultPath(unittest.TestCase):

@@ -219,10 +219,13 @@ class StockAccel:
       jl = _interp(raw, f['jl_neg_raw'], f['jl_neg'])
     return round(ju, 1), round(jl, 1)
 
-  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False):
+  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf):
     """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
     vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target;
-    gas: driver presses the accelerator; brake: driver brakes."""
+    gas: driver presses the accelerator; brake: driver brakes.
+    raw_max (not in the reference; inf = the reference): an upper bound on aReqRaw that the ramp sees, set by the mode
+    (shaping.raw_upper_bound: the car's limit, no positive request while the radar is stale, openpilot's request during a
+    forced deceleration), so aReqValue moves to the bounded value at the jerk limits."""
     f = self.f
     self.axf += (ax - self.axf) * (DT / AXF_TAU)
     # lead acceleration: slope of the lead speed over the last AL_WINDOW frames of the same target
@@ -253,6 +256,7 @@ class StockAccel:
       floor = max(floor, A_FLOOR_PANDA)
     raw, raw_np = _max(raw, raw_np, floor, False)
     raw, raw_np = _min(raw, raw_np, _interp(v, f['amax_v'], f['amax']), False)
+    raw, raw_np = _min(raw, raw_np, raw_max, False)  # the mode's bound (not in the reference)
 
     out = dict(status=(2 if followed else 1) if target else 0, ref=ref, a_speed=a_s, a_dist=a_d, al=al)
     if not engaged:
@@ -316,8 +320,9 @@ class AccOutput:
 
 class AccLaw(ABC):
   @abstractmethod
-  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise) -> AccOutput:
-    """t: CAN time in s. Called once per sent cruise frame (50 Hz), engaged or not."""
+  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf) -> AccOutput:
+    """t: CAN time in s. Called once per sent cruise frame (50 Hz), engaged or not. raw_upper: upper bound on aReqRaw before
+    the law's ramp (shaping.raw_upper_bound)."""
 
   def reset(self) -> None:
     """Clear the ramp state. Called whenever the shaping step forced the request to zero (not longActive, or gas pressed)."""
@@ -349,7 +354,7 @@ class StockLikeLaw(AccLaw):
     self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile)
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
 
-  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise) -> AccOutput:
+  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf) -> AccOutput:
     m = self.model
     gap = cruise.gap
     if not cruise.main_on or not 1 <= gap <= 4:
@@ -361,7 +366,7 @@ class StockLikeLaw(AccLaw):
       return MAIN_OFF_OUTPUT
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                  vset_mph=cruise.set_speed_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
-                 gas=ego.gas_pressed, brake=ego.driver_braking)
+                 gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper)
     self.last = o
     return AccOutput(a_req_raw=o['aReqRaw'], a_req_value=o['aReqValue'], jerk_upper=o['JerkUpperLimit'], jerk_lower=o['JerkLowerLimit'],
                      comfort_upper=o['ComfortBandUpper'], comfort_lower=o['ComfortBandLower'], stop_req=bool(o['stopreq']),

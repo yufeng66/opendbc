@@ -29,7 +29,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc import stock_like_acc_enabled
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
-from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import shape_output
+from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
 
 
@@ -191,10 +191,10 @@ class StockLikeAcc:
 
     if run_law:
       self.law_target = self.timing.target(t_nanos, self.selector_target, self.radar_stale)
-      out = self.law.update(t, self.law_target, ego, cruise)
-      shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed),
-                                        force_decel=bool(CC.driverMonitoringEscalation), planner_accel=float(CC.actuators.accel),
-                                        allow_positive=not self.radar_stale)
+      raw_upper = raw_upper_bound(p, radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation),
+                                  planner_accel=float(CC.actuators.accel))
+      out = self.law.update(t, self.law_target, ego, cruise, raw_upper)
+      shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed))
       if reset_ramp:
         self.law.reset()
       self.output = shaped

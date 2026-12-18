@@ -267,7 +267,7 @@ class TestStockLikeLaw(unittest.TestCase):
     out = law.update(1.0, tgt, Ego(v_ego=19.0, v_wheels_rear=20.0, v_cluster_mph=45.5, a_long_esp=0.3, gas_pressed=True, driver_braking=True),
                      cruise(gap=3, vset_mph=55.0))
     self.assertEqual(calls[-1], dict(engaged=True, v=20.0, vclu_mph=45.5, ax=0.3, vset_mph=55.0, gap_level=3, target=True, d=25.0, rel=-1.5,
-                                     gas=True, brake=True))
+                                     gas=True, brake=True, raw_max=math.inf))
     o = law.last
     self.assertEqual(out, AccOutput(o["aReqRaw"], o["aReqValue"], o["JerkUpperLimit"], o["JerkLowerLimit"], o["ComfortBandUpper"],
                                     o["ComfortBandLower"], bool(o["stopreq"]), o["status"], o["ref"]))
