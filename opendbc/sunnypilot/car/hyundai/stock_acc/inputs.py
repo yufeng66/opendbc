@@ -55,7 +55,8 @@ TRACK_ID_MAX_GAP_S = 0.3
 # A radar frame that did not arrive in a cycle (lost, or failed its checksum or counter) is no news, not an empty slot (not in
 # the study's rule: the car's unit does not see our CAN losses): its two slots keep their last track, the distance advanced by
 # REL_SPEED x dt, with the same id, for at most RADAR_CARRY_CYCLES missed cycles in a row (RadarTrack.missed counts them). A
-# frame that arrived and says the slot is empty empties it. Longer losses and gaps above TRACK_ID_MAX_GAP_S: the rule above.
+# frame that arrived and says the slot is empty empties it. Longer losses and gaps above TRACK_ID_MAX_GAP_S: the rule above
+# (a new id when the frame returns; the target selector's carry-over, target.py rule 6, moves the target to it within 1 s).
 RADAR_CARRY_CYCLES = 2
 
 

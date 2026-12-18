@@ -26,8 +26,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CAMERA_DBC, CAMERA_D
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import NonFiniteOutput, raw_upper_bound, shape_output
-from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, STOCK_TARGET_PARAMS, StockTargetSelector, Target, \
-                                                           TargetSelector, TargetSource
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import CAM_INLANE, NO_TARGET, STOCK_TARGET_PARAMS, StockTargetSelector, \
+                                                           Target, TargetSelector, TargetSource
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
@@ -357,22 +357,22 @@ class TestShaping(unittest.TestCase):
 
 # *** the target selector ***
 
-def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True, slot=None):
+def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True, slot=None, missed=0):
   return RadarTrack(slot=tid % 32 if slot is None else slot, track_id=tid, valid=valid, d_rel=d, y_rel=y, v_rel=v, motion_state=motion,
                     lane_flag=lane, age=10, state=3 if valid else 1, state_raw=3 if valid else 1, state_alt=0, track_quality=q,
-                    coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0)
+                    coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0, missed=missed)
 
 
-def cam_obj(d, y=0.0, v=0.0):
-  return CamObject(slot=1, t_nanos=1, status=0x23, age=10, d_rel=d, y_rel=y, v_rel=v, long_dist_raw=0, lat_dist_raw=0, rel_speed_raw=0,
-                   byte_2=0, byte_3=0)
+def cam_obj(d, y=0.0, v=0.0, status=0x23, slot=1):
+  return CamObject(slot=slot, t_nanos=1, status=status, age=10, d_rel=d, y_rel=y, v_rel=v, long_dist_raw=0, lat_dist_raw=0,
+                   rel_speed_raw=0, byte_2=0, byte_3=0)
 
 
 class SelectorRun:
   """Feeds StockTargetSelector one radar cycle (50 ms) per call."""
 
-  def __init__(self):
-    self.sel = StockTargetSelector()
+  def __init__(self, params=None):
+    self.sel = StockTargetSelector(params)
     self.k = 0
 
   def step(self, tracks, v=20.0, yaw_deg=0.0, cam=()):
@@ -391,7 +391,9 @@ P = STOCK_TARGET_PARAMS
 class TestStockTargetSelector(unittest.TestCase):
   def test_parameter_block(self):
     self.assertEqual(P, dict(YAW_TAU=0.3, W_IN=1.6, W_OUT=1.8, W_D_OUT=0.006, T_IN=0.25, T_OUT=0.15, D_TAKE=120.0, D_KEEP=130.0,
-                             V_STAND=15.0, Q_STAND=80, Q_TAKE=40, CAM_DD=3.0, CAM_DDR=0.15, CAM_DY=1.5, CAM_DV=2.5))
+                             V_STAND=15.0, Q_STAND=80, Q_TAKE=40, CAM_DD=3.0, CAM_DDR=0.15, CAM_DY=1.5, CAM_DV=2.5,
+                             D_ARC=50.0, CIL_DMAX=40.0, CIL_BEND=1.0, CIL_DY=1.5, RS_T=1.0, RS_DD=3.0, RS_DY=1.0, RS_DV=1.5, RS_BORN=1.0))
+    self.assertEqual(CAM_INLANE, 0x2D)
 
   def test_entry_after_t_in_and_raw_values(self):
     r = SelectorRun()
@@ -513,20 +515,18 @@ class TestStockTargetSelector(unittest.TestCase):
     self.assertFalse(out[-1].present)
     r.run(5, [rtrack(1, 30.0)])
     self.assertTrue(r.step([rtrack(1, 30.0)]).present)
-    # the target absent for 1-2 cycles (no valid track with its id): no target in those cycles, but it keeps its state and
-    # stays the current target (not in the reference: OBJ_KEEP_CYCLES)
-    for n_absent in (1, 2):
-      for _ in range(n_absent):
-        self.assertEqual(r.step([]), NO_TARGET)
-      self.assertEqual((list(r.sel.objs), r.sel.target), ([1], 1))
-      self.assertTrue(r.step([rtrack(1, 30.0)]).present)
-    # also as not valid for a cycle
-    self.assertFalse(r.step([rtrack(1, 30.0, valid=False)]).present)
+    # the target absent for a cycle (no valid track with its id; here: not valid): as in the reference its object is deleted
+    # at once, the carry-over window opens (no target, the target stays current), and the track's return at its predicted
+    # place is a carry-over: the target again at once, as a new object
+    self.assertEqual(r.step([rtrack(1, 30.0, valid=False)]), NO_TARGET)
+    self.assertEqual((list(r.sel.objs), r.sel.target, r.sel.lost[:2]), ([], 1, ((T0 + (r.k - 1) * 50 * MS) * 1e-9, 30.0)))
     self.assertTrue(r.step([rtrack(1, 30.0)]).present)
-    # absent for 3 cycles: its state is gone (a track with this id must enter again)
-    r.run(3, [])
-    self.assertEqual((r.sel.objs, r.sel.target), ({}, None))
-    self.assertFalse(r.step([rtrack(1, 30.0)]).present)
+    self.assertEqual((r.sel.objs[1].born, r.sel.lost), ((T0 + r.k * 50 * MS) * 1e-9, None))
+    # absent beyond the window (RS_T, 1 s): the target is gone; the track must enter the path again
+    r.run(21, [])
+    self.assertEqual((r.sel.objs, r.sel.target, r.sel.lost), ({}, None, None))
+    out = r.run(5, [rtrack(1, 30.0)])
+    self.assertEqual([o.present for o in out], [False] * 4 + [True])
     # a target dropped by the rule (here: out of the path) is no longer the current target, also when it is absent next
     r = SelectorRun()
     r.run(6, [rtrack(1, 30.0)])
@@ -535,7 +535,135 @@ class TestStockTargetSelector(unittest.TestCase):
     self.assertFalse(out[-1].present)
     self.assertIsNone(r.sel.target)
     self.assertEqual(r.step([]), NO_TARGET)
+    self.assertEqual((r.sel.target, r.sel.lost), (None, None))
+
+  def test_kept_object_after_a_lost_frame(self):
+    # not in the reference (OBJ_KEEP_CYCLES): an object whose last track the parser carried over a lost frame
+    # (RadarTrack.missed > 0) keeps its state for up to 2 cycles once it is gone, and stays the current target
+    r = SelectorRun()
+    r.run(5, [rtrack(1, 30.0)])
+    self.assertTrue(r.step([rtrack(1, 30.0, missed=1)]).present)
+    for n_absent in (1, 2):
+      for _ in range(n_absent):
+        self.assertEqual(r.step([]), NO_TARGET)
+      self.assertEqual((list(r.sel.objs), r.sel.target), ([1], 1))
+      born = r.sel.objs[1].born
+      self.assertTrue(r.step([rtrack(1, 30.0, missed=1)]).present)
+      self.assertEqual(r.sel.objs[1].born, born)  # the same object (the reference: a new object via the carry-over)
+    # gone for 3 cycles: deleted; the carry-over window of rule 6 (opened at the first absent cycle) keeps the target
+    r.run(3, [])
+    self.assertEqual((r.sel.objs, r.sel.target), ({}, 1))
+    # a kept object does not open the window again in its later absent cycles
+    r = SelectorRun()
+    r.run(5, [rtrack(1, 30.0)])
+    r.step([rtrack(1, 30.0, missed=1)])
+    r.step([])
+    lost = r.sel.lost
+    r.step([])
+    self.assertIs(r.sel.lost, lost)
+
+  def test_arc_stops_bending_at_d_arc(self):
+    # left turn 5 deg/s at 20 m/s: at 80 m the full arc lies 13.96 m left, the arc bent up to D_ARC = 50 m only 5.45 m
+    curv = math.radians(5.0) / 20.0
+    y_cut, y_full = curv * 50.0 ** 2 / 2, curv * 80.0 ** 2 / 2
+    for params, expect in ((None, 2), ({"D_ARC": 1e9}, 3)):
+      with self.subTest(params=params):
+        r = SelectorRun(params)
+        out = r.run(60, [rtrack(2, 80.0, y_cut), rtrack(3, 80.0, y_full)], yaw_deg=5.0)
+        self.assertEqual(out[-1].track_id, expect)
+    # nearer than D_ARC the full arc (40 m: test_path_follows_the_yaw_rate); exactly at D_ARC the same either way
+    self.assertEqual(SelectorRun().run(60, [rtrack(2, 50.0, y_cut)], yaw_deg=5.0)[-1].track_id, 2)
+
+  def test_camera_in_lane_object_in_curves(self):
+    # left turn 5 deg/s at 20 m/s: at 30 m the arc bends 1.96 m (>= CIL_BEND). The radar object lies 2.0 m off the arc, out
+    # of the lane window (W_IN 1.6 m); the car camera's in-lane object (status 0x2d) on it puts it in the path after T_IN
+    curv = math.radians(5.0) / 20.0
+
+    def arc(d):
+      return curv * min(d, 50.0) ** 2 / 2
+
+    def run(d=30.0, status=0x2D, yaw=5.0, dy_cam=0.0, params=None):
+      y = arc(d) * yaw / 5.0 + 2.0
+      r = SelectorRun(params)
+      r.run(40, [rtrack(1, d, y)], yaw_deg=yaw)  # the low-pass settles; no camera
+      return r.run(6, [rtrack(1, d, y)], yaw_deg=yaw, cam=[cam_obj(d, y + dy_cam, status=status, slot=0)])
+
+    self.assertEqual([o.present for o in run()], [False] * 4 + [True] * 2)  # after T_IN (5 cycles) of matching
+    cases = (
+      ("not the in-lane status", dict(status=0x23)),
+      ("at CIL_DMAX", dict(d=40.0)),
+      ("straight road (bend < CIL_BEND)", dict(yaw=0.0)),
+      ("bend 0.96 m < CIL_BEND", dict(d=21.0)),
+      ("camera beyond CIL_DY", dict(dy_cam=1.55)),
+      ("rule off", dict(params={"CIL_DMAX": 0.0})),
+    )
+    for name, kw in cases:
+      with self.subTest(name):
+        self.assertFalse(any(o.present for o in run(**kw)))
+    self.assertTrue(run(d=39.9)[-1].present)
+    self.assertTrue(run(d=22.0)[-1].present)  # bend 1.06 m
+    self.assertTrue(run(dy_cam=1.45)[-1].present)
+    # the in-lane status counts in any camera slot (the reference does not check the slot)
+    r = SelectorRun()
+    y = arc(30.0) + 2.0
+    r.run(40, [rtrack(1, 30.0, y)], yaw_deg=5.0)
+    self.assertTrue(r.run(5, [rtrack(1, 30.0, y)], yaw_deg=5.0, cam=[cam_obj(30.0, y, status=0x2D, slot=3)])[-1].present)
+
+  def test_carry_over_after_track_restart(self):
+    # the target (track 1, moving, closing at 2 m/s) ends; a second track on the same car (track 2, classed stationary, quality
+    # 30, 0.5 m beside, started 0.4 s before the loss) goes on. Ego 20 m/s: track 2 is never taken by itself (never moving,
+    # above V_STAND)
+    def run(born_s=0.4, dd=0.0, dy=0.5, dv=0.0, params=None, gap=0):
+      r = SelectorRun(params)
+      n_born = round(born_s / 0.05)
+      d = 40.0
+      out = []
+      for k in range(60):
+        d -= 2.0 * 0.05
+        tracks = [rtrack(1, d, 0.1, -2.0)] if k < 30 else []  # track 1 ends: k = 30 is the first cycle without it
+        if k >= 30 - n_born and not 30 <= k < 30 + gap:
+          tracks.append(rtrack(2, d + dd, 0.1 + dy, -2.0 + dv, motion=1, q=30))
+        out.append(r.step(tracks))
+      return r, out
+
+    r, out = run()
+    self.assertEqual([o.track_id for o in out[25:30]], [1] * 5)
+    self.assertEqual([o.track_id for o in out[30:]], [2] * 30)  # carried in the first cycle without track 1, then kept
+    self.assertEqual((r.sel.objs[2].ever_moving, r.sel.objs[2].in_path, r.sel.lost), (True, True, None))
+    cases = (
+      ("rule off", dict(params={"RS_T": 0.0})),
+      ("started more than RS_BORN before the loss", dict(born_s=1.1)),
+      ("distance beyond RS_DD of the prediction", dict(dd=3.05)),
+      ("lateral beyond RS_DY", dict(dy=1.05)),
+      ("speed beyond RS_DV", dict(dv=1.55)),
+    )
+    for name, kw in cases:
+      with self.subTest(name):
+        r, out = run(**kw)
+        self.assertFalse(any(o.present for o in out[30:]))
+    # within the tolerances
+    for kw in (dict(born_s=0.95), dict(dd=2.9), dict(dy=0.95), dict(dv=1.45)):
+      with self.subTest(kw=kw):
+        self.assertTrue(all(o.track_id == 2 for o in run(**kw)[1][30:]))
+    # a new track at the predicted place within RS_T after the loss is carried (no target in between, the target stays
+    # current); one after RS_T is not, and it is never taken by itself (never moving, above V_STAND)
+    r, out = run(born_s=0.0, gap=18)
+    self.assertFalse(any(o.present for o in out[30:48]))
+    self.assertTrue(all(o.track_id == 2 for o in out[48:]))
+    r, out = run(born_s=0.0, gap=21)
+    self.assertFalse(any(o.present for o in out[30:]))
     self.assertIsNone(r.sel.target)
+    # another object taken in the window closes it: a track at the predicted place that comes later is not carried
+    r = SelectorRun()
+    d = 40.0
+    out = []
+    for k in range(40):
+      d -= 2.0 * 0.05
+      tracks = [rtrack(3, 60.0, 0.2, 0.0)]  # farther, in the path all along
+      tracks += [rtrack(1, d, 0.1, -2.0)] if k < 30 else []
+      tracks += [rtrack(2, d, 0.6, -2.0, motion=1, q=30)] if k >= 33 else []
+      out.append(r.step(tracks))
+    self.assertEqual([o.track_id for o in out[25:]], [1] * 5 + [3] * 10)
 
   def test_reset(self):
     r = SelectorRun()
@@ -553,7 +681,8 @@ class TestTargetFromRawCan(unittest.TestCase):
   loss, a new lead), the radar's 0x210-0x21F and the camera's 0x180/0x181 frames as card hands them over, through the
   mode's parsers, the track ids and the selector. The stored targets come from the generator
   (untracked/stockacc_build/make_can_fixture.py), which checked them against the reference model on the same inputs
-  (199/199 cycles identical) and against the car unit's own target (189/199 within 1 m, 0.10 s later)."""
+  (199/199 cycles identical; again with version 2 of the reference on 2026-12-18: the same targets, the file unchanged)
+  and against the car unit's own target (189/199 within 1 m, 0.10 s later)."""
 
   def test_targets_on_every_cycle(self):
     z = np.load(CAN_FIXTURE)
@@ -588,8 +717,10 @@ class TestTargetFromRawCan(unittest.TestCase):
 
 
 class TestTargetParity(unittest.TestCase):
-  """The in-tree selector against the reference model (stock_target.StockTarget) on recorded radar cycles: three
-  30 s windows of stock-cruise drives (city with camera-confirmed takes, highway, standing objects at low speed).
+  """The in-tree selector against the reference model (stock_target.StockTarget, version 2) on recorded radar cycles: five
+  30 s windows of stock-cruise drives (city with camera-confirmed takes, highway, standing objects at low speed, and two
+  windows where the version-2 rules act: carry-overs after a track restart and the camera's in-lane object in curves; in
+  the windows run fresh, the carry-over changes 100 cycles, the camera in-lane rule 54 and the arc limit 5).
   Fixture and generator: untracked/stockacc_build/make_target_fixture.py. The inputs are the values the reference saw
   (radar float32(raw * scale), camera raw * scale + offset); the target must be identical on every cycle."""
 
@@ -614,7 +745,8 @@ class TestTargetParity(unittest.TestCase):
                                 track_quality=int(z["r_q"][k]), coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0)
                      for k in range(r_off[i], r_off[i + 1]))
       cam = tuple(cam_obj(int(z["c_d"][k]) * CAMERA_DIST_SCALE + CAMERA_DIST_OFFSET, int(z["c_y"][k]) * CAMERA_LAT_SCALE,
-                          int(z["c_vr"][k]) * CAMERA_VREL_SCALE + CAMERA_VREL_OFFSET) for k in range(c_off[i], c_off[i + 1]))
+                          int(z["c_vr"][k]) * CAMERA_VREL_SCALE + CAMERA_VREL_OFFSET, status=int(z["c_st"][k]))
+                  for k in range(c_off[i], c_off[i + 1]))
       tgt = sel.update(float(z["tc"][i]), RadarFrame(tracks=tracks), CamFrame(objects=cam),
                        Ego(v_ego=float(z["v"][i]), yaw_rate_deg=float(z["yaw"][i])), Cruise())
       ref_id = int(z["out_id"][i])
@@ -622,9 +754,10 @@ class TestTargetParity(unittest.TestCase):
       n_target += tgt.present
       n_changes += prev is not None and tgt.track_id != prev
       prev = tgt.track_id
-    self.assertEqual(n, 1800)
-    self.assertGreater(n_target, 600)
-    self.assertGreater(n_changes, 20)
+    self.assertEqual(n, 3000)
+    self.assertGreater(n_target, 1500)
+    self.assertGreater(n_changes, 35)
+    self.assertGreater(int((z["c_st"] == CAM_INLANE).sum()), 1000)
 
 
 # *** StockLikeAcc with fake CC / CS ***
@@ -1482,6 +1615,82 @@ class TestLostRadarFrame(unittest.TestCase):
     rows = self.standstill(lambda k, frames: frames, StockAccParams(hold_without_target=False), lead_until=300)
     self.assertFalse(rows[-1][2])
     self.assertGreater(rows[-1][4], 0.5)
+
+
+class TestTrackRestart(unittest.TestCase):
+  """The radar restarts the target's track id while the ego closes on a stopped lead above V_STAND (task 5 of 2026-12-18):
+  the real mode (parsers, selector, law, shaping) on packed radar frames, with the ideal car of TestLostRadarFrame. Without
+  the reference's carry-over (rule 6, RS_T 0) the restarted track has never moved and is not taken above 15 m/s."""
+
+  def setUp(self):
+    self.CP = make_ci().CP
+
+  def approach(self, handover=False, stall_s=0.0, selector=None):
+    # ego at 20 m/s, a lead 120 m ahead at 8 m/s brakes at 4 m/s^2 to a stop; the stopped lead is classed stationary. The
+    # event comes when the lead has stopped, with the ego above 16 m/s:
+    #   handover: the radar opens a second track on the lead in another slot (0.5 m beside, classed stationary, quality 37);
+    #     0.4 s later the first track ends (its slot empty) and the second goes on (the 12-17 event, route 000001e7 seg 14);
+    #   stall_s: card stalls for stall_s (no card step; the CAN of the stall arrives with the next step, the parser takes
+    #     snapshots of the newest 4 radar cycles only, so the gap restarts every track id)
+    acc = StockLikeAcc(self.CP, selector=selector)
+    radar = RadarCan()
+    v, d, lv = 20.0, 120.0, 8.0
+    k_event = None
+    rows = []
+    backlog = []
+    for k in range(1600):
+      t = T0 + k * 10 * MS
+      lv = max(0.0, lv - 4.0 * 0.01) if k >= 40 else lv
+      motion = 2 if lv > 0.5 else 1
+      if k_event is None and motion == 1 and v > 16.0:
+        k_event = k
+      frames = []
+      if k % 5 == 0:
+        tracks = {}
+        if not handover or k_event is None or k < k_event + 40:
+          tracks[0] = track(d, 0.1, lv - v, NEW_SIGNAL_4=2, TRACK_QUALITY=90, MOTION_STATE=motion)
+        if handover and k_event is not None:
+          tracks[4] = track(d, 0.6, lv - v, NEW_SIGNAL_4=2, TRACK_QUALITY=37, MOTION_STATE=1)
+        frames = radar.cycle(tracks)
+      backlog.append((t, frames))
+      if not (stall_s > 0 and k_event is not None and k_event <= k < k_event + round(stall_s / 0.01)):
+        cs = fake_cs(v=v)
+        acc.update_inputs(backlog, cs, cs.out)
+        backlog = []
+        acc.step(fake_cc(set_speed=30.0, gap=2), cs, run_law=k % 2 == 0)
+        self.assertFalse(acc.acc_faulted)
+      v = 0.0 if acc.output.stop_req else max(0.0, v + acc.tuning.actual_accel * 0.01)
+      d += (lv - v) * 0.01
+      rows.append((acc.selector_target.present, acc.selector_target.track_id, acc.output.a_req_value, v, d))
+    return k_event, rows
+
+  def check_kept(self, k_event, rows, k_new):
+    first = next(k for k, r in enumerate(rows) if r[0])
+    self.assertLess(first, k_event)
+    self.assertTrue(all(r[0] for r in rows[first:]))  # the target stays
+    self.assertNotEqual(rows[k_new][1], rows[k_event - 1][1])  # ... on the new track id
+    self.assertTrue(all(r[1] == rows[k_new][1] for r in rows[k_new:]))
+    # the stop is completed: about 4.6 m behind the lead, as without the event
+    stop = next(k for k, r in enumerate(rows) if r[3] == 0.0)
+    self.assertGreater(rows[stop][4], 4.0)
+    self.assertGreater(min(r[4] for r in rows), 4.0)
+    _, plain = self.approach()
+    self.assertAlmostEqual(rows[-1][4], plain[-1][4], delta=0.5)
+
+  def test_second_track_takes_over(self):
+    k_event, rows = self.approach(handover=True)
+    self.assertGreater(rows[k_event][3], 16.0)
+    self.check_kept(k_event, rows, k_event + 45)  # the first radar cycle without the first track: within 50 ms
+    # without the carry-over the target is dropped at the handover and the car does not stop
+    k_event, rows = self.approach(handover=True, selector=StockTargetSelector({"RS_T": 0.0}))
+    self.assertFalse(any(r[0] for r in rows[k_event + 45:]))
+
+  def test_card_stall_restarts_the_ids(self):
+    # a card stall of 0.45 s: every track id restarts; the carry-over moves the target to the lead's new track id
+    k_event, rows = self.approach(stall_s=0.45)
+    self.check_kept(k_event, rows, k_event + 45)
+    k_event, rows = self.approach(stall_s=0.45, selector=StockTargetSelector({"RS_T": 0.0}))
+    self.assertFalse(any(r[0] for r in rows[k_event + 45:]))
 
 
 if __name__ == "__main__":
