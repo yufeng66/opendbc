@@ -2,10 +2,12 @@
 Control law of the stock-like cruise: the cruise frame's acceleration request, jerk limits, comfort bands, stop request,
 target status and reference distance, as the car's own cruise unit (the ADRV) computes them.
 
-StockAccel is a line-by-line port of the reference model of the stock-cruise control-law study, version 3
+StockAccel is a line-by-line port of the reference model of the stock-cruise control-law study, version 4
 (untracked/c3x_logs_2026-12-17/stockacc_accel/stock_accel.py, class StockAccel, identified from 52 stock-cruise routes; the
 design and the scores are in report.txt there; version 3: the raw-track input stage and the kinematic floor's threshold
-NEED0, rawinput.txt). Same arithmetic in the same order, in plain Python (no numpy in the 50 Hz path):
+NEED0, rawinput.txt; version 4: a continuous input stage and a least-squares lead acceleration, smooth.txt, both switchable
+back to version 3 with INPUT_QUANTIZE = True and AL_LSQ = False). Same arithmetic in the same order, in plain Python (no numpy
+in the 50 Hz path):
   - _interp is numpy.interp for one value (same search, same formula, same end values);
   - _hat finds the cell with bisect_left, as numpy.searchsorted does;
   - the reference rounds aReqRaw and aReqValue with round(x, 2). When x came out of numpy arithmetic (a numpy scalar), numpy
@@ -29,7 +31,10 @@ The law, in short (the reference's own summary):
   5. Stop and go: StopReq when the car is nearly stopped behind a target and the law asks to brake; aReqRaw = aReqValue = 0 while
      held; release when the law asks to move off (the lead pulls away) or on gas.
   The input stage (input_mode 'raw'): the law gets the raw radar track of the target (LONG_DIST, REL_SPEED); the stage delays
-  them INPUT_DELAY frames and cuts them to the steps of the unit's own reported values, on which the tables were fitted.
+  them INPUT_DELAY frames and maps them onto the scale of the unit's own reported values, on which the tables were fitted:
+  continuously through the centers of the reported steps (version 4), or cut to those steps (INPUT_QUANTIZE, version 3).
+  The lead-acceleration term uses the least-squares slope of the lead speed over the last 0.5 s (version 4), or the end-point
+  difference (AL_LSQ False, version 3).
 
 StockLikeLaw adapts StockAccel to the mode (AccLaw interface): it runs once per sent cruise frame (50 Hz), engaged or not.
 """
@@ -83,9 +88,19 @@ INPUT_DELAY = 4                 # frames (0.08 s) between the radar cycle and th
 REL_CODE_ZERO = 164             # code of relative speed 0 in 0x389
 REL_SCALE, REL_OFFSET = 0.1025, -16.8   # the decoding the law's tables were fitted with (opendbc)
 DIST_OFFSET = 0.05              # m
+# INPUT_QUANTIZE, version 4 False: the unit's request does NOT step when its reported relative speed or distance steps
+#   (smooth.txt: at a single code flip of the reported relative speed the unit's aReqRaw moves +0.010 at once and then keeps the
+#   slope it had before; version 3's request moved +0.030 at once and stayed flat). So the unit's law runs on finer values than
+#   it reports. False: keep the raw track continuous and map it onto the scale the tables were fitted on (the center of each
+#   reported step); True: version 3 (cut to the reported steps).
+INPUT_QUANTIZE = False
 # --- inputs
 TARGET_JUMP = 3.0               # m: a distance jump against rel*dt larger than this is a new target (resets the lead filter)
 AL_WINDOW = 25                  # frames (0.5 s): lead acceleration = slope of the lead speed over this window
+# AL_LSQ, version 4 True: lead acceleration = least-squares slope over the window's AL_WINDOW + 1 points (same delay as version 3,
+#   much less noise; with continuous input the end-point difference still carried most of the extra small steps, smooth.txt);
+#   False = the end-point difference of version 3
+AL_LSQ = True
 AXF_TAU = 0.3                   # s: low-pass of the ego acceleration
 # ===============================================================================
 
@@ -239,7 +254,8 @@ class StockAccel:
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
 
   def _input_stage(self, target, d, rel):
-    """raw track -> the unit's reported (d, rel): delay INPUT_DELAY frames, then cut to the unit's steps"""
+    """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames; with INPUT_QUANTIZE cut to the
+    unit's reported steps (version 3), else continuous through the centers of those steps (version 4)"""
     if not target:
       self.rbuf = []
       return d, rel
@@ -249,11 +265,23 @@ class StockAccel:
     if len(self.rbuf) > INPUT_DELAY + 1:
       self.rbuf.pop(0)
     d0, r0 = self.rbuf[0]
-    n = int(abs(r0) * 10.0 + 1e-6)
-    if r0 < 0:
-      n = -n
-    rel_u = (REL_CODE_ZERO + n) * REL_SCALE + REL_OFFSET
-    d_u = int((d0 - DIST_OFFSET) * 10.0 + 1e-6) / 10.0
+    if INPUT_QUANTIZE:
+      n = int(abs(r0) * 10.0 + 1e-6)
+      if r0 < 0:
+        n = -n
+      rel_u = (REL_CODE_ZERO + n) * REL_SCALE + REL_OFFSET
+      d_u = int((d0 - DIST_OFFSET) * 10.0 + 1e-6) / 10.0
+    else:
+      # version 4: continuous code through the centers of the reported steps: code 164 is centered on 0, code 164 + n (n >= 1)
+      # on 0.1 n + 0.05
+      if abs(r0) < 0.15:
+        c = r0 * (10.0 / 1.5)
+      elif r0 > 0:
+        c = r0 * 10.0 - 0.5
+      else:
+        c = r0 * 10.0 + 0.5
+      rel_u = (REL_CODE_ZERO + c) * REL_SCALE + REL_OFFSET
+      d_u = d0 - DIST_OFFSET - 0.05  # the center of the reported 0.1 m step
     return d_u, rel_u
 
   # ---- schedules of the jerk limits and comfort bands (fitted tables, speed in m/s)
@@ -293,7 +321,18 @@ class StockAccel:
     else:
       self.vl_hist = []
       self.prev_d = None
-    al = (self.vl_hist[-1] - self.vl_hist[0]) / (DT * AL_WINDOW) if len(self.vl_hist) == AL_WINDOW + 1 else 0.0
+    al = 0.0
+    if len(self.vl_hist) == AL_WINDOW + 1:
+      if AL_LSQ:
+        mid = AL_WINDOW / 2.0
+        num = 0.0
+        den = 0.0
+        for j in range(AL_WINDOW + 1):
+          num += (j - mid) * self.vl_hist[j]
+          den += (j - mid) * (j - mid)
+        al = num / (den * DT)
+      else:
+        al = (self.vl_hist[-1] - self.vl_hist[0]) / (DT * AL_WINDOW)
 
     if gap_level and self.prev_gap and gap_level != self.prev_gap:
       self.gap_changed = True
@@ -406,7 +445,7 @@ class StockLikeLaw(AccLaw):
     gas       Ego.gas_pressed: carState.gasPressed = EMS16 CF_Ems_AclAct on this car
     brake     Ego.driver_braking: TCS13 DriverBraking (the reference does not use it)
     target    the target of the mode (present, raw LONG_DIST and REL_SPEED of the track at the latest radar cycle, held
-              between cycles): the model's input stage (input_mode 'raw') delays and cuts them to the unit's reported values
+              between cycles): the model's input stage (input_mode 'raw') delays them and maps them onto the unit's reported scale
   The study's driving of the model: while the main switch is off the model is not updated (reset once if it was engaged);
   the frame then carries MAIN_OFF_OUTPUT.
   StockAccParams.hold_without_target (on by default) keeps the stop hold while there is no target (StockAccel); off, the law

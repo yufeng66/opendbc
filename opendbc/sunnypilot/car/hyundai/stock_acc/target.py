@@ -14,12 +14,9 @@ Known gaps: targets that exist only in the car camera's list are not modeled (21
 beyond about 60 m are late or early against the unit.
 
 Lost radar frames (not in the reference: the car's unit does not see our CAN losses). The parser carries the track of a
-lost frame for up to two cycles with the same id (inputs.py, RADAR_CARRY_CYCLES), so the selector sees no gap. Beside that,
-an object whose last track was such a carried track keeps its state (in-path timers, "was moving", being the current
-target) for at most OBJ_KEEP_CYCLES more cycles after it is gone; the reference deletes it at once. Every other object is
-deleted at once, as in the reference: in a run without a carried track the port equals the reference on every cycle. The
-reference's own carry-over (rule 6) is unchanged: it starts in the first cycle without the target's track, also when the
-target is a kept object (a kept object does not start it again in its later absent cycles).
+lost frame for up to two cycles with the same id (inputs.py, RADAR_CARRY_CYCLES), so the selector sees no gap; a longer
+loss ends the track, and its new id when the frame returns is taken up by the reference's own carry-over (rule 6). The
+selector itself is the reference: without a carried track the port equals the reference on every cycle.
 """
 import math
 from abc import ABC, abstractmethod
@@ -89,13 +86,10 @@ MOTION_STATIONARY = 1
 MOTION_MOVING = 2
 LANE_FLAG_EGO = 2  # NEW_SIGNAL_4: in the ego lane
 CAM_INLANE = CAMERA_STATUS_IN_LANE  # car-camera slot status of the object in the ego lane (0x2d; the reference takes it in any slot)
-# radar cycles an object whose last track was carried over a lost frame keeps its state once it is gone (not in the
-# reference, which deletes it at once)
-OBJ_KEEP_CYCLES = 2
 
 
 class _Obj:
-  __slots__ = ('ever_moving', 't_in', 't_out', 'in_path', 't_cil', 'born', 'missed', 'carried')
+  __slots__ = ('ever_moving', 't_in', 't_out', 'in_path', 't_cil', 'born')
 
   def __init__(self, born):
     self.ever_moving = False
@@ -104,8 +98,6 @@ class _Obj:
     self.in_path = False
     self.t_cil = 0.0  # s matched with the car camera's in-lane object (v2)
     self.born = born  # s, time of the object's first cycle (v2)
-    self.missed = 0  # cycles in a row without a valid track of this object (OBJ_KEEP_CYCLES)
-    self.carried = False  # its latest track was carried over a lost radar frame by the parser (RadarTrack.missed > 0)
 
 
 class StockTargetSelector(TargetSelector):
@@ -173,8 +165,7 @@ class StockTargetSelector(TargetSelector):
       self.lost = None
     if self.target is not None and self.target not in alive and p['RS_T'] > 0:
       o = self.objs.get(self.target)
-      # true only in the first cycle without the track (a kept object, missed > 0, does not start the window again)
-      if o is not None and o.missed == 0 and self.last_seen is not None:
+      if o is not None and self.last_seen is not None:  # true only in the first cycle without the track
         self.lost = (self.last_seen[0], self.last_seen[1], self.last_seen[2], self.last_seen[3], o.ever_moving)
     carry = None
     if self.lost is not None:
@@ -194,8 +185,6 @@ class StockTargetSelector(TargetSelector):
       o = self.objs.get(i)
       if o is None:
         o = self.objs[i] = _Obj(t)
-      o.missed = 0
-      o.carried = trk.missed > 0
       if i == carry:
         o.ever_moving = o.ever_moving or self.lost[4]
         o.in_path = True
@@ -240,13 +229,9 @@ class StockTargetSelector(TargetSelector):
 
     for i in list(self.objs):
       if i not in alive:
-        o = self.objs[i]
-        o.missed += 1
-        if not o.carried or o.missed > OBJ_KEEP_CYCLES:
-          del self.objs[i]  # the reference deletes every absent object at once
+        del self.objs[i]
     if best is None:
-      # no target in this cycle; the current target stays while the carry-over window is open, or while it is a kept object
-      if self.lost is None and (self.target not in self.objs or self.target in alive):
+      if self.lost is None:
         self.target = None  # dropped by the rule, or the carry-over window closed
       return NO_TARGET
     if best.track_id != self.target:

@@ -357,10 +357,10 @@ class TestShaping(unittest.TestCase):
 
 # *** the target selector ***
 
-def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True, slot=None, missed=0):
+def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True, slot=None):
   return RadarTrack(slot=tid % 32 if slot is None else slot, track_id=tid, valid=valid, d_rel=d, y_rel=y, v_rel=v, motion_state=motion,
                     lane_flag=lane, age=10, state=3 if valid else 1, state_raw=3 if valid else 1, state_alt=0, track_quality=q,
-                    coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0, missed=missed)
+                    coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0)
 
 
 def cam_obj(d, y=0.0, v=0.0, status=0x23, slot=1):
@@ -536,31 +536,6 @@ class TestStockTargetSelector(unittest.TestCase):
     self.assertIsNone(r.sel.target)
     self.assertEqual(r.step([]), NO_TARGET)
     self.assertEqual((r.sel.target, r.sel.lost), (None, None))
-
-  def test_kept_object_after_a_lost_frame(self):
-    # not in the reference (OBJ_KEEP_CYCLES): an object whose last track the parser carried over a lost frame
-    # (RadarTrack.missed > 0) keeps its state for up to 2 cycles once it is gone, and stays the current target
-    r = SelectorRun()
-    r.run(5, [rtrack(1, 30.0)])
-    self.assertTrue(r.step([rtrack(1, 30.0, missed=1)]).present)
-    for n_absent in (1, 2):
-      for _ in range(n_absent):
-        self.assertEqual(r.step([]), NO_TARGET)
-      self.assertEqual((list(r.sel.objs), r.sel.target), ([1], 1))
-      born = r.sel.objs[1].born
-      self.assertTrue(r.step([rtrack(1, 30.0, missed=1)]).present)
-      self.assertEqual(r.sel.objs[1].born, born)  # the same object (the reference: a new object via the carry-over)
-    # gone for 3 cycles: deleted; the carry-over window of rule 6 (opened at the first absent cycle) keeps the target
-    r.run(3, [])
-    self.assertEqual((r.sel.objs, r.sel.target), ({}, 1))
-    # a kept object does not open the window again in its later absent cycles
-    r = SelectorRun()
-    r.run(5, [rtrack(1, 30.0)])
-    r.step([rtrack(1, 30.0, missed=1)])
-    r.step([])
-    lost = r.sel.lost
-    r.step([])
-    self.assertIs(r.sel.lost, lost)
 
   def test_arc_stops_bending_at_d_arc(self):
     # left turn 5 deg/s at 20 m/s: at 80 m the full arc lies 13.96 m left, the arc bent up to D_ARC = 50 m only 5.45 m

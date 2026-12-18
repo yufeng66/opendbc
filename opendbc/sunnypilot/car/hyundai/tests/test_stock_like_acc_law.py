@@ -7,6 +7,7 @@ import os
 import random
 import unittest
 from dataclasses import replace
+from unittest import mock
 from types import SimpleNamespace
 
 import numpy as np
@@ -68,6 +69,7 @@ class TestLawBranches(unittest.TestCase):
                                                                                               (-4.3, -4.3, -3.55, -3.55), -3.5))
     self.assertEqual((L.INPUT_DELAY, L.REL_CODE_ZERO, L.REL_SCALE, L.REL_OFFSET, L.DIST_OFFSET), (4, 164, 0.1025, -16.8, 0.05))
     self.assertEqual((L.V_STOPREQ, L.RESTART_A, L.TARGET_JUMP, L.AL_WINDOW, L.AXF_TAU), (0.85, 0.05, 3.0, 25, 0.3))
+    self.assertEqual((L.INPUT_QUANTIZE, L.AL_LSQ), (False, True))  # version 4
     self.assertEqual(L.GAP_SCALE, {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0})
     self.assertEqual((len(FIT["G"]), len(FIT["G"][0]), len(FIT["G"][0][0])), (len(FIT["g_x"]), len(FIT["g_r"]), len(FIT["g_v"])))
 
@@ -152,19 +154,37 @@ class TestLawBranches(unittest.TestCase):
   def test_input_stage(self):
     m = StockAccel()
     self.assertEqual(m.input_mode, 'raw')
-    # the unit's steps: relative speed cut toward zero to 0.1 m/s (code 164 + n), distance - 0.05 m cut down to 0.1 m
-    for rel, n in ((0.0, 0), (0.099, 0), (-0.099, 0), (0.37, 3), (-0.37, -3), (-12.0, -120), (1.0, 10)):
+    # version 4 (INPUT_QUANTIZE False): continuous, through the centers of the unit's steps. Relative speed: code 164 + c, c
+    # = 10 rel / 1.5 within +-0.15 m/s (code 164 spans -0.1 .. +0.1), else 10 rel -+ 0.5 (code 164 + n centered on 0.1 n + 0.05);
+    # distance: - 0.05 m - 0.05 m (the center of the 0.1 m step below)
+    for rel, c in ((0.0, 0.0), (0.099, 0.66), (-0.099, -0.66), (0.15, 1.0), (-0.15, -1.0), (0.37, 3.2), (-0.37, -3.2), (-12.0, -119.5),
+                   (1.0, 9.5)):
       m.reset()
-      self.assertEqual(m._input_stage(True, 50.0, rel), (int((50.0 - 0.05) * 10.0 + 1e-6) / 10.0, (164 + n) * 0.1025 + -16.8), rel)
+      d_u, rel_u = m._input_stage(True, 50.0, rel)
+      self.assertAlmostEqual(d_u, 49.9, places=12)
+      self.assertAlmostEqual(rel_u, (164 + c) * 0.1025 + -16.8, places=12, msg=rel)
+    # continuous across the step edges (the code is continuous at +-0.15 m/s; no jump at +-0.1 m/s)
+    for edge in (0.15, -0.15, 0.1, -0.1, 0.2):
+      m.reset()
+      lo = m._input_stage(True, 50.0, edge - 1e-9)[1]
+      m.reset()
+      self.assertAlmostEqual(m._input_stage(True, 50.0, edge + 1e-9)[1], lo, places=6)
     m.reset()
-    self.assertEqual(m._input_stage(True, 42.37, 0.0)[0], 42.3)
-    self.assertEqual(m._input_stage(True, 42.36, 0.0)[0], 42.3)
+    self.assertAlmostEqual(m._input_stage(True, 42.37, 0.0)[0], 42.27, places=12)
+    # version 3 (INPUT_QUANTIZE True): relative speed cut toward zero to 0.1 m/s (code 164 + n), distance - 0.05 m cut down to 0.1 m
+    with mock.patch.object(L, 'INPUT_QUANTIZE', True):
+      for rel, n in ((0.0, 0), (0.099, 0), (-0.099, 0), (0.37, 3), (-0.37, -3), (-12.0, -120), (1.0, 10)):
+        m.reset()
+        self.assertEqual(m._input_stage(True, 50.0, rel), (int((50.0 - 0.05) * 10.0 + 1e-6) / 10.0, (164 + n) * 0.1025 + -16.8), rel)
+      m.reset()
+      self.assertEqual(m._input_stage(True, 42.37, 0.0)[0], 42.3)
+      self.assertEqual(m._input_stage(True, 42.36, 0.0)[0], 42.3)
     # delayed INPUT_DELAY frames: frame k gets the value of frame k - 4 (from the first value of the object on)
     m.reset()
     got = [m._input_stage(True, 40.0 + 0.5 * k, -0.5)[0] for k in range(10)]
-    self.assertEqual(got, [int((40.0 + 0.5 * max(k - 4, 0) - 0.05) * 10.0 + 1e-6) / 10.0 for k in range(10)])
+    self.assertEqual(got, [40.0 + 0.5 * max(k - 4, 0) - 0.05 - 0.05 for k in range(10)])
     # another object (a jump of more than TARGET_JUMP + |rel| * 3 frames): no older values of it
-    self.assertEqual(m._input_stage(True, 20.0, -0.5)[0], 19.9)
+    self.assertAlmostEqual(m._input_stage(True, 20.0, -0.5)[0], 19.9, places=12)
     self.assertEqual(len(m.rbuf), 1)
     # a jump of 2.5 m (below TARGET_JUMP): the same object, the delay goes on
     m._input_stage(True, 22.5, -0.5)
@@ -195,6 +215,21 @@ class TestLawBranches(unittest.TestCase):
     self.assertEqual(o["aReqRaw"], round(cap, 2))
     self.assertEqual(o["aReqRaw"], 1.89)
     self.assertNotEqual(float(round(np.float64(cap), 2)), 1.89)
+
+  def test_lead_acceleration_least_squares(self):
+    # one step of +0.5 m/s in the lead speed, 10 frames into the window. Version 4 (AL_LSQ): the least-squares slope over the 26
+    # values; version 3: the end-point difference over 0.5 s
+    def run_al():
+      m = StockAccel(input_mode='unit')
+      rels = [0.0] * 10 + [0.5] * 16
+      return [m.update(True, 20.0, 20.0 / MPH, 0.0, 70.0, 2, True, 40.0, r)["al"] for r in rels][-1]
+    vl = [20.0] * 10 + [20.5] * 16
+    num = sum((j - 12.5) * vl[j] for j in range(26))
+    den = sum((j - 12.5) ** 2 for j in range(26))
+    self.assertAlmostEqual(run_al(), num / (den * L.DT), places=9)
+    self.assertAlmostEqual(run_al(), 1.3675, places=4)  # m/s^2
+    with mock.patch.object(L, 'AL_LSQ', False):
+      self.assertAlmostEqual(run_al(), 0.5 / 0.5, places=9)  # 1.0 m/s^2
 
   def test_lead_acceleration_and_its_reset_on_a_target_jump(self):
     m = StockAccel(input_mode='unit')  # the lead filter on the values as given
