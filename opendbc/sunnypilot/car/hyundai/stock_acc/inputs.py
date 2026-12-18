@@ -33,6 +33,8 @@ CAMERA_LAT_SCALE = 0.0941  # left positive
 CAMERA_VREL_SCALE = 0.01204
 CAMERA_VREL_OFFSET = 2.304
 
+SET_SPEED_UNSET_KPH = 250.0  # hudControl.setSpeed at or above this (km/h) is openpilot's unset set speed (255 km/h)
+
 RADAR_CYCLE_HISTORY = 100
 # cycles completed in one card step that get a snapshot of their own (normally 1, 2 when a step is late); the older ones of a
 # longer backlog (at start) are counted but not decoded
@@ -50,6 +52,11 @@ RADAR_SIGNALS = frozenset({"CHECKSUM", "COUNTER"} | {
 # more than 3 m against the previous cycle's distance + REL_SPEED * dt; any gap of more than 0.3 s between cycles starts new ids.
 TRACK_ID_JUMP_M = 3.0
 TRACK_ID_MAX_GAP_S = 0.3
+# A radar frame that did not arrive in a cycle (lost, or failed its checksum or counter) is no news, not an empty slot (not in
+# the study's rule: the car's unit does not see our CAN losses): its two slots keep their last track, the distance advanced by
+# REL_SPEED x dt, with the same id, for at most RADAR_CARRY_CYCLES missed cycles in a row (RadarTrack.missed counts them). A
+# frame that arrived and says the slot is empty empties it. Longer losses and gaps above TRACK_ID_MAX_GAP_S: the rule above.
+RADAR_CARRY_CYCLES = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +81,7 @@ class RadarTrack:
   rel_accel: float = 0.0  # m/s^2
   rel_lat_speed: float = 0.0  # m/s
   object_id: int = 0
+  missed: int = 0  # radar cycles in a row this slot's frame did not arrive and the track was carried (RADAR_CARRY_CYCLES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +173,7 @@ class Cruise:
   gap: int = 0  # 1-4, hudControl.leadDistanceBars
   main_on: bool = False
   set_speed_mph: float = 0.0  # the set speed of the sent SCC12 VSetDis, in mph (below)
+  set_speed_valid: bool = True  # False while openpilot's set speed is unset (V_CRUISE_UNSET, 255 km/h: sent as VSetDis 158 mph)
 
   @staticmethod
   def from_car_control(CC, CS) -> 'Cruise':
@@ -174,9 +183,11 @@ class Cruise:
     is_metric = bool(getattr(CS, "is_metric", False))
     set_speed_in_units = CC.hudControl.setSpeed * (CV.MS_TO_KPH if is_metric else CV.MS_TO_MPH)
     vsetdis = (int(math.floor(set_speed_in_units + 0.5)) & 0xFF) if main_on else 0
+    # unset: openpilot's V_CRUISE_UNSET (255 km/h) as hudControl.setSpeed; the highest valid set speed is V_CRUISE_MAX (145 km/h)
+    set_speed_valid = CC.hudControl.setSpeed * CV.MS_TO_KPH < SET_SPEED_UNSET_KPH
     return Cruise(enabled=bool(CC.enabled), long_active=bool(CC.longActive), override=bool(CC.cruiseControl.override),
                   set_speed=float(CC.hudControl.setSpeed), gap=int(CC.hudControl.leadDistanceBars), main_on=main_on,
-                  set_speed_mph=vsetdis * CV.KPH_TO_MPH if is_metric else float(vsetdis))
+                  set_speed_mph=vsetdis * CV.KPH_TO_MPH if is_metric else float(vsetdis), set_speed_valid=bool(set_speed_valid))
 
 
 class RadarTrackParser:
@@ -221,16 +232,19 @@ class RadarTrackParser:
     for i, name in enumerate(self.msg_names):
       msg = parser.vl[name]
       for j, prefix in enumerate(spec.track_prefixes):
+        slot = i * 2 + j
+        prev = self._prev_slots.get(slot)
         ts = get_track_ts_nanos(parser, name, spec, prefix)
         if ts == 0 or ts <= prev_cycle:
-          continue  # not received in this cycle (lost or failed its checksum)
+          # not received in this cycle (lost, or failed its checksum or counter): carry the slot's last track (RADAR_CARRY_CYCLES)
+          if prev is not None and prev.missed < RADAR_CARRY_CYCLES and dt <= TRACK_ID_MAX_GAP_S:
+            tracks.append(replace(prev, d_rel=prev.d_rel + prev.v_rel * dt, missed=prev.missed + 1))
+          continue
         state = get_radar_track_state(spec, msg, prefix)
         if state == 0:
           continue
         d_rel, y_rel, v_rel = decode_radar_track(spec, msg, prefix)
-        slot = i * 2 + j
         age = int(msg[f"{prefix}AGE"])
-        prev = self._prev_slots.get(slot)
         if prev is None or age < prev.age - 1 or abs(d_rel - prev.d_rel - prev.v_rel * dt) > TRACK_ID_JUMP_M or dt > TRACK_ID_MAX_GAP_S:
           track_id = self._next_track_id
           self._next_track_id += 1

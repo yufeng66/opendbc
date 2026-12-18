@@ -180,14 +180,47 @@ class TestInputs(unittest.TestCase):
     self.assertEqual(mine, ri)
 
   def test_radar_frame_lost_in_cycle(self):
-    tracks = {0: track(20.0), 2: track(40.0)}
-    self.inputs.update([(T0, self.radar.cycle(tracks))])
-    frames = self.radar.cycle(tracks)
-    bad = bytearray(frames[1][1])  # 0x211 carries slot 2
-    bad[9] ^= 0xFF
-    frames[1] = (frames[1][0], bytes(bad), frames[1][2])
-    self.inputs.update([(T0 + 50 * MS, frames)])
-    self.assertEqual([t.slot for t in self.inputs.radar_frame.tracks], [0])
+    # a frame that did not arrive (lost, or failed its checksum) is no news: its slots keep their last track and id, the
+    # distance advanced by REL_SPEED x dt, for at most RADAR_CARRY_CYCLES (2) missed cycles in a row
+    def tracks_of(k, frames):
+      self.inputs.update([(T0 + k * 50 * MS, frames)])
+      return {t.slot: t for t in self.inputs.radar_frame.tracks}
+
+    def corrupt(frames, idx):
+      bad = bytearray(frames[idx][1])
+      bad[9] ^= 0xFF
+      frames[idx] = (frames[idx][0], bytes(bad), frames[idx][2])
+      return frames
+
+    t = tracks_of(0, self.radar.cycle({0: track(20.0), 2: track(40.0, v=-4.0), 3: track(55.0)}))
+    ids = {s: trk.track_id for s, trk in t.items()}
+    # 0x211 (slots 2 and 3) fails its checksum
+    t = tracks_of(1, corrupt(self.radar.cycle({0: track(20.0), 2: track(39.8, v=-4.0), 3: track(55.0)}), 1))
+    self.assertEqual(sorted(t), [0, 2, 3])
+    self.assertEqual({s: trk.track_id for s, trk in t.items()}, ids)
+    self.assertEqual((t[2].missed, t[3].missed, t[0].missed), (1, 1, 0))
+    self.assertAlmostEqual(t[2].d_rel, 40.0 - 4.0 * 0.05, places=4)
+    # 0x211 missing from the cycle (lost on the bus): carried a second time
+    t = tracks_of(2, [f for f in self.radar.cycle({0: track(20.0)}) if f[0] != 0x211])
+    self.assertEqual((t[2].missed, t[2].track_id), (2, ids[2]))
+    self.assertAlmostEqual(t[2].d_rel, 40.0 - 4.0 * 0.10, places=4)
+    # it arrives again: the same object (the distance follows the carried one), same id, no longer carried
+    t = tracks_of(3, self.radar.cycle({0: track(20.0), 2: track(39.4, v=-4.0), 3: track(55.0)}))
+    self.assertEqual((t[2].missed, t[2].track_id, t[3].track_id), (0, ids[2], ids[3]))
+    # three missed cycles in a row: the slot is empty from the third on; when it comes back, a new object
+    for k in (4, 5, 6):
+      t = tracks_of(k, [f for f in self.radar.cycle({0: track(20.0)}) if f[0] != 0x211])
+      self.assertEqual(2 in t, k < 6, k)
+    t = tracks_of(7, self.radar.cycle({0: track(20.0), 2: track(38.2, v=-4.0)}))
+    self.assertNotEqual(t[2].track_id, ids[2])
+    self.assertEqual(t[0].track_id, ids[0])
+    # a frame that arrived and says the slot is empty: empty at once
+    t = tracks_of(8, self.radar.cycle({0: track(20.0)}))
+    self.assertEqual(sorted(t), [0])
+    # no carry over a gap above TRACK_ID_MAX_GAP_S (every id is new anyway)
+    t = tracks_of(9, self.radar.cycle({0: track(20.0), 2: track(30.0)}))
+    t = tracks_of(16, [f for f in self.radar.cycle({0: track(20.0)}) if f[0] != 0x211])
+    self.assertEqual(sorted(t), [0])
 
   def test_radar_backlog(self):
     # several cycles in one card step: each gets its own snapshot, up to RADAR_SNAPSHOTS_PER_UPDATE (the newest)
@@ -480,15 +513,29 @@ class TestStockTargetSelector(unittest.TestCase):
     self.assertFalse(out[-1].present)
     r.run(5, [rtrack(1, 30.0)])
     self.assertTrue(r.step([rtrack(1, 30.0)]).present)
-    # the target's track ends: no target; its state is gone (a track with this id must enter again)
-    self.assertEqual(r.step([]), NO_TARGET)
-    self.assertEqual(r.sel.objs, {})
-    self.assertFalse(r.step([rtrack(1, 30.0)]).present)
-    # a cycle as not valid also clears its state
-    r.run(5, [rtrack(1, 30.0)])
-    self.assertTrue(r.step([rtrack(1, 30.0)]).present)
+    # the target absent for 1-2 cycles (no valid track with its id): no target in those cycles, but it keeps its state and
+    # stays the current target (not in the reference: OBJ_KEEP_CYCLES)
+    for n_absent in (1, 2):
+      for _ in range(n_absent):
+        self.assertEqual(r.step([]), NO_TARGET)
+      self.assertEqual((list(r.sel.objs), r.sel.target), ([1], 1))
+      self.assertTrue(r.step([rtrack(1, 30.0)]).present)
+    # also as not valid for a cycle
     self.assertFalse(r.step([rtrack(1, 30.0, valid=False)]).present)
+    self.assertTrue(r.step([rtrack(1, 30.0)]).present)
+    # absent for 3 cycles: its state is gone (a track with this id must enter again)
+    r.run(3, [])
+    self.assertEqual((r.sel.objs, r.sel.target), ({}, None))
     self.assertFalse(r.step([rtrack(1, 30.0)]).present)
+    # a target dropped by the rule (here: out of the path) is no longer the current target, also when it is absent next
+    r = SelectorRun()
+    r.run(6, [rtrack(1, 30.0)])
+    self.assertTrue(r.step([rtrack(1, 30.0)]).present)
+    out = r.run(3, [rtrack(1, 30.0, y=4.0)])  # leaves after T_OUT (0.15 s: 3 cycles at 0.05 s)
+    self.assertFalse(out[-1].present)
+    self.assertIsNone(r.sel.target)
+    self.assertEqual(r.step([]), NO_TARGET)
+    self.assertIsNone(r.sel.target)
 
   def test_reset(self):
     r = SelectorRun()
@@ -624,6 +671,7 @@ class FixedLaw(AccLaw):
   def update(self, t, target, ego, cruise, raw_upper=math.inf):
     self.calls += 1
     self.raw_upper = raw_upper
+    self.target = target
     return self.out
 
   def reset(self):
@@ -715,11 +763,14 @@ class TestStockLikeAcc(unittest.TestCase):
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertFalse(acc.radar_stale)
     self.assertTrue(acc.target.present)
+    self.assertEqual(acc.law.target, RADAR_TARGET)  # the law gets the held target
 
     acc.update_inputs([(T0 + 310 * MS, self.cam.frames({}))])
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertTrue(acc.radar_stale)
     self.assertEqual(acc.target, NO_TARGET)
+    self.assertEqual((acc.law.target, acc.law_target), (NO_TARGET, NO_TARGET))  # not the selector's held target
+    self.assertEqual(acc.selector_target, RADAR_TARGET)
     self.assertFalse(acc.lead_data.lead_visible)
     self.assertEqual(acc.law.raw_upper, 0.0)  # no positive request: the bound the law's ramp sees
     self.assertFalse(acc.acc_faulted)
@@ -784,6 +835,34 @@ class TestStockLikeAcc(unittest.TestCase):
       acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertTrue(acc.input_fault)
     self.assertFalse(acc.faulted)
+
+  def test_engagement_with_a_stale_radar(self):
+    # known behavior (review 2026-12-18, F3): the input fault is armed only while engaged, so engaging with a radar that
+    # stopped is possible; the fault rises on the first engaged frame once the radar is older than radar_fault_s
+    acc = self.make()
+    for k in range(20):
+      feed(acc, [(T0 + k * 50 * MS, self.radar.cycle({0: track(30.0)}))])
+      acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+    # the radar stops; 3 s later the driver engages: input fault at once
+    acc.update_inputs([(T0 + 950 * MS + 3000 * MS, self.cam.frames({}))])
+    acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+    self.assertFalse(acc.acc_faulted)
+    acc.step(fake_cc(), fake_cs(), run_law=True)
+    self.assertTrue(acc.input_fault and acc.acc_faulted)
+    self.assertFalse(acc.faulted)
+    # the radar stopped 0.5 s before the engagement: engaged with no target and no positive request until its age passes
+    # radar_fault_s, then the input fault
+    acc = self.make()
+    for k in range(20):
+      feed(acc, [(T0 + k * 50 * MS, self.radar.cycle({0: track(30.0)}))])
+    t_last = T0 + 950 * MS
+    for k in range(60):
+      t = t_last + 500 * MS + k * 10 * MS
+      acc.update_inputs([(t, self.cam.frames({}))])
+      acc.step(fake_cc(), fake_cs(), run_law=True)
+      age = (t - t_last) * 1e-9
+      self.assertEqual(acc.input_fault, age > DEFAULT_PARAMS.radar_fault_s, k)
+      self.assertEqual((acc.law_target, acc.law.raw_upper), (NO_TARGET, 0.0))
 
   def test_card_start_with_a_can_backlog(self):
     # the first card step gets seconds of CAN at once: the cycles in it count, the radar age is that of the newest cycle
@@ -867,7 +946,7 @@ class TestStockLikeAcc(unittest.TestCase):
     cs, _ = ci.update([(T0, [])])
     self.assertTrue(cs.accFaulted)
     # unknown parameter value: also a software fault at start
-    self.assertTrue(StockLikeAcc(self.CP, params=StockAccParams(target_timing="bogus")).faulted)
+    self.assertTrue(StockLikeAcc(self.CP, params=StockAccParams(speed_profile="bogus")).faulted)
     self.assertFalse(StockLikeAcc(self.CP).faulted)
 
 
@@ -1311,6 +1390,98 @@ class TestFaultPath(unittest.TestCase):
     out = structs.CarState()
     update_stock_like_acc_inputs(SimpleNamespace(), [], out)
     self.assertFalse(out.accFaulted)
+
+
+class TestLostRadarFrame(unittest.TestCase):
+  """A radar CAN frame that does not arrive (review 2026-12-18, F2; its proofs approach_lost_frame.py and standstill_blip.py).
+  The real mode (parsers, selector, law, shaping) on packed radar frames; the ego follows aReqValue (an ideal car), and the
+  car's brake holds it while StopReq is set."""
+
+  def setUp(self):
+    self.CP = make_ci().CP
+
+  def approach(self, drop: bool):
+    # ego at 20 m/s, a lead 120 m ahead at 8 m/s brakes at 4 m/s^2 to a stop; the radar classes the stopped lead stationary
+    # (motion state 1, as in 81 % of such cycles in the stock data above 10 m/s). One frame of the target's slot is lost
+    # while the ego is still above 16 m/s
+    acc = StockLikeAcc(self.CP)
+    radar = RadarCan()
+    v, d, lv = 20.0, 120.0, 8.0
+    lost_at = None
+    rows = []
+    for k in range(1600):
+      t = T0 + k * 10 * MS
+      lv = max(0.0, lv - 4.0 * 0.01) if k >= 40 else lv
+      motion = 2 if lv > 0.5 else 1
+      frames = []
+      if k % 5 == 0:
+        frames = radar.cycle({0: track(d, 0.1, lv - v, NEW_SIGNAL_4=2, TRACK_QUALITY=90, MOTION_STATE=motion)})
+        if drop and lost_at is None and motion == 1 and v > 16.0:
+          frames = frames[1:]  # 0x210 (slots 0 and 1) lost in this cycle
+          lost_at = k
+      cs = fake_cs(v=v)
+      acc.update_inputs([(t, frames)], cs, cs.out)
+      acc.step(fake_cc(set_speed=30.0, gap=2), cs, run_law=k % 2 == 0)
+      self.assertFalse(acc.acc_faulted)
+      v = 0.0 if acc.output.stop_req else max(0.0, v + acc.tuning.actual_accel * 0.01)
+      d += (lv - v) * 0.01
+      rows.append((acc.selector_target.present, acc.output.a_req_value, v, d))
+    return lost_at, rows
+
+  def test_approach_to_a_stopped_lead(self):
+    lost_at, drop = self.approach(True)
+    _, keep = self.approach(False)
+    self.assertIsNotNone(lost_at)
+    first = next(k for k, r in enumerate(keep) if r[0])
+    self.assertLess(first, lost_at)
+    # the target stays through the loss (before: a new track id that "never moved", not taken again above 15 m/s)
+    self.assertTrue(all(r[0] for r in drop[first:]))
+    # the same stop as without the loss (at about 4.6 m; the law then creeps toward its 3.5 m standstill distance)
+    stop = next(k for k, r in enumerate(drop) if r[2] == 0.0)
+    self.assertGreater(drop[stop][3], 4.0)
+    self.assertTrue(all(r[2] < 0.2 for r in drop[stop:]))
+    self.assertGreater(min(r[3] for r in drop), 4.0)
+    self.assertAlmostEqual(drop[-1][3], keep[-1][3], delta=0.5)
+    self.assertLess(max(abs(a[1] - b[1]) for a, b in zip(drop, keep, strict=True)), 0.05)
+
+  def standstill(self, lose, params=DEFAULT_PARAMS, lead_until=600):
+    # standstill behind a stopped lead (StopReq held); lose(k, frames) -> the frames that arrive; the radar reports the lead
+    # until step lead_until, then an empty slot
+    acc = StockLikeAcc(self.CP, params=params)
+    radar = RadarCan()
+    rows = []
+    for k in range(600):
+      t = T0 + k * 10 * MS
+      frames = []
+      if k % 5 == 0:
+        lead = {0: track(3.3, 0.2, 0.0, NEW_SIGNAL_4=2, TRACK_QUALITY=90, MOTION_STATE=2)} if k < lead_until else {}
+        frames = lose(k, radar.cycle(lead))
+      cs = fake_cs(v=0.0)
+      acc.update_inputs([(t, frames)], cs, cs.out)
+      acc.step(fake_cc(set_speed=25.0, gap=2), cs, run_law=k % 2 == 0)
+      if k % 2 == 0:
+        o = acc.output
+        rows.append((k, acc.selector_target.present, o.stop_req, o.a_req_raw, o.a_req_value, acc.acc_faulted))
+    return rows
+
+  def test_standstill_hold(self):
+    # one lost frame of the target's slot: the target and the hold stay (before: StopReq 1 -> 0 for 0.26 s)
+    rows = self.standstill(lambda k, frames: frames[1:] if k == 300 else frames)
+    held = [r for r in rows if r[0] >= 200]
+    self.assertTrue(all(r[1] and r[2] and r[3] == 0.0 and r[4] == 0.0 and not r[5] for r in held))
+    # 0.35 s without radar frames: the radar goes stale, the law has no target; the hold stays (hold_without_target)
+    rows = self.standstill(lambda k, frames: [] if 300 <= k < 335 else frames)
+    held = [r for r in rows if r[0] >= 200]
+    self.assertTrue(all(r[2] and r[3] == 0.0 and r[4] == 0.0 and not r[5] for r in held))
+    # the lead's track ends (the lead turns away; the radar reports the slot empty): no target, the hold stays
+    # (hold_without_target); with it off, the reference's hold ends and the car would drive off toward the set speed
+    rows = self.standstill(lambda k, frames: frames, lead_until=300)
+    held = [r for r in rows if r[0] >= 200]
+    self.assertFalse(any(r[1] for r in rows if r[0] >= 310))
+    self.assertTrue(all(r[2] and r[3] == 0.0 and r[4] == 0.0 and not r[5] for r in held))
+    rows = self.standstill(lambda k, frames: frames, StockAccParams(hold_without_target=False), lead_until=300)
+    self.assertFalse(rows[-1][2])
+    self.assertGreater(rows[-1][4], 0.5)
 
 
 if __name__ == "__main__":

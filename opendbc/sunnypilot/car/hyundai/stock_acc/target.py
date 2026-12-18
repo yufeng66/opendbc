@@ -12,6 +12,11 @@ the raw values of the track at the cycle.
 
 Known gaps: targets that exist only in the car camera's list are not modeled (21 events in 17 h of stock cruise); takes
 beyond about 60 m are late or early against the unit.
+
+Not in the reference (the car's unit does not see our CAN losses): an object that is absent from a cycle (no valid track
+with its id) keeps its state (in-path timers, "was moving", and being the current target) for at most OBJ_KEEP_CYCLES
+cycles; the reference deletes it at once. Together with the parser's carry-over of a lost radar frame (inputs.py,
+RADAR_CARRY_CYCLES) one lost frame no longer restarts the target.
 """
 import math
 from abc import ABC, abstractmethod
@@ -69,16 +74,18 @@ STOCK_TARGET_PARAMS = dict(
 MOTION_STATIONARY = 1
 MOTION_MOVING = 2
 LANE_FLAG_EGO = 2  # NEW_SIGNAL_4: in the ego lane
+OBJ_KEEP_CYCLES = 2  # radar cycles an absent object keeps its state (not in the reference, which deletes it at once)
 
 
 class _Obj:
-  __slots__ = ('ever_moving', 't_in', 't_out', 'in_path')
+  __slots__ = ('ever_moving', 't_in', 't_out', 'in_path', 'missed')
 
   def __init__(self):
     self.ever_moving = False
     self.t_in = 0.0
     self.t_out = 0.0
     self.in_path = False
+    self.missed = 0  # cycles in a row without a valid track of this object (OBJ_KEEP_CYCLES)
 
 
 class StockTargetSelector(TargetSelector):
@@ -135,6 +142,7 @@ class StockTargetSelector(TargetSelector):
       o = self.objs.get(i)
       if o is None:
         o = self.objs[i] = _Obj()
+      o.missed = 0
       if trk.motion_state == MOTION_MOVING:
         o.ever_moving = True
       # lane window with hysteresis
@@ -168,9 +176,13 @@ class StockTargetSelector(TargetSelector):
 
     for i in list(self.objs):
       if i not in alive:
-        del self.objs[i]
+        o = self.objs[i]
+        o.missed += 1
+        if o.missed > OBJ_KEEP_CYCLES:
+          del self.objs[i]
     if best is None:
-      self.target = None
+      if self.target not in self.objs or self.target in alive:
+        self.target = None  # an absent target that keeps its state stays the current target (no target in this cycle)
       return NO_TARGET
     self.target = best.track_id
     return Target(present=True, source=TargetSource.RADAR, track_id=best.track_id, d_rel=best.d_rel, v_rel=best.v_rel)

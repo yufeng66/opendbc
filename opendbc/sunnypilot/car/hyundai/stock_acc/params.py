@@ -30,13 +30,10 @@ class StockAccParams:
   speed_profile: str = 'A'
   gap3_profile: str = 'auto'
 
-  # the target the law gets (the cluster fields always show the held target):
-  #   'held': the selector's latest target, raw radar track values, held between radar cycles
-  #   'delayed': the same, target_delay_s later
-  #   'delayed_quantized': delayed and quantised like the unit's own fields (distance 0.1 m, relative speed 0.1025 m/s)
-  # choice: the end-to-end replay of 2026-12-18 (untracked/stockacc_build/e2e_law.py)
-  target_timing: str = 'held'
-  target_delay_s: float = 0.10
+  # stop hold without a target (not in the car's unit as modeled): while the law holds the car at a stop (StopReq) and the
+  # target is lost (radar frame lost, radar stale, the selector drops it), the hold stays until gas, a target that the law
+  # moves off for, or longitudinal control inactive. Off: the reference law (the hold ends when the speed control asks to move).
+  hold_without_target: bool = True
 
   # "radar alive but empty": the radar sends complete cycles with zero valid tracks while the camera reports an object
   # ahead, continuously for longer than radar_empty_fault_s while engaged -> input fault. None = check off.

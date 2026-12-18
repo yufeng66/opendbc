@@ -21,10 +21,20 @@ Faults, two classes:
     radar_fault_s of engaged time), or the radar-empty check (off by default). CarState reports accFaulted while it lasts
     and until the inputs were healthy for input_recover_s; then it clears by itself and the driver can engage again. The
     mode keeps sending its own frames (no target and no positive request while the radar is stale).
+
+Known behaviors, accepted (second review of 2026-12-18):
+  - Engagement with a radar that is already dead: the input fault is armed only while engaged, so the driver can engage; the
+    fault then rises on the first engaged frame (radar older than radar_fault_s; between radar_stale_s and radar_fault_s:
+    after up to 0.7 s engaged with no target and no positive request), and openpilot disengages with an alert. A fault while
+    disengaged ("no entry") would also switch off openpilot's steering, so it is not raised then.
+  - Radar stale while braking: the bound of 0 (no positive request) lets a brake request fade at the ramp's jerk; when the
+    input fault then disengages openpilot, aReqValue steps to 0.
+  - After a software fault the car controller sends today's frames (openpilot's own request) for the 1-3 frames until
+    openpilot disengages, so aReqValue can step once.
+  - The cluster fields (ACC_ObjDist in whole meters, ACC_ObjRelSpd with the DBC scale 0.1 / -20) are encoded as in today's
+    path, not with the unit's own scale (relative speed raw x 0.1025 - 16.8). Display only.
 """
 import math
-from collections import deque
-from dataclasses import replace
 
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import HyundaiFlags
@@ -43,50 +53,6 @@ def object_gap(d_rel: float, present: bool) -> int:
   if not present or d_rel == 0:
     return 0
   return 2 if d_rel < 20 else 3 if d_rel < 25 else 4 if d_rel < 30 else 5
-
-
-TARGET_TIMINGS = ('held', 'delayed', 'delayed_quantized')
-TARGET_HISTORY = 16  # radar cycles kept for the delayed target (0.8 s at 20 Hz)
-
-
-def quantize_target(target: Target) -> Target:
-  """the unit's own field resolution: distance as 0x421 ACC_ObjDist (11 bits x 0.1 m), relative speed as 0x389 (9 bits,
-  raw x 0.1025 - 16.8 m/s, the study's decoding)"""
-  d_raw = min(max(int(math.floor(target.d_rel / 0.1 + 0.5)), 0), 2047)
-  v_raw = min(max(int(math.floor((target.v_rel + 16.8) / 0.1025 + 0.5)), 0), 511)
-  return replace(target, d_rel=d_raw * 0.1, v_rel=v_raw * 0.1025 - 16.8)
-
-
-class TargetTiming:
-  """The target the law gets (StockAccParams.target_timing): the held target, or the target of target_delay_s ago (the
-  latest radar cycle at or before that time), optionally quantised like the unit's fields."""
-
-  def __init__(self, timing: str = 'held', delay_s: float = 0.10):
-    if timing not in TARGET_TIMINGS:
-      raise ValueError(f"unknown target timing {timing!r}")
-    self.timing = timing
-    self.delay_nanos = int(round(delay_s * 1e9))
-    self.history: deque[tuple[int, Target]] = deque(maxlen=TARGET_HISTORY)
-
-  def push(self, t_nanos: int, target: Target) -> None:
-    """the selector's target of the radar cycle completed at t_nanos"""
-    self.history.append((t_nanos, target))
-
-  def target(self, t_nanos: int, held: Target, radar_stale: bool) -> Target:
-    """held: the selector's held target; no target while the radar is stale (for every timing)"""
-    if radar_stale:
-      return NO_TARGET
-    if self.timing == 'held':
-      return held
-    cut = t_nanos - self.delay_nanos
-    target = NO_TARGET
-    for t_cycle, cycle_target in reversed(self.history):
-      if t_cycle <= cut:
-        target = cycle_target
-        break
-    if self.timing == 'delayed_quantized' and target.present:
-      target = quantize_target(target)
-    return target
 
 
 class StockLikeAcc:
@@ -109,7 +75,9 @@ class StockLikeAcc:
     self.selector_cycle = 0  # RadarFrame.cycles at the latest selector call
     self.cruise = Cruise()  # cruise state of the latest car controller step (the selector runs before it)
     self.target: Target = NO_TARGET  # the held target: the selector's, or none while the radar is stale (cluster fields)
-    self.law_target: Target = NO_TARGET  # the target the law gets (StockAccParams.target_timing)
+    # the target the law gets: the held target (raw track values; the law's input stage delays and cuts them like the unit's
+    # reported values)
+    self.law_target: Target = NO_TARGET
     self.output = AccOutput()  # last shaped output
     self.radar_stale = True
     self._radar_empty_since = 0  # CAN time the radar-empty condition began, 0 = not active
@@ -120,9 +88,7 @@ class StockLikeAcc:
     self.selector = selector
     self.law = law
     self.inputs: StockAccInputs | None = None
-    self.timing = TargetTiming()
     try:
-      self.timing = TargetTiming(params.target_timing, params.target_delay_s)
       self.selector = selector if selector is not None else StockTargetSelector()
       self.law = law if law is not None else StockLikeLaw(params)
       self.inputs = StockAccInputs(CP)
@@ -177,7 +143,6 @@ class StockLikeAcc:
       self.latch_fault(f"target not finite: {target}")
       return
     self.selector_target = target
-    self.timing.push(radar.t_nanos, target)
 
   # *** control step (car controller) ***
   def step(self, CC, CS, run_law: bool) -> None:
@@ -209,7 +174,7 @@ class StockLikeAcc:
       self.lead_data = self._lead_data(target)
 
     if run_law:
-      self.law_target = self.timing.target(t_nanos, self.selector_target, self.radar_stale)
+      self.law_target = self.target  # no target while the radar is stale
       raw_upper = raw_upper_bound(p, radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation),
                                   planner_accel=float(CC.actuators.accel))
       out = self.law.update(t, self.law_target, ego, cruise, raw_upper)

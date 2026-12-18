@@ -2,28 +2,34 @@
 Control law of the stock-like cruise: the cruise frame's acceleration request, jerk limits, comfort bands, stop request,
 target status and reference distance, as the car's own cruise unit (the ADRV) computes them.
 
-StockAccel is a line-by-line port of the reference model of the stock-cruise control-law study
+StockAccel is a line-by-line port of the reference model of the stock-cruise control-law study, version 3
 (untracked/c3x_logs_2026-12-17/stockacc_accel/stock_accel.py, class StockAccel, identified from 52 stock-cruise routes; the
-design and the scores are in report.txt there). Same arithmetic in the same order, in plain Python (no numpy in the 50 Hz path):
+design and the scores are in report.txt there; version 3: the raw-track input stage and the kinematic floor's threshold
+NEED0, rawinput.txt). Same arithmetic in the same order, in plain Python (no numpy in the 50 Hz path):
   - _interp is numpy.interp for one value (same search, same formula, same end values);
   - _hat finds the cell with bisect_left, as numpy.searchsorted does;
   - the reference rounds aReqRaw and aReqValue with round(x, 2). When x came out of numpy arithmetic (a numpy scalar), numpy
     rounds as rint(x * 100) / 100, which differs from Python's round in rare ties. The port keeps track of that ("_np" flags) and
     rounds each value the way the reference does (on the study's 2.6 million frames no tie occurred).
 The parity test (tests/test_stock_like_acc_law.py, TestLawParity) checks every output field on recorded inputs.
+Not in the reference (each off = the reference): raw_max (the mode's upper bound before the ramp), hold_without_target, and
+in StockLikeLaw the stand-ins for an unset set speed and for a gap level outside 1-4.
 
 The law, in short (the reference's own summary):
   1. Speed control: the cluster-speed error to the set speed, in steps of 0.5 mph, times a fixed gain per step
      (+0.07 m/s^2 per step below the set speed, -0.08 per step above it), capped by an acceleration limit that falls with speed.
   2. Distance control (only with a target): a lookup table of (gap error / speed, relative speed, speed) plus a lead-acceleration
      term and an ego-acceleration term; gap error = distance - reference distance of the gap policy (gap_policy()).
-     Below it, a kinematic floor -K_KIN * closing^2 / (2 (d - S_KIN)) that only matters beyond the measured range.
+     Below it, a kinematic floor -K_KIN * (need - NEED0), need = closing^2 / (2 (d - S_KIN)), only where need > NEED0; it only
+     matters beyond the measured range.
   3. aReqRaw = min(speed control, distance control), bounded to [A_MIN(v), A_MAX(v)]; the target counts as "followed" (status 2)
      while the distance control is the lower one.
   4. aReqValue moves toward aReqRaw at JerkUpperLimit (up) and JerkLowerLimit (down); both limits are scheduled on speed and on
      the sign / depth of aReqRaw.
   5. Stop and go: StopReq when the car is nearly stopped behind a target and the law asks to brake; aReqRaw = aReqValue = 0 while
      held; release when the law asks to move off (the lead pulls away) or on gas.
+  The input stage (input_mode 'raw'): the law gets the raw radar track of the target (LONG_DIST, REL_SPEED); the stage delays
+  them INPUT_DELAY frames and cuts them to the steps of the unit's own reported values, on which the tables were fitted.
 
 StockLikeLaw adapts StockAccel to the mode (AccLaw interface): it runs once per sent cruise frame (50 Hz), engaged or not.
 """
@@ -56,6 +62,10 @@ GAP_SCALE = {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0}
 # --- kinematic floor of the distance control (extrapolation beyond the data; see report.txt, limits)
 K_KIN = 1.3                     # the stock request was at least 1.3-1.6 x the constant deceleration needed (p10) at need 0.3-1.8
 S_KIN = 4.0                     # m, standstill margin of that need
+# NEED0, m/s^2: the floor starts above this need. Version 2 had no threshold: then ANY closing speed (even the reported -0.09 m/s)
+# capped the request at -0.0001, i.e. no acceleration toward a far target. The unit has no such rule (rawinput.txt, table 1);
+# set NEED0 = 0.0 for the version-2 behavior.
+NEED0 = 0.3
 # --- braking floor
 A_FLOOR_V = (0.0, 12.0, 20.0, 40.0)    # the unit's deepest aReqRaw in 9.5 h: -4.30 at 11.6 m/s; below -3.5 only 3.5 s in 12 runs, all at
 A_FLOOR = (-4.3, -4.3, -3.55, -3.55)    #   6-12 m/s. Above 12 m/s nothing below -3.5 was seen: the -3.55 there is NOT measured
@@ -63,6 +73,16 @@ A_FLOOR_PANDA = -3.5            # the safety limit of the car code; set to None 
 # --- stop and go (stop_go section of report.txt)
 V_STOPREQ = 0.85                # m/s: StopReq is set below this speed when the law asks to brake (onsets at 0.46-0.83 m/s)
 RESTART_A = 0.05                # m/s^2: the hold ends when the law asks for more than this (lead pulled away)
+# --- input stage (input_mode 'raw'): turns the raw radar track of the target into the values the unit reports, which the law was
+#     fitted on (relmap.txt / rawinput.txt). The unit's relative speed is the track's REL_SPEED cut toward zero to 0.1 m/s (code =
+#     164 + trunc(10 x REL_SPEED); the opendbc scale 0.1025 / offset -16.8 then decodes it; the law's tables use that decoding);
+#     its distance is close to LONG_DIST - 0.05 m cut down to 0.1 m; both 0.08 s after the radar cycle.
+#     Emulation on 26 routes: relative-speed code exact 90 %, within one step 99.5 %; distance exact 52 %, within 0.1 m 85 %
+#     (the unit seems to smooth the distance a little; 0.1 m does not matter to the law).
+INPUT_DELAY = 4                 # frames (0.08 s) between the radar cycle and the unit's report
+REL_CODE_ZERO = 164             # code of relative speed 0 in 0x389
+REL_SCALE, REL_OFFSET = 0.1025, -16.8   # the decoding the law's tables were fitted with (opendbc)
+DIST_OFFSET = 0.05              # m
 # --- inputs
 TARGET_JUMP = 3.0               # m: a distance jump against rel*dt larger than this is a new target (resets the lead filter)
 AL_WINDOW = 25                  # frames (0.5 s): lead acceleration = slope of the lead speed over this window
@@ -172,7 +192,9 @@ def _distance_law(d, rel, v, ref, al, axf, f):
   a_np = True  # the reference's table entries are numpy scalars
   c = max(-rel, 0.0)
   if c > 0:
-    a, a_np = _min(a, a_np, -K_KIN * c * c / (2.0 * max(d - S_KIN, 0.5)), False)
+    need = c * c / (2.0 * max(d - S_KIN, 0.5))
+    if need > NEED0:
+      a, a_np = _min(a, a_np, -K_KIN * (need - NEED0), False)
   return a, a_np
 
 
@@ -184,10 +206,19 @@ def distance_law(d, rel, v, ref, al, axf, fit=None):
 class StockAccel:
   """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
 
-  def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True):
+  def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True, input_mode='raw', hold_without_target=False):
     """create once per drive (ignition cycle): the level-3 profile depends on whether the gap level was changed in this drive.
-    gap3_profile: 'auto' (that rule), or 'rise' / 'flat' to force one."""
+    gap3_profile: 'auto' (that rule), or 'rise' / 'flat' to force one.
+    input_mode: 'raw' (default): d / rel passed to update() are the raw radar track of the target (LONG_DIST, REL_SPEED of the
+      latest radar cycle, held between cycles); the input stage turns them into the unit's reported values.
+      'unit': d / rel are the unit's own reported values (0x421 ObjDist, 0x389 decoded) - version 2 behavior.
+    hold_without_target (not in the reference; False = the reference): the stop hold also stays while there is no target; it
+      ends on gas, or when a target is present and the law asks to move off (StockAccParams.hold_without_target)."""
+    if input_mode not in ('raw', 'unit'):
+      raise ValueError(f"unknown input mode {input_mode!r}")
     self.f = _prep(fit) if fit else _FIT
+    self.input_mode = input_mode
+    self.hold_without_target = hold_without_target
     self.speed_profile = speed_profile
     self.gap3_profile = gap3_profile
     self.panda_floor = panda_floor
@@ -205,6 +236,25 @@ class StockAccel:
     self.prev_rel = 0.0
     self.stopreq = False
     self.engaged_prev = False
+    self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
+
+  def _input_stage(self, target, d, rel):
+    """raw track -> the unit's reported (d, rel): delay INPUT_DELAY frames, then cut to the unit's steps"""
+    if not target:
+      self.rbuf = []
+      return d, rel
+    if self.rbuf and abs(d - self.rbuf[-1][0]) > TARGET_JUMP + abs(rel) * DT * 3:
+      self.rbuf = []                          # another object: start again (no older values of it)
+    self.rbuf.append((d, rel))
+    if len(self.rbuf) > INPUT_DELAY + 1:
+      self.rbuf.pop(0)
+    d0, r0 = self.rbuf[0]
+    n = int(abs(r0) * 10.0 + 1e-6)
+    if r0 < 0:
+      n = -n
+    rel_u = (REL_CODE_ZERO + n) * REL_SCALE + REL_OFFSET
+    d_u = int((d0 - DIST_OFFSET) * 10.0 + 1e-6) / 10.0
+    return d_u, rel_u
 
   # ---- schedules of the jerk limits and comfort bands (fitted tables, speed in m/s)
   def _jerks(self, raw, v, followed):
@@ -221,12 +271,16 @@ class StockAccel:
 
   def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf):
     """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
-    vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target;
+    vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target - with
+    input_mode 'raw' the raw radar track's LONG_DIST and REL_SPEED of the latest radar cycle (call at 50 Hz, hold the cycle's values
+    between cycles); with 'unit' the unit's reported values;
     gas: driver presses the accelerator; brake: driver brakes.
     raw_max (not in the reference; inf = the reference): an upper bound on aReqRaw that the ramp sees, set by the mode
     (shaping.raw_upper_bound: the car's limit, no positive request while the radar is stale, openpilot's request during a
     forced deceleration), so aReqValue moves to the bounded value at the jerk limits."""
     f = self.f
+    if self.input_mode == 'raw':
+      d, rel = self._input_stage(target, d, rel)
     self.axf += (ax - self.axf) * (DT / AXF_TAU)
     # lead acceleration: slope of the lead speed over the last AL_WINDOW frames of the same target
     if target:
@@ -274,7 +328,8 @@ class StockAccel:
 
     # stop and go
     if self.stopreq:
-      if raw > RESTART_A or gas:
+      # hold_without_target (not in the reference): without a target only gas ends the hold
+      if gas or (raw > RESTART_A and (target or not self.hold_without_target)):
         self.stopreq = False
     elif target and v < V_STOPREQ and raw < 0 and d < 8.0:
       self.stopreq = True
@@ -342,31 +397,53 @@ class StockLikeLaw(AccLaw):
     v         Ego.v_wheels_rear: mean of WHL_SPD11 WHL_SPD_RL / RR (km/h, 0.03125) / 3.6
     vclu_mph  Ego.v_cluster_mph: CLU11 CF_Clu_Vanz (0.5) + CF_Clu_VanzDecimal (0.125), mph
     ax        Ego.a_long_esp: ESP12 LONG_ACCEL (0.01, -10.23), m/s^2
-    vset_mph  Cruise.set_speed_mph: the VSetDis value the car controller sends (integer, in the cluster's unit), in mph
-    gap_level Cruise.gap: hudControl.leadDistanceBars (the TauGapSet the car controller sends)
+    vset_mph  Cruise.set_speed_mph: the VSetDis value the car controller sends (integer, in the cluster's unit), in mph. While
+              openpilot's set speed is unset (Cruise.set_speed_valid False: 255 km/h, the first frames of an engagement) the
+              current cluster speed is the set speed (not in the reference: the unit never sends an unset set speed)
+    gap_level Cruise.gap: hudControl.leadDistanceBars (the TauGapSet the car controller sends). A level outside 1-4 (not
+              expected: openpilot sends 1-3) is replaced by the last valid level of this law, or level 3 before any (not in the
+              reference; such a level does not count as a change of the gap level)
     gas       Ego.gas_pressed: carState.gasPressed = EMS16 CF_Ems_AclAct on this car
     brake     Ego.driver_braking: TCS13 DriverBraking (the reference does not use it)
-    target    the target of the mode (present, distance, relative speed)
+    target    the target of the mode (present, raw LONG_DIST and REL_SPEED of the track at the latest radar cycle, held
+              between cycles): the model's input stage (input_mode 'raw') delays and cuts them to the unit's reported values
   The study's driving of the model: while the main switch is off the model is not updated (reset once if it was engaged);
-  the frame then carries MAIN_OFF_OUTPUT."""
+  the frame then carries MAIN_OFF_OUTPUT.
+  StockAccParams.hold_without_target (on by default) keeps the stop hold while there is no target (StockAccel); off, the law
+  is the reference's."""
+
+  DEFAULT_GAP = 3  # the gap level used before any valid level arrived
 
   def __init__(self, params: StockAccParams = DEFAULT_PARAMS, fit=None):
-    self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile)
+    if params.speed_profile not in ('A', 'B') or params.gap3_profile not in ('auto', 'rise', 'flat'):
+      raise ValueError(f"unknown law profile: {params.speed_profile!r} / {params.gap3_profile!r}")
+    self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
+                            hold_without_target=params.hold_without_target)
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
+    self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 
   def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf) -> AccOutput:
     m = self.model
-    gap = cruise.gap
-    if not cruise.main_on or not 1 <= gap <= 4:
-      if cruise.main_on and cruise.enabled:
-        raise ValueError(f"gap level out of range: {gap}")
+    if not cruise.main_on:
       if m.engaged_prev:
         m.reset()
       self.last = None
       return MAIN_OFF_OUTPUT
+    gap = cruise.gap
+    default_gap = False
+    if 1 <= gap <= 4:
+      self.last_gap = gap
+    elif self.last_gap:
+      gap = self.last_gap
+    else:
+      gap = self.DEFAULT_GAP
+      default_gap = True
+    vset_mph = cruise.set_speed_mph if cruise.set_speed_valid else ego.v_cluster_mph
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
-                 vset_mph=cruise.set_speed_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
+                 vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
                  gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper)
+    if default_gap:
+      m.prev_gap = 0  # the stand-in level is not a level of the drive: the next valid level is no change
     self.last = o
     return AccOutput(a_req_raw=o['aReqRaw'], a_req_value=o['aReqValue'], jerk_upper=o['JerkUpperLimit'], jerk_lower=o['JerkLowerLimit'],
                      comfort_upper=o['ComfortBandUpper'], comfort_lower=o['ComfortBandLower'], stop_req=bool(o['stopreq']),
@@ -378,4 +455,4 @@ class StockLikeLaw(AccLaw):
     m = self.model
     m.areq = 0.0
     m.areq_np = False
-    m.stopreq = False
+    m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
