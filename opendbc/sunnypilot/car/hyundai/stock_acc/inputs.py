@@ -37,6 +37,13 @@ RADAR_CYCLE_HISTORY = 100
 # cycles completed in one card step that get a snapshot of their own (normally 1, 2 when a step is late); the older ones of a
 # longer backlog (at start) are counted but not decoded
 RADAR_SNAPSHOTS_PER_UPDATE = 4
+# the radar signals the mode decodes (of 32 per frame): what the snapshot reads (the lifecycle STATE / STATE_ALT, AGE for
+# the track id, the position and speed, MOTION_STATE, the lane flag NEW_SIGNAL_4, TRACK_QUALITY) and the frame's
+# CHECKSUM and COUNTER, so the checks stay. COAST_AGE, RCS, REL_ACCEL, REL_LAT_SPEED, OBJECT_ID and NEW_SIGNAL_18 are not
+# decoded (cost per radar cycle).
+RADAR_SIGNALS = frozenset({"CHECKSUM", "COUNTER"} | {
+  prefix + name for prefix in ("1_", "2_")
+  for name in ("STATE", "STATE_ALT", "AGE", "LONG_DIST", "LAT_DIST", "REL_SPEED", "MOTION_STATE", "NEW_SIGNAL_4", "TRACK_QUALITY")})
 
 # Track id rule of the stock-target study (untracked/c3x_logs_2026-12-17/stockacc_target/build_tab.py, object_ids): a slot
 # keeps its id while it stays occupied (STATE != 0), its AGE does not fall by more than 1 and its distance does not jump by
@@ -61,11 +68,12 @@ class RadarTrack:
   state_raw: int
   state_alt: int
   track_quality: int
-  coast_age: int
-  rcs: int
-  rel_accel: float  # m/s^2
-  rel_lat_speed: float  # m/s
-  object_id: int
+  # not decoded (RADAR_SIGNALS): 0 here, kept for the study tools
+  coast_age: int = 0
+  rcs: int = 0
+  rel_accel: float = 0.0  # m/s^2
+  rel_lat_speed: float = 0.0  # m/s
+  object_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +144,7 @@ class Ego:
 
   @staticmethod
   def from_car_state(CS, out=None) -> 'Ego':
-    # out: the CarState of this step when CS.out is not yet updated (the car interface's hook)
+    # out: the CarState of this step, for callers where CS.out is not yet set to it
     out = CS.out if out is None else out
     yaw_rate_deg = float(getattr(CS, "adrv_yaw_rate", 0.0))
     whl_rl, whl_rr, vanz, long_accel, driver_braking = getattr(CS, "stock_acc_chassis", (0.0, 0.0, 0.0, 0.0, 0.0))
@@ -182,7 +190,8 @@ class RadarTrackParser:
     self.start_addr = self.spec.start_addr
     self.end_addr = self.spec.end_addr
     self.msg_names = tuple(f"RADAR_TRACK_{addr:x}" for addr in self.spec.address_range)
-    self.parser = CANParser(self.spec.dbc_name, [(name, self.spec.frequency) for name in self.msg_names], self.bus)
+    self.parser = CANParser(self.spec.dbc_name, [(name, self.spec.frequency) for name in self.msg_names], self.bus,
+                            signals=RADAR_SIGNALS)
     self.cycle_times: deque[int] = deque(maxlen=RADAR_CYCLE_HISTORY)  # CAN time of each complete cycle
     self.cycles = 0
     self.frame = RadarFrame()
@@ -232,9 +241,7 @@ class RadarTrackParser:
           v_rel=float(v_rel), motion_state=get_radar_track_motion_state(spec, msg, prefix),
           lane_flag=int(msg[f"{prefix}NEW_SIGNAL_4"]), age=age, state=state,
           state_raw=int(msg[f"{prefix}STATE"]), state_alt=int(msg[f"{prefix}STATE_ALT"]),
-          track_quality=int(msg[f"{prefix}TRACK_QUALITY"]), coast_age=int(msg[f"{prefix}COAST_AGE"]), rcs=int(msg[f"{prefix}RCS"]),
-          rel_accel=float(msg[f"{prefix}REL_ACCEL"]), rel_lat_speed=float(msg[f"{prefix}REL_LAT_SPEED"]),
-          object_id=int(msg[f"{prefix}OBJECT_ID"]),
+          track_quality=int(msg[f"{prefix}TRACK_QUALITY"]),
         ))
     self._prev_slots = {trk.slot: trk for trk in tracks}
     self.frame = RadarFrame(t_nanos=t_nanos, tracks=tuple(tracks), cycles=self.cycles)

@@ -15,12 +15,17 @@ PARAM_KEY = "HyundaiStockLikeAcc"
 
 def stock_like_acc_allowed(CP, CP_SP) -> bool:
   """The car conditions under which the param may set the flag: CAN-FD blended car, openpilot longitudinal control,
-  no ESCC board, full radar tracks."""
-  return (CP.brand == "hyundai" and
+  no ESCC board, full radar tracks (the RadarTracks param), and the radar's 0x210-0x21F track frames seen in the
+  fingerprint (the card's get_params has run detect_radar_tracks before)."""
+  if not (CP.brand == "hyundai" and
           bool(CP.flags & HyundaiFlags.CAN_CANFD_BLENDED) and
           bool(CP.openpilotLongitudinalControl) and
           not CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC and
-          bool(CP_SP.flags & HyundaiFlagsSP.RADAR_FULL_RADAR))
+          bool(CP_SP.flags & HyundaiFlagsSP.RADAR_FULL_RADAR)):
+    return False
+  # imported here: the planner imports this module to read the flag
+  from opendbc.car.hyundai.radar_interface import RADAR_210_21F, get_detected_radar_tracks
+  return any(rt.spec is RADAR_210_21F for rt in get_detected_radar_tracks(CP))
 
 
 def stock_like_acc_enabled(CP, CP_SP) -> bool:

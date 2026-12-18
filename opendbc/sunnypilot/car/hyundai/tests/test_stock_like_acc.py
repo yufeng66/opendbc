@@ -22,7 +22,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc import stock_like_acc_allowed, sto
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc, update_stock_like_acc_inputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CAMERA_DBC, CAMERA_DIST_OFFSET, CAMERA_DIST_SCALE, CAMERA_LAT_SCALE, \
                                                            CAMERA_VREL_OFFSET, CAMERA_VREL_SCALE, CamFrame, CamObject, Cruise, Ego, \
-                                                           RadarFrame, RadarTrack, StockAccInputs
+                                                           RADAR_SIGNALS, RADAR_SNAPSHOTS_PER_UPDATE, RadarFrame, RadarTrack, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import NonFiniteOutput, raw_upper_bound, shape_output
@@ -38,9 +38,10 @@ MS = 1_000_000  # ns
 T0 = 1000 * MS  # CAN times are > 0 (the parsers read a time stamp of 0 as never received)
 
 
-def palisade_fingerprint(escc: bool = False):
+def palisade_fingerprint(escc: bool = False, radar_frames: bool = True):
   fp = gen_empty_fingerprint()
-  fp[0].update(dict.fromkeys(range(0x210, 0x220), 32))  # radar tracks on bus 0
+  if radar_frames:
+    fp[0].update(dict.fromkeys(range(0x210, 0x220), 32))  # radar tracks on bus 0
   fp[2][0x50] = 16  # LKAS from the camera: LKA steering
   if escc:
     fp[1][ESCC_MSG] = 8
@@ -48,8 +49,8 @@ def palisade_fingerprint(escc: bool = False):
 
 
 def make_ci(stock_like: bool = True, alpha_long: bool = True, radar_tracks: int = RadarType.FULL_RADAR, escc: bool = False,
-            long_tuning: int = 0, candidate=PALISADE):
-  fp = palisade_fingerprint(escc)
+            long_tuning: int = 0, candidate=PALISADE, radar_frames: bool = True):
+  fp = palisade_fingerprint(escc, radar_frames)
   CarInterface = interfaces[candidate]
   CP = CarInterface.get_params(candidate, fp, [], alpha_long, False, False)
   CP_SP = CarInterface.get_params_sp(CP, candidate, fp, [], alpha_long, False, False)
@@ -152,10 +153,12 @@ class TestInputs(unittest.TestCase):
     self.assertAlmostEqual(t0.d_rel, 42.0, places=2)
     self.assertAlmostEqual(t0.y_rel, -1.2, places=2)
     self.assertAlmostEqual(t0.v_rel, -2.5, places=2)
-    self.assertAlmostEqual(t0.rel_accel, -0.5, places=2)
-    self.assertAlmostEqual(t0.rel_lat_speed, 0.3, places=2)
-    self.assertEqual((t0.track_quality, t0.coast_age, t0.rcs, t0.object_id, t0.age, t0.motion_state, t0.state),
-                     (90, 0, 12, 7, 20, 2, 3))
+    self.assertEqual((t0.track_quality, t0.age, t0.motion_state, t0.state, t0.lane_flag), (90, 20, 2, 3, 0))
+    # signals the mode does not decode (RADAR_SIGNALS) stay 0
+    self.assertEqual((t0.rel_accel, t0.rel_lat_speed, t0.rcs, t0.object_id), (0.0, 0.0, 0, 0))
+    self.assertEqual(set(self.inputs.radar.parser.vl["RADAR_TRACK_210"]), RADAR_SIGNALS)
+    self.assertIn("CHECKSUM", RADAR_SIGNALS)
+    self.assertIn("COUNTER", RADAR_SIGNALS)
 
     # age grows with the CAN time of later packets (camera only), not with calls
     self.inputs.update([(1104 * MS, self.cam.frames({}))])
@@ -496,6 +499,46 @@ class TestStockTargetSelector(unittest.TestCase):
 
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "data", "stock_target_parity.npz")
+CAN_FIXTURE = os.path.join(os.path.dirname(__file__), "data", "stock_target_can.npz")
+
+
+class TestTargetFromRawCan(unittest.TestCase):
+  """The whole target chain on raw CAN: 10 s of a stock-cruise drive (route 00000120 segment 7 from 43 s: a lead, its
+  loss, a new lead), the radar's 0x210-0x21F and the camera's 0x180/0x181 frames as card hands them over, through the
+  mode's parsers, the track ids and the selector. The stored targets come from the generator
+  (untracked/stockacc_build/make_can_fixture.py), which checked them against the reference model on the same inputs
+  (199/199 cycles identical) and against the car unit's own target (189/199 within 1 m, 0.10 s later)."""
+
+  def test_targets_on_every_cycle(self):
+    z = np.load(CAN_FIXTURE)
+    acc = StockLikeAcc(make_ci().CP)
+    got = []
+    orig = acc._select
+
+    def rec(radar, ego):
+      orig(radar, ego)
+      got.append((radar.t_nanos, acc.selector_target))
+    acc._select = rec
+    # packets in file order; each belongs to one card step, each frame to one packet
+    pk = [(int(t), []) for t in z["pk_t"]]
+    for f in range(len(z["fr_addr"])):
+      pk[int(z["fr_pk"][f])][1].append((int(z["fr_addr"][f]), bytes(z["fr_dat"][f][:int(z["fr_len"][f])]), int(z["fr_bus"][f])))
+    packets: list[list] = [[] for _ in range(len(z["step_v"]))]
+    for p, step in enumerate(z["pk_step"]):
+      packets[int(step)].append(pk[p])
+    for step, step_packets in enumerate(packets):
+      cs = fake_cs(v=float(z["step_v"][step]), yaw_deg=float(z["step_yaw"][step]))
+      acc.update_inputs(step_packets, cs, None)
+    self.assertFalse(acc.faulted)
+    self.assertEqual(len(got), len(z["tg_t"]))
+    for k, (t, tg) in enumerate(got):
+      self.assertEqual(t, int(z["tg_t"][k]), k)
+      self.assertEqual(tg.present, bool(z["tg_present"][k]), k)
+      self.assertEqual((tg.track_id, int(tg.source)), (int(z["tg_id"][k]), int(z["tg_src"][k])), k)
+      self.assertEqual((tg.d_rel, tg.v_rel), (float(z["tg_d"][k]), float(z["tg_v"][k])), k)
+    ids = [tg.track_id for _, tg in got if tg.present]
+    self.assertEqual(len(set(ids)), 2)  # the content of the window: two leads with a gap between them
+    self.assertGreater(sum(not tg.present for _, tg in got[10:]), 20)
 
 
 class TestTargetParity(unittest.TestCase):
@@ -666,7 +709,7 @@ class TestStockLikeAcc(unittest.TestCase):
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertEqual((acc.tuning.desired_accel, acc.law.resets), (1.0, 2))
 
-  def test_stale_radar(self):
+  def test_stale_radar_and_input_fault(self):
     acc = self.make()
     feed(acc, [(T0, self.radar.cycle({0: track(30.0)}))])
     acc.update_inputs([(T0 + 290 * MS, self.cam.frames({}))])
@@ -680,28 +723,85 @@ class TestStockLikeAcc(unittest.TestCase):
     self.assertEqual(acc.target, NO_TARGET)
     self.assertFalse(acc.lead_data.lead_visible)
     self.assertEqual(acc.law.raw_upper, 0.0)  # no positive request: the bound the law's ramp sees
-    self.assertFalse(acc.faulted)
+    self.assertFalse(acc.acc_faulted)
 
-    # more than 1.0 s: a fault only while engaged
+    # more than 1.0 s: an input fault only while engaged
     acc.update_inputs([(T0 + 1010 * MS, self.cam.frames({}))])
     acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
-    self.assertFalse(acc.faulted)
+    self.assertFalse(acc.acc_faulted)
     acc.step(fake_cc(), fake_cs(), run_law=True)
-    self.assertTrue(acc.faulted)
-    self.assertTrue("radar" in acc.fault_reason)
+    self.assertTrue(acc.input_fault and acc.acc_faulted)
+    self.assertFalse(acc.faulted)  # not a software fault: the mode keeps running
+    self.assertTrue("radar" in acc.input_fault_reason)
 
-    # a fresh cycle does not clear the latch
-    acc.update_inputs([(T0 + 1020 * MS, self.radar.cycle({0: track(30.0)}))])
-    acc.step(fake_cc(), fake_cs(), run_law=True)
-    self.assertTrue(acc.faulted)
-
-  def test_never_seen_radar_faults_on_engagement(self):
-    acc = self.make()
-    acc.update_inputs([(5000 * MS, self.cam.frames({}))])
+    # it lasts while the radar is silent, also after the disengagement it causes
+    acc.update_inputs([(T0 + 3000 * MS, self.cam.frames({}))])
     acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
-    self.assertFalse(acc.faulted)
+    self.assertTrue(acc.input_fault)
+    # radar back: clears after 2.0 s of healthy inputs, not before
+    for k in range(60):  # 3 s of cycles
+      t = T0 + 3050 * MS + k * 50 * MS
+      feed(acc, [(t, self.radar.cycle({0: track(30.0)}))])
+      acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+      self.assertEqual(acc.input_fault, (k * 50) < 2000, k)
+    self.assertFalse(acc.acc_faulted)
+    # a gap in the healthy time restarts the 2.0 s
+    acc.update_inputs([(T0 + 7100 * MS, self.cam.frames({}))])
     acc.step(fake_cc(), fake_cs(), run_law=True)
-    self.assertTrue(acc.faulted)
+    self.assertTrue(acc.input_fault)
+    t = T0 + 7150 * MS
+    for k in range(30):  # 1.5 s healthy
+      feed(acc, [(t + k * 50 * MS, self.radar.cycle({0: track(30.0)}))])
+      acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+    acc.update_inputs([(t + 1850 * MS, self.cam.frames({}))])  # radar stale (0.4 s) for a moment
+    acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+    t += 1900 * MS
+    for k in range(39):  # 1.9 s healthy
+      feed(acc, [(t + k * 50 * MS, self.radar.cycle({0: track(30.0)}))])
+      acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+    self.assertTrue(acc.input_fault)
+    feed(acc, [(t + 2000 * MS, self.radar.cycle({0: track(30.0)}))])
+    acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+    self.assertFalse(acc.input_fault)
+    self.assertFalse(acc.faulted)
+
+  def test_engagement_before_the_first_radar_cycle(self):
+    # engaged with no radar cycle yet: an input fault only after radar_fault_s of engaged time
+    acc = self.make()
+    for k in range(90):  # 0.9 s engaged, no radar
+      acc.update_inputs([(T0 + k * 10 * MS, self.cam.frames({}))])
+      acc.step(fake_cc(), fake_cs(), run_law=True)
+    self.assertFalse(acc.acc_faulted)
+    feed(acc, [(T0 + 900 * MS, self.radar.cycle({0: track(30.0)}))])  # the first cycle arrives in time
+    acc.step(fake_cc(), fake_cs(), run_law=True)
+    self.assertFalse(acc.acc_faulted)
+
+    acc = self.make()
+    acc.update_inputs([(T0 + 5000 * MS, self.cam.frames({}))])  # long before: not engaged, no fault
+    acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+    self.assertFalse(acc.acc_faulted)
+    for k in range(111):  # engaged 1.1 s without a cycle
+      acc.update_inputs([(T0 + 5010 * MS + k * 10 * MS, self.cam.frames({}))])
+      acc.step(fake_cc(), fake_cs(), run_law=True)
+    self.assertTrue(acc.input_fault)
+    self.assertFalse(acc.faulted)
+
+  def test_card_start_with_a_can_backlog(self):
+    # the first card step gets seconds of CAN at once: the cycles in it count, the radar age is that of the newest cycle
+    acc = self.make()
+    backlog = [(T0 + k * 50 * MS, self.radar.cycle({0: track(30.0)})) for k in range(60)]  # 3 s
+    feed(acc, backlog)
+    self.assertEqual(acc.inputs.radar_frame.cycles, 60)
+    self.assertEqual(len(acc.selector.calls), RADAR_SNAPSHOTS_PER_UPDATE)  # the newest cycles only
+    acc.step(fake_cc(), fake_cs(), run_law=True)
+    self.assertFalse(acc.acc_faulted)
+    self.assertTrue(acc.target.present)
+    # a backlog whose radar stopped 1.5 s before its end, engaged: an input fault at once
+    acc = self.make()
+    feed(acc, [(T0 + k * 50 * MS, self.radar.cycle({0: track(30.0)})) for k in range(30)] + [(T0 + 3000 * MS, self.cam.frames({}))])
+    acc.step(fake_cc(), fake_cs(), run_law=True)
+    self.assertTrue(acc.input_fault)
+    self.assertFalse(acc.faulted)
 
   def test_exceptions_and_nan_latch(self):
     class Boom(TargetSelector):
@@ -732,7 +832,13 @@ class TestStockLikeAcc(unittest.TestCase):
         for k in range(15):  # 0.7 s, radar alive with no track, camera object ahead
           acc.update_inputs([(T0 + k * 50 * MS, self.radar.cycle({}) + self.cam.frames(objs))])
           acc.step(fake_cc(), fake_cs(), run_law=True)
-        self.assertEqual(acc.faulted, expect)
+        self.assertEqual(acc.input_fault, expect)
+        self.assertFalse(acc.faulted)
+        if expect:  # an input fault: clears 2.0 s after the radar has a valid track again
+          for k in range(15, 70):
+            acc.update_inputs([(T0 + k * 50 * MS, self.radar.cycle({0: track(30.0)}) + self.cam.frames(objs))])
+            acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
+            self.assertEqual(acc.input_fault, k < 15 + 40, k)
 
     # a valid radar track resets the timer
     acc = self.make(params=StockAccParams(radar_empty_fault_s=0.5))
@@ -740,7 +846,30 @@ class TestStockLikeAcc(unittest.TestCase):
       tracks = {0: track(30.0)} if k % 8 == 0 else {}
       acc.update_inputs([(T0 + k * 50 * MS, self.radar.cycle(tracks) + self.cam.frames(objs))])
       acc.step(fake_cc(), fake_cs(), run_law=True)
-    self.assertFalse(acc.faulted)
+    self.assertFalse(acc.acc_faulted)
+
+  def test_start_failure_is_a_software_fault(self):
+    import opendbc.sunnypilot.car.hyundai.stock_acc.controller as ctl
+    orig = ctl.StockAccInputs
+
+    def boom(CP):
+      raise RuntimeError("parser start")
+    ctl.StockAccInputs = boom
+    try:
+      acc = StockLikeAcc(self.CP)
+      ci = make_ci()
+    finally:
+      ctl.StockAccInputs = orig
+    self.assertTrue(acc.faulted)
+    self.assertIn("start", acc.fault_reason)
+    acc.update_inputs([(T0, self.radar.cycle({}))], fake_cs(), None)  # no exception
+    acc.step(fake_cc(), fake_cs(), run_law=True)
+    self.assertTrue(ci.CC.stock_acc.faulted)  # built in the car controller: card starts, the mode is off
+    cs, _ = ci.update([(T0, [])])
+    self.assertTrue(cs.accFaulted)
+    # unknown parameter value: also a software fault at start
+    self.assertTrue(StockLikeAcc(self.CP, params=StockAccParams(target_timing="bogus")).faulted)
+    self.assertFalse(StockLikeAcc(self.CP).faulted)
 
 
 class TestFlag(unittest.TestCase):
@@ -759,11 +888,22 @@ class TestFlag(unittest.TestCase):
 
     for name, kwargs in (("param off", dict(stock_like=False)), ("no openpilot long", dict(alpha_long=False)),
                          ("radar lead only", dict(radar_tracks=RadarType.LEAD_ONLY)), ("radar off", dict(radar_tracks=RadarType.OFF)),
-                         ("ESCC", dict(escc=True)), ("not blended", dict(candidate=CAR.HYUNDAI_SONATA))):
+                         ("ESCC", dict(escc=True)), ("not blended", dict(candidate=CAR.HYUNDAI_SONATA)),
+                         ("no 0x210-0x21F radar frames", dict(radar_frames=False))):
       with self.subTest(name):
         ci = make_ci(**kwargs)
         self.assertFalse(stock_like_acc_enabled(ci.CP, ci.CP_SP))
         self.assertIsNone(ci.CC.stock_acc)
+
+  def test_needs_the_radar_track_frames(self):
+    # RadarTracks = 2 sets RADAR_FULL_RADAR from the param alone; the mode also needs 0x210-0x21F in the fingerprint
+    ci = make_ci(radar_frames=False)
+    self.assertTrue(ci.CP.openpilotLongitudinalControl)
+    self.assertTrue(ci.CP_SP.flags & HyundaiFlagsSP.RADAR_FULL_RADAR)
+    self.assertFalse(stock_like_acc_allowed(ci.CP, ci.CP_SP))
+    self.assertFalse(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC)
+    ci = make_ci()
+    self.assertTrue(stock_like_acc_allowed(ci.CP, ci.CP_SP))
 
   def test_other_brand_ignores_param_and_bit(self):
     CarInterface = interfaces[CAR.HYUNDAI_PALISADE_2023]  # noqa: F841

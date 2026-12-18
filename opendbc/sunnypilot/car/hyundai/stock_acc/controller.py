@@ -13,9 +13,14 @@ SCC12 StopReq and ACC_ObjDist_Ref (the reference distance); SCC14 ObjStatus (0 n
 StockAccParams.cluster_from_selector (on) also the cluster fields SCC12 ACC_ObjDist, SCC14 ACC_ObjRelSpd and ObjValid from
 the selector's held target. Every other field is today's.
 
-Fault path: an exception anywhere in the mode, a NaN or inf, or the radar stale for longer than radar_fault_s while
-engaged latches a fault. Then the car controller sends today's frames (its own tuning and lead data) and CarState
-reports accFaulted, so openpilot disengages with an alert. The latch holds until card restarts.
+Faults, two classes:
+  - software fault: an exception anywhere in the mode (also while building it at card start), a NaN or inf. Latched until
+    card restarts: the car controller sends today's frames (its own tuning and lead data) and CarState reports accFaulted,
+    so openpilot disengages with an alert and cannot engage again in this drive.
+  - input fault: no complete radar cycle for radar_fault_s while engaged (armed by the first cycle of the drive; before it,
+    radar_fault_s of engaged time), or the radar-empty check (off by default). CarState reports accFaulted while it lasts
+    and until the inputs were healthy for input_recover_s; then it clears by itself and the driver can engage again. The
+    mode keeps sending its own frames (no target and no positive request while the radar is stale).
 """
 import math
 from collections import deque
@@ -85,15 +90,21 @@ class TargetTiming:
 
 
 class StockLikeAcc:
-  def __init__(self, CP, selector: TargetSelector, law: AccLaw, params: StockAccParams = DEFAULT_PARAMS):
+  def __init__(self, CP, selector: TargetSelector | None = None, law: AccLaw | None = None, params: StockAccParams = DEFAULT_PARAMS):
+    """selector, law: None = the stock ones (StockTargetSelector, StockLikeLaw). A failure while building the mode (the
+    parsers, the selector, the law, the parameters) is a software fault, not a card crash."""
     self.CP = CP
     self.params = params
-    self.selector = selector
-    self.law = law
-    self.inputs = StockAccInputs(CP)
 
+    # software fault (exception, non-finite value): latched until card restarts, the frames fall back to today's path
     self.faulted = False
     self.fault_reason = ""
+    # input fault (radar without complete cycles while engaged, radar alive but empty): carState.accFaulted while it lasts
+    # and until the inputs were healthy for input_recover_s; the mode keeps sending its own frames
+    self.input_fault = False
+    self.input_fault_reason = ""
+    self._healthy_since = 0  # CAN time since which the inputs are healthy during an input fault, 0 = not healthy
+    self._enabled_since = 0  # CAN time openpilot was engaged at, 0 = not engaged
     self.selector_target: Target = NO_TARGET  # the selector's output at the latest radar cycle, held between cycles
     self.selector_cycle = 0  # RadarFrame.cycles at the latest selector call
     self.cruise = Cruise()  # cruise state of the latest car controller step (the selector runs before it)
@@ -106,11 +117,18 @@ class StockLikeAcc:
     self.lead_data: LeadData = self._lead_data(NO_TARGET)
     self.tuning = LongitudinalState()
 
+    self.selector = selector
+    self.law = law
+    self.inputs: StockAccInputs | None = None
+    self.timing = TargetTiming()
     try:
       self.timing = TargetTiming(params.target_timing, params.target_delay_s)
-    except ValueError as e:
-      self.timing = TargetTiming()
-      self.latch_fault(f"parameters: {e!r}")
+      self.selector = selector if selector is not None else StockTargetSelector()
+      self.law = law if law is not None else StockLikeLaw(params)
+      self.inputs = StockAccInputs(CP)
+    except Exception as e:
+      carlog.exception("stock-like cruise: start failed")
+      self.latch_fault(f"start: {e!r}")
 
   # *** fault ***
   def latch_fault(self, reason: str) -> None:
@@ -120,8 +138,14 @@ class StockLikeAcc:
       carlog.error({"event": "stock-like cruise fault", "reason": reason})
 
   # *** inputs and target selection (card step, from CarInterface.update) ***
+  @property
+  def acc_faulted(self) -> bool:
+    """carState.accFaulted from the mode: a software fault (latched) or an input fault (while it lasts)"""
+    return self.faulted or self.input_fault
+
   def update_inputs(self, can_packets, CS=None, CS_out=None) -> None:
-    """CS: the CarState object, CS_out: the car state of this step (CS.out is the previous step's here)."""
+    """CS: the CarState object, CS_out: the car state of this step (CarInterface.update has set CS.out to it already;
+    passed on its own for callers that have not)."""
     if self.faulted:
       return
     try:
@@ -172,12 +196,7 @@ class StockLikeAcc:
     radar: RadarFrame = self.inputs.radar_frame
     cam: CamFrame = self.inputs.camera_frame
 
-    if radar.age_s > p.radar_fault_s and CC.enabled:
-      self.latch_fault(f"radar: no complete track cycle for {radar.age_s:.2f} s")
-      return
-    if self._radar_empty_fault(t_nanos, radar, cam, CC.enabled):
-      self.latch_fault(f"radar: no valid track for {p.radar_empty_fault_s} s while the camera reports an object ahead")
-      return
+    self._update_input_fault(t_nanos, radar, cam, bool(CC.enabled))
     self.radar_stale = radar.age_s > p.radar_stale_s
 
     ego = Ego.from_car_state(CS)
@@ -203,7 +222,45 @@ class StockLikeAcc:
                                       comfort_band_upper=shaped.comfort_upper, comfort_band_lower=shaped.comfort_lower,
                                       stopping=shaped.stop_req)
 
-  def _radar_empty_fault(self, t_nanos: int, radar: RadarFrame, cam: CamFrame, engaged: bool) -> bool:
+  def _update_input_fault(self, t_nanos: int, radar: RadarFrame, cam: CamFrame, engaged: bool) -> None:
+    p = self.params
+    if not engaged:
+      self._enabled_since = 0
+    elif self._enabled_since == 0:
+      self._enabled_since = t_nanos
+    # the radar age is armed by the first complete cycle of the drive; before it, only engaged time counts
+    if radar.cycles == 0:
+      radar_bad = engaged and (t_nanos - self._enabled_since) * 1e-9 > p.radar_fault_s
+      reason = f"radar: no complete track cycle in {p.radar_fault_s} s of engagement"
+    else:
+      radar_bad = engaged and radar.age_s > p.radar_fault_s
+      reason = f"radar: no complete track cycle for {radar.age_s:.2f} s"
+    empty = self._radar_empty(t_nanos, radar, cam)
+    empty_bad = engaged and p.radar_empty_fault_s is not None and empty and \
+                (t_nanos - self._radar_empty_since) * 1e-9 > p.radar_empty_fault_s
+    if radar_bad or empty_bad:
+      if not self.input_fault:
+        self.input_fault_reason = reason if radar_bad else \
+          f"radar: no valid track for {p.radar_empty_fault_s} s while the camera reports an object ahead"
+        carlog.error({"event": "stock-like cruise input fault", "reason": self.input_fault_reason})
+      self.input_fault = True
+      self._healthy_since = 0
+      return
+    if not self.input_fault:
+      return
+    healthy = radar.cycles > 0 and radar.age_s <= p.radar_stale_s and not (p.radar_empty_fault_s is not None and empty)
+    if not healthy:
+      self._healthy_since = 0
+    elif self._healthy_since == 0:
+      self._healthy_since = t_nanos
+    elif (t_nanos - self._healthy_since) * 1e-9 >= p.input_recover_s:
+      self.input_fault = False
+      carlog.error({"event": "stock-like cruise input fault cleared", "reason": self.input_fault_reason})
+      self.input_fault_reason = ""
+      self._healthy_since = 0
+
+  def _radar_empty(self, t_nanos: int, radar: RadarFrame, cam: CamFrame) -> bool:
+    """the radar sends complete cycles without a valid track while the camera reports an object ahead (tracks since when)"""
     p = self.params
     if p.radar_empty_fault_s is None:
       return False
@@ -215,7 +272,7 @@ class StockLikeAcc:
       return False
     if self._radar_empty_since == 0:
       self._radar_empty_since = t_nanos
-    return engaged and (t_nanos - self._radar_empty_since) * 1e-9 > p.radar_empty_fault_s
+    return True
 
   def _lead_data(self, target: Target) -> LeadData:
     lead_cls = CanFdLeadData if self.CP.flags & HyundaiFlags.CANFD else CanLeadData
@@ -229,7 +286,7 @@ class StockLikeAccCarController:
     self.stock_acc: StockLikeAcc | None = None
     if stock_like_acc_enabled(CP, CP_SP):
       # one target selector and one law per card start (the law keeps the gap-level changes of the drive)
-      self.stock_acc = StockLikeAcc(CP, StockTargetSelector(), StockLikeLaw(DEFAULT_PARAMS), DEFAULT_PARAMS)
+      self.stock_acc = StockLikeAcc(CP, params=DEFAULT_PARAMS)
 
   @property
   def stock_acc_active(self) -> bool:
@@ -265,5 +322,5 @@ def update_stock_like_acc_inputs(CC, can_packets, CS_out, CS=None) -> None:
   if stock_acc is None:
     return
   stock_acc.update_inputs(can_packets, CS, CS_out)
-  if stock_acc.faulted:
+  if stock_acc.acc_faulted:
     CS_out.accFaulted = True
