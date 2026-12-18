@@ -9,7 +9,7 @@ from opendbc.car.hyundai.radar_interface import RadarInterface, detect_radar_tra
 
 from opendbc.sunnypilot.car.hyundai.escc import ESCC_MSG
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import get_longitudinal_tune
-from opendbc.sunnypilot.car.hyundai.stock_acc.controller import update_stock_like_acc_inputs
+from opendbc.sunnypilot.car.hyundai.stock_acc.controller import update_stock_like_acc_after_send, update_stock_like_acc_inputs
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -272,6 +272,9 @@ class CarInterface(CarInterfaceBase):
     ret, ret_sp = super().update(can_packets)
     update_stock_like_acc_inputs(self.CC, can_packets, ret, self.CS)
     return ret, ret_sp
+
+  def update_after_send(self):
+    update_stock_like_acc_after_send(self.CC)
 
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send, communication_control=None):

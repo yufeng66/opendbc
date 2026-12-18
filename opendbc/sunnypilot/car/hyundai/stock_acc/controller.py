@@ -2,11 +2,15 @@
 The stock-like cruise mode: inputs -> target selector -> law -> shaping step -> cruise frame fields.
 
 StockLikeAcc runs inside the Hyundai car controller (card). StockLikeAccCarController is the mix-in of the car
-controller; update_stock_like_acc_inputs is the hook of the car interface's update().
+controller; update_stock_like_acc_inputs is the hook of the car interface's update() (it only keeps the step's inputs) and
+update_stock_like_acc_after_send the hook card calls after sendcan (update_after_send), where the work is done.
 
-The target selector runs in the hook, once per complete radar cycle, engaged or not (as the car's unit does); its
-target is held between cycles. The law (StockLikeLaw, a port of the study's model of the car's own cruise) runs in the car
-controller once per sent cruise frame (50 Hz), engaged or not. One law per card start.
+The CAN parsers and the target selector run in that second hook, so the car process publishes carState and sends its frames
+first. The selector runs once per complete radar cycle, engaged or not (as the car's unit does); its target is held between
+cycles. What the car controller step of card step k reads is what the hook of step k-1 left: a new target reaches the law
+one card step (10 ms) later than when the work ran in update(), and the input ages and accFaulted lag by one step too.
+The law (StockLikeLaw, a port of the study's model of the car's own cruise) runs in the car controller once per sent cruise
+frame (50 Hz), engaged or not. One law per card start.
 
 Frame fields from the mode: SCC11 aReqRaw, aReqValue, JerkUpperLimit, JerkLowerLimit, ComfortBandUpper, ComfortBandLower;
 SCC12 StopReq and ACC_ObjDist_Ref (the reference distance); SCC14 ObjStatus (0 no target, 1 target seen, 2 followed); with
@@ -86,7 +90,10 @@ class StockLikeAcc:
     self._enabled_since = 0  # CAN time openpilot was engaged at, 0 = not engaged
     self.selector_target: Target = NO_TARGET  # the selector's output at the latest radar cycle, held between cycles
     self.selector_cycle = 0  # RadarFrame.cycles at the latest selector call
-    self.cruise = Cruise()  # cruise state of the latest car controller step (the selector runs before it)
+    self.cruise = Cruise()  # cruise state of the latest car controller step
+    # the step's inputs kept by update() for update_after_send(): (can packets, CarState, car state of the step, self.cruise as
+    # it was when update() ran, i.e. before this step's car controller step; the selector reads that one)
+    self._pending: tuple | None = None
     self.target: Target = NO_TARGET  # the held target: the selector's, or none while the radar is stale (cluster fields)
     # the target the law gets: the held target (raw track values; the law's input stage delays and cuts them like the unit's
     # reported values)
@@ -116,15 +123,38 @@ class StockLikeAcc:
       self.fault_reason = reason
       carlog.error({"event": "stock-like cruise fault", "reason": reason})
 
-  # *** inputs and target selection (card step, from CarInterface.update) ***
+  # *** inputs and target selection (card step, from CarInterface.update_after_send) ***
   @property
   def acc_faulted(self) -> bool:
     """carState.accFaulted from the mode: a software fault (latched) or an input fault (while it lasts)"""
     return self.faulted or self.input_fault
 
-  def update_inputs(self, can_packets, CS=None, CS_out=None) -> None:
+  def queue_inputs(self, can_packets, CS, CS_out) -> None:
+    """CarInterface.update(): keep the step's CAN packets and car state for update_after_send(). No parsing, no selector.
+    The car state is kept by reference. Until the hook runs, card sets only vCruise, vCruiseCluster, canErrorCounter and cumLagMs
+    on it and the car controller does not write to it; Ego reads none of these."""
+    if self.faulted:
+      self._pending = None
+      return
+    if self._pending is not None:
+      # update_after_send() did not run after the previous update (a caller without the hook): do that step's work now
+      self.update_after_send()
+    self._pending = (can_packets, CS, CS_out, self.cruise)
+
+  def update_after_send(self) -> None:
+    """The work of the step's inputs (parsers, target selector), after card has sent its frames. Never raises."""
+    pending, self._pending = self._pending, None
+    if pending is None:
+      return
+    try:
+      self.update_inputs(*pending[:3], cruise=pending[3])
+    except Exception as e:
+      carlog.exception("stock-like cruise: after-send exception")
+      self.latch_fault(f"after-send exception: {e!r}")
+
+  def update_inputs(self, can_packets, CS=None, CS_out=None, cruise: Cruise | None = None) -> None:
     """CS: the CarState object, CS_out: the car state of this step (CarInterface.update has set CS.out to it already;
-    passed on its own for callers that have not)."""
+    passed on its own for callers that have not). cruise: the cruise state the selector gets, None = self.cruise."""
     if self.faulted:
       return
     try:
@@ -138,20 +168,20 @@ class StockLikeAcc:
     try:
       ego = Ego.from_car_state(CS, CS_out)
       for radar in self.inputs.new_radar_frames:  # normally one; two when a card step is late
-        self._select(radar, ego)
+        self._select(radar, ego, self.cruise if cruise is None else cruise)
         if self.faulted:
           break
     except Exception as e:
       carlog.exception("stock-like cruise: target selector exception")
       self.latch_fault(f"selector exception: {e!r}")
 
-  def _select(self, radar: RadarFrame, ego: Ego) -> None:
+  def _select(self, radar: RadarFrame, ego: Ego, cruise: Cruise) -> None:
     # once per complete radar cycle (of a CAN backlog of many cycles in one step, the newest RADAR_SNAPSHOTS_PER_UPDATE)
     self.selector_cycle = radar.cycles
     cam = self.inputs.camera_frame
     if cam.age_s > self.params.camera_stale_s:
       cam = CamFrame()  # no camera confirmation from a stale object list
-    target = self.selector.update(radar.t_nanos * 1e-9, radar, cam, ego, self.cruise)
+    target = self.selector.update(radar.t_nanos * 1e-9, radar, cam, ego, cruise)
     if not (math.isfinite(target.d_rel) and math.isfinite(target.v_rel)):
       self.latch_fault(f"target not finite: {target}")
       return
@@ -297,11 +327,21 @@ class StockLikeAccCarController:
 
 
 def update_stock_like_acc_inputs(CC, can_packets, CS_out, CS=None) -> None:
-  """Hook of the Hyundai CarInterface.update(): feeds the mode's parsers, runs the target selector on a new radar
-  cycle and reports a latched fault in CarState."""
+  """Hook of the Hyundai CarInterface.update(): keeps the step's inputs for update_stock_like_acc_after_send (the parsers and
+  the target selector are not run here: card has not published carState nor sent its frames yet) and reports a latched
+  fault in CarState (the fault state as the latest after-send hook and car controller step left it)."""
   stock_acc = getattr(CC, "stock_acc", None)
   if stock_acc is None:
     return
-  stock_acc.update_inputs(can_packets, CS, CS_out)
+  stock_acc.queue_inputs(can_packets, CS, CS_out)
   if stock_acc.acc_faulted:
     CS_out.accFaulted = True
+
+
+def update_stock_like_acc_after_send(CC) -> None:
+  """Hook of the Hyundai CarInterface.update_after_send(), called by card every step after sendcan: feeds the mode's parsers
+  with the step's CAN packets and runs the target selector on a new radar cycle. Never raises."""
+  stock_acc = getattr(CC, "stock_acc", None)
+  if stock_acc is None:
+    return
+  stock_acc.update_after_send()

@@ -136,6 +136,11 @@ class CarInterfaceBase(ABC, CarInterfaceBaseSP):
       now_nanos = int(time.monotonic() * 1e9)
     return self.CC.update(c, c_sp, self.CS, now_nanos)
 
+  def update_after_send(self) -> None:
+    # fork (pal23sp): called by card every step after apply() and sendcan. Work that a car does not need before it has
+    # published carState and sent its frames goes here (the Hyundai stock-like cruise parses radar and camera frames here).
+    pass
+
   @staticmethod
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
     return ACCEL_MIN, ACCEL_MAX

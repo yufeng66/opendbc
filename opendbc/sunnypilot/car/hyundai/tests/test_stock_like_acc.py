@@ -5,6 +5,7 @@ import copy
 import math
 import os
 import unittest
+from binascii import crc_hqx
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -16,16 +17,22 @@ from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.car_helpers import interfaces
 from opendbc.can.dbc import DBC
-from opendbc.car.hyundai.radar_interface import RadarInterface
+from opendbc.car.hyundai.hyundaicanfd import CanBus, hkg_can_fd_checksum
+from opendbc.car.hyundai.radar_interface import RADAR_210_21F, RadarInterface, decode_radar_track, get_detected_radar_tracks, \
+                                                get_radar_track_motion_state, get_radar_track_state, get_track_ts_nanos, \
+                                                is_radar_track_valid
+from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.hyundai.values import CAR, CarControllerParams, HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.escc import ESCC_MSG
 from opendbc.sunnypilot.car.hyundai.stock_acc import stock_like_acc_allowed, stock_like_acc_enabled
-from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc, update_stock_like_acc_inputs
+from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc, update_stock_like_acc_after_send, update_stock_like_acc_inputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CAMERA_DBC, CAMERA_DIST_OFFSET, CAMERA_DIST_SCALE, CAMERA_LAT_SCALE, \
                                                            CAMERA_VREL_OFFSET, CAMERA_VREL_SCALE, CamFrame, CamObject, Cruise, Ego, \
-                                                           RADAR_SIGNALS, RADAR_SNAPSHOTS_PER_UPDATE, RadarFrame, RadarTrack, StockAccInputs
+                                                           RADAR_CARRY_CYCLES, RADAR_SIGNALS, RADAR_SNAPSHOTS_PER_UPDATE, TRACK_ID_JUMP_M, \
+                                                           TRACK_ID_MAX_GAP_S, RadarFrame, RadarTrack, RadarTrackParser, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw, speed_law
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
+from opendbc.sunnypilot.car.hyundai.stock_acc.radar_decode import SLOT_LAYOUT, STATE_FROM_ALT, RadarFrameDecoder
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import NonFiniteOutput, raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import CAM_INLANE, NO_TARGET, STOCK_TARGET_PARAMS, StockTargetSelector, \
                                                            Target, TargetSelector, TargetSource
@@ -157,7 +164,7 @@ class TestInputs(unittest.TestCase):
     self.assertEqual((t0.track_quality, t0.age, t0.motion_state, t0.state, t0.lane_flag), (90, 20, 2, 3, 0))
     # signals the mode does not decode (RADAR_SIGNALS) stay 0
     self.assertEqual((t0.rel_accel, t0.rel_lat_speed, t0.rcs, t0.object_id), (0.0, 0.0, 0, 0))
-    self.assertEqual(set(self.inputs.radar.parser.vl["RADAR_TRACK_210"]), RADAR_SIGNALS)
+    self.assertEqual({"CHECKSUM", "COUNTER"} | {f"{p}_{n}" for p in (1, 2) for n in SLOT_LAYOUT}, RADAR_SIGNALS)
     self.assertTrue({"CHECKSUM", "COUNTER"} <= RADAR_SIGNALS)
 
     # age grows with the CAN time of later packets (camera only), not with calls
@@ -742,8 +749,8 @@ class TestTargetFromRawCan(unittest.TestCase):
     got = []
     orig = acc._select
 
-    def rec(radar, ego):
-      orig(radar, ego)
+    def rec(radar, ego, cruise):
+      orig(radar, ego, cruise)
       got.append((radar.t_nanos, acc.selector_target))
     acc._select = rec
     # packets in file order; each belongs to one card step, each frame to one packet
@@ -1344,6 +1351,8 @@ class TestFrames(unittest.TestCase):
           act_off, sends_off = ci_off.apply(CC, CC_SP, now)
           act_on, sends_on = ci_on.apply(CC, copy.deepcopy(CC_SP), now)
           act_flt, sends_flt = ci_flt.apply(CC, copy.deepcopy(CC_SP), now)
+          for ci in (ci_off, ci_on, ci_flt):
+            ci.update_after_send()  # as card does, after sendcan
           # param off and the fallback after a fault: the same frames (today's path)
           self.assertEqual(sends_off, sends_flt, f"frame {k}")
           self.assertEqual(act_off.accel, act_flt.accel, f"frame {k}")
@@ -1379,6 +1388,7 @@ class TestFrames(unittest.TestCase):
       ci.update(seq.packets(k))
       CC, CC_SP = seq.controls(k)
       ci.apply(CC, CC_SP, k)
+      ci.update_after_send()
     ego = Ego.from_car_state(ci.CS)
     v = seq.speed(seq.n - 1)
     kph = math.floor(v * 3.6 / 0.03125 + 0.5) * 0.03125
@@ -1410,6 +1420,8 @@ class TestFrames(unittest.TestCase):
       _, sends_off = ci_off.apply(CC, CC_SP, k)
       _, sends_on = ci_on.apply(CC, copy.deepcopy(CC_SP), k)
       _, sends_opt = ci_opt.apply(CC, copy.deepcopy(CC_SP), k)
+      for ci in (ci_off, ci_on, ci_opt):
+        ci.update_after_send()
       dec_off, dec_on, dec_opt = decode_scc(sends_off), decode_scc(sends_on), decode_scc(sends_opt)
       if not dec_on:
         continue
@@ -1519,6 +1531,7 @@ class TestShapingInFrames(unittest.TestCase):
       CC.hudControl.leadDistanceBars = 2
       CC.hudControl.setSpeed = 25.0
       _, sends = ci.apply(CC.as_reader(), structs.CarControlSP(), t)
+      ci.update_after_send()
       dec = decode_scc(sends)
       if not dec:
         continue
@@ -1577,12 +1590,15 @@ class TestFaultPath(unittest.TestCase):
       packets = seq.packets(k)
       cs_off, _ = ci_off.update(packets)
       cs_on, _ = ci_on.update(packets)
-      self.assertEqual(cs_on.accFaulted, k >= fault_at, k)  # k = 900 has a radar cycle: the selector raises in this update
+      # k = 900 has a radar cycle: the selector raises in the after-send hook of that step, so carState says so from the next step
+      self.assertEqual(cs_on.accFaulted, k > fault_at, k)
       self.assertFalse(cs_off.accFaulted)
       CC, CC_SP = seq.controls(k)
       act_off, sends_off = ci_off.apply(CC, CC_SP, k)
       act_on, sends_on = ci_on.apply(CC, copy.deepcopy(CC_SP), k)
-      if k >= fault_at:
+      ci_off.update_after_send()
+      ci_on.update_after_send()
+      if k > fault_at:
         self.assertEqual(sends_off, sends_on, k)  # after the fault: today's path
         self.assertEqual(act_off.accel, act_on.accel, k)
       else:
@@ -1989,6 +2005,463 @@ class TestPartlySilentRadar(unittest.TestCase):
     k0, rows = self.approach(21)
     fault = [k for k, r in enumerate(rows) if r[2]]
     self.assertTrue(fault[0] in (k0 - 5 + 100, k0 - 5 + 101), fault[0] - k0)
+
+
+# *** after-send work and the radar decoder ***
+
+def fix_crc(addr, dat):
+  """the frame with its CHECKSUM set (HKG CAN-FD CRC; it does not cover the first two bytes)"""
+  b = bytearray(dat)
+  crc = hkg_can_fd_checksum(addr, None, bytearray(b))
+  b[0], b[1] = crc & 0xFF, (crc >> 8) & 0xFF
+  return bytes(b)
+
+
+class ReferenceRadarTrackParser:
+  """The radar parser as it was before the after-send change (commit faa1c7c60): a CANParser on 0x210-0x21F (signals
+  RADAR_SIGNALS) and the radar interface's decode functions. The reference the decoder (radar_decode.py) is held equal to."""
+
+  def __init__(self, CP):
+    self.spec = RADAR_210_21F
+    detected = next((rt for rt in get_detected_radar_tracks(CP) if rt.spec is RADAR_210_21F), None)
+    self.bus = detected.bus if detected is not None else CanBus(CP).ACAN
+    self.end_addr = self.spec.end_addr
+    self.msg_names = tuple(f"RADAR_TRACK_{addr:x}" for addr in self.spec.address_range)
+    self._frame_ts_key = f"{self.spec.track_prefixes[0]}LONG_DIST"
+    self._frames = tuple(zip(self.spec.address_range, self.msg_names, strict=True))
+    self.parser = CANParser(self.spec.dbc_name, [(name, self.spec.frequency) for name in self.msg_names], self.bus,
+                            signals=RADAR_SIGNALS)
+    self.cycle_times = []
+    self.cycles = 0
+    self.frame = RadarFrame()
+    self.new_frames = []
+    self._next_track_id = 1
+    self._prev_slots = {}
+
+  def update(self, batches):
+    self.new_frames = []
+    ends = [k for k, (_, frames) in enumerate(batches) if any(f[0] == self.end_addr for f in frames)]
+    first_snapshot = ends[-RADAR_SNAPSHOTS_PER_UPDATE] if len(ends) > RADAR_SNAPSHOTS_PER_UPDATE else 0
+    for k, (t, frames) in enumerate(batches):
+      if self.end_addr in self.parser.update([(t, frames)]):
+        prev_cycle = self.cycle_times[-1] if self.cycle_times else 0
+        self.cycle_times.append(t)
+        self.cycles += 1
+        if k >= first_snapshot:
+          self._snapshot(prev_cycle)
+
+  def oldest_frame(self):
+    ts_nanos, key = self.parser.ts_nanos, self._frame_ts_key
+    t_old, addr_old = -1, 0
+    for addr, name in self._frames:
+      ts = ts_nanos[name][key]
+      if t_old < 0 or ts < t_old:
+        t_old, addr_old = ts, addr
+    return t_old, addr_old
+
+  def _snapshot(self, prev_cycle):
+    t_nanos = self.cycle_times[-1]
+    spec, parser = self.spec, self.parser
+    dt = (t_nanos - self.frame.t_nanos) * 1e-9 if self.frame.t_nanos else math.inf
+    tracks = []
+    for i, name in enumerate(self.msg_names):
+      msg = parser.vl[name]
+      for j, prefix in enumerate(spec.track_prefixes):
+        slot = i * 2 + j
+        prev = self._prev_slots.get(slot)
+        ts = get_track_ts_nanos(parser, name, spec, prefix)
+        if ts == 0 or ts <= prev_cycle:
+          if prev is not None and prev.missed < RADAR_CARRY_CYCLES and dt <= TRACK_ID_MAX_GAP_S:
+            tracks.append(replace(prev, d_rel=prev.d_rel + prev.v_rel * dt, missed=prev.missed + 1))
+          continue
+        state = get_radar_track_state(spec, msg, prefix)
+        if state == 0:
+          continue
+        d_rel, y_rel, v_rel = decode_radar_track(spec, msg, prefix)
+        age = int(msg[f"{prefix}AGE"])
+        if prev is None or age < prev.age - 1 or abs(d_rel - prev.d_rel - prev.v_rel * dt) > TRACK_ID_JUMP_M or dt > TRACK_ID_MAX_GAP_S:
+          track_id = self._next_track_id
+          self._next_track_id += 1
+        else:
+          track_id = prev.track_id
+        tracks.append(RadarTrack(
+          slot=slot, track_id=track_id, valid=is_radar_track_valid(spec, msg, prefix), d_rel=float(d_rel), y_rel=float(y_rel),
+          v_rel=float(v_rel), motion_state=get_radar_track_motion_state(spec, msg, prefix),
+          lane_flag=int(msg[f"{prefix}NEW_SIGNAL_4"]), age=age, state=state,
+          state_raw=int(msg[f"{prefix}STATE"]), state_alt=int(msg[f"{prefix}STATE_ALT"]),
+          track_quality=int(msg[f"{prefix}TRACK_QUALITY"]),
+        ))
+    self._prev_slots = {trk.slot: trk for trk in tracks}
+    self.frame = RadarFrame(t_nanos=t_nanos, tracks=tuple(tracks), cycles=self.cycles)
+    self.new_frames.append(self.frame)
+
+
+def random_tracks(rng):
+  """random radar slots: every lifecycle (STATE 0-4 and 7; the compact dialect has STATE 0 and STATE_ALT 1-3), signed values"""
+  out = {}
+  for slot in rng.choice(32, int(rng.integers(0, 12)), replace=False):
+    out[int(slot)] = {"STATE": int(rng.choice((0, 1, 2, 3, 3, 3, 4, 7))), "STATE_ALT": int(rng.integers(0, 4)),
+                      "LONG_DIST": float(rng.uniform(0, 204.7)), "LAT_DIST": float(rng.uniform(-102.4, 102.3)),
+                      "REL_SPEED": float(rng.uniform(-81.9, 81.9)), "AGE": int(rng.integers(0, 256)),
+                      "MOTION_STATE": int(rng.integers(0, 5)), "NEW_SIGNAL_4": int(rng.integers(0, 3)),
+                      "TRACK_QUALITY": int(rng.integers(0, 128)), "COAST_AGE": int(rng.integers(0, 16)),
+                      "RCS": int(rng.integers(-128, 128)), "REL_ACCEL": float(rng.uniform(-25, 25)),
+                      "OBJECT_ID": int(rng.integers(0, 64))}
+  return out
+
+
+class TestRadarDecoder(unittest.TestCase):
+  """The radar decoder (radar_decode.py) against the CANParser path it replaced, on clean frames and on every fault the parser
+  decides on: a bad checksum, a bad counter, a lost frame, a lost cycle, a CAN backlog, a frame of another length."""
+
+  def setUp(self):
+    self.CP = make_ci().CP
+    self.radar = RadarCan()
+
+  def cycles_stream(self, rng, n, period=50 * MS, t0=T0):
+    return [(t0 + k * period, self.radar.cycle(random_tracks(rng))) for k in range(n)]
+
+  def run_both(self, steps):
+    """steps: [[(t, frames), ...], ...] (the packets of each card step). Equal after every step; returns the numbers of
+    snapshots, tracks and carried tracks compared"""
+    ref, new = ReferenceRadarTrackParser(self.CP), RadarTrackParser(self.CP)
+    n_cycles = n_tracks = n_carried = 0
+    for k, batches in enumerate(steps):
+      ref.update(batches)
+      new.update(batches)
+      self.assertEqual(ref.new_frames, new.new_frames, k)
+      self.assertEqual((ref.frame, ref.cycles, list(ref.cycle_times)), (new.frame, new.cycles, list(new.cycle_times)), k)
+      self.assertEqual(ref.oldest_frame(), new.oldest_frame(), k)
+      for fr in new.new_frames:
+        n_cycles += 1
+        n_tracks += len(fr.tracks)
+        n_carried += sum(1 for t in fr.tracks if t.missed)
+    return n_cycles, n_tracks, n_carried
+
+  def test_clean_stream(self):
+    rng = np.random.default_rng(1)
+    n_cycles, n_tracks, _ = self.run_both([[b] for b in self.cycles_stream(rng, 60)])
+    self.assertEqual(n_cycles, 60)
+    self.assertGreater(n_tracks, 100)
+
+  def test_split_cycles_and_backlogs(self):
+    rng = np.random.default_rng(2)
+    stream = self.cycles_stream(rng, 40)
+    # frames spread over several packets of one step, and 7 cycles in one step (a CAN backlog: only the newest 4 get snapshots)
+    steps = []
+    for t, frames in stream[:20]:
+      steps.append([(t, frames[:5]), (t + MS, frames[5:11]), (t + 2 * MS, frames[11:])])
+    steps.append(list(stream[20:27]))
+    steps += [[b] for b in stream[27:]]
+    n_cycles, _, _ = self.run_both(steps)
+    self.assertEqual(n_cycles, 20 + RADAR_SNAPSHOTS_PER_UPDATE + 13)
+
+  def test_cycle_boundary_in_one_packet(self):
+    # the end of one cycle and the start of the next arrive in one packet (the same CAN time): the new frames do not count as
+    # arrived in the cycle that this packet completes
+    rng = np.random.default_rng(9)
+    stream = self.cycles_stream(rng, 40)
+    steps = [[(stream[0][0], stream[0][1][:8])]]
+    for k in range(39):
+      steps.append([(stream[k][0] + 20 * MS, stream[k][1][8:] + stream[k + 1][1][:8])])
+    steps.append([(stream[39][0] + 20 * MS, stream[39][1][8:])])
+    n_cycles, _, _ = self.run_both(steps)
+    self.assertEqual(n_cycles, 40)
+
+  def test_bad_checksum(self):
+    rng = np.random.default_rng(3)
+    steps = []
+    for k, (t, frames) in enumerate(self.cycles_stream(rng, 40)):
+      frames = list(frames)
+      if k % 3 == 1:  # a payload bit flipped, the checksum kept: rejected
+        i = int(rng.integers(0, 16))
+        a, d, b = frames[i]
+        raw = bytearray(d)
+        raw[int(rng.integers(2, 32))] ^= 1 << int(rng.integers(0, 8))
+        frames[i] = (a, bytes(raw), b)
+      if k % 7 == 2:  # the last frame of the cycle fails: no complete cycle
+        a, d, b = frames[15]
+        frames[15] = (a, bytes([d[0] ^ 1]) + d[1:], b)
+      steps.append([(t, frames)])
+    n_cycles, _, n_carried = self.run_both(steps)
+    self.assertLess(n_cycles, 40)
+    self.assertGreater(n_carried, 0)
+
+  def test_bad_counter(self):
+    rng = np.random.default_rng(4)
+    steps = []
+    for k, (t, frames) in enumerate(self.cycles_stream(rng, 80)):
+      frames = list(frames)
+      for i in (0, 9, 15):
+        # a counter jump with a good checksum is a mismatch; 5 not made up by matches reject the frame (also the last one)
+        if (i == 15 and 30 <= k < 40) or (i == 0 and 10 <= k < 25) or (i == 9 and k % 4 == 0):
+          a, d, b = frames[i]
+          raw = bytearray(d)
+          raw[2] = (raw[2] + 3 + k) & 0xFF
+          frames[i] = (a, fix_crc(a, raw), b)
+      steps.append([(t, frames)])
+    n_cycles, _, _ = self.run_both(steps)
+    self.assertLess(n_cycles, 80)
+    self.assertGreater(n_cycles, 40)
+
+  def test_lost_frames_and_cycles(self):
+    rng = np.random.default_rng(5)
+    steps = []
+    for k, (t, frames) in enumerate(self.cycles_stream(rng, 60)):
+      if k in (10, 11, 12, 13):  # whole cycles lost: the carried tracks run out (RADAR_CARRY_CYCLES), then new ids
+        frames = []
+      elif k % 5 == 3:
+        frames = [f for f in frames if f[0] not in (0x210 + k % 16, 0x215)]  # frames lost
+      elif k % 11 == 0:
+        frames = frames[:-1]  # the end frame lost: the cycle completes with the next one
+      steps.append([(t, frames)] if frames else [])
+    n_cycles, _, n_carried = self.run_both(steps)
+    self.assertGreater(n_carried, 0)
+    self.assertLess(n_cycles, 60)
+
+  def test_frames_of_other_lengths(self):
+    rng = np.random.default_rng(6)
+    steps = []
+    for k, (t, frames) in enumerate(self.cycles_stream(rng, 50)):
+      frames = list(frames)
+      if k % 2 == 1:
+        for i in rng.choice(16, 3, replace=False):
+          a, d, b = frames[int(i)]
+          n = int(rng.choice((8, 12, 16, 20, 24, 31, 33, 48, 64, 65, 70)))
+          raw = (d + rng.integers(0, 256, 40, dtype=np.uint8).tobytes())[:n]
+          frames[int(i)] = (a, raw if rng.integers(0, 2) == 0 else fix_crc(a, raw), b)  # a good checksum for that length or not
+      steps.append([(t, frames)])
+    self.run_both(steps)
+
+  def test_random_mix(self):
+    # the faults above in one stream, packet splits and backlogs at random; also frames on another bus and other addresses
+    n_total = 0
+    for seed in range(30):
+      rng = np.random.default_rng(100 + seed)
+      steps = []
+      batch = []
+      for t, frames in self.cycles_stream(rng, 70):
+        out = []
+        for a, d, b in frames:
+          r = rng.random()
+          if r < 0.04:
+            continue  # lost
+          if r < 0.08:  # bit flip, checksum kept
+            raw = bytearray(d)
+            raw[int(rng.integers(2, 32))] ^= 1 << int(rng.integers(0, 8))
+            d = bytes(raw)
+          elif r < 0.12:  # counter jump, good checksum
+            raw = bytearray(d)
+            raw[2] = (raw[2] + int(rng.integers(2, 200))) & 0xFF
+            d = fix_crc(a, raw)
+          elif r < 0.15:  # garbage with a good checksum
+            d = fix_crc(a, rng.integers(0, 256, 32, dtype=np.uint8).tobytes())
+          elif r < 0.17:  # duplicated frame
+            out.append((a, d, b))
+          elif r < 0.18:
+            b = 1  # another bus
+          out.append((a, d, b))
+        out.append((0x153, bytes(8), 0))
+        batch.append((t, out))
+        if rng.random() < 0.6:
+          steps.append(batch)
+          batch = []
+      steps.append(batch)
+      n_total += self.run_both(steps)[0]
+    self.assertGreater(n_total, 1000)
+
+  def test_decoded_fields_equal_the_can_parser(self):
+    # every signal the mode reads, on random frames (all raw ranges, signed edges), against the CANParser on the same frames
+    rng = np.random.default_rng(7)
+    ref = CANParser(RADAR_DBC, [(f"RADAR_TRACK_{a:x}", 20) for a in range(0x210, 0x220)], 0, signals=RADAR_SIGNALS)
+    dec = RadarFrameDecoder(RADAR_DBC, 0x210, 16, 0)
+    counters = dict.fromkeys(range(0x210, 0x220), 0)
+    n = 0
+    for k in range(4000):
+      addr = 0x210 + k % 16
+      raw = bytearray(rng.integers(0, 256, 32, dtype=np.uint8).tobytes())
+      if k % 5 == 0:  # extreme raw values (all ones, all zeros) in the position and speed fields
+        raw[8:16] = bytes((0xFF,) * 8) if k % 10 == 0 else bytes(8)
+        raw[24:32] = raw[8:16]
+      counters[addr] = (counters[addr] + 1) & 0xFF
+      raw[2] = counters[addr]
+      d = fix_crc(addr, raw)
+      t = T0 + k * MS
+      updated = ref.update([(t, [(addr, d, 0)])])
+      self.assertEqual(dec.update(t, [(addr, d, 0)]), addr == 0x21F and addr in updated)
+      name, idx = f"RADAR_TRACK_{addr:x}", addr - 0x210
+      self.assertEqual(dec.ts[idx], ref.ts_nanos[name]["1_LONG_DIST"])
+      self.assertEqual(dec.ts[idx], t)  # accepted
+      for j, prefix in enumerate(("1_", "2_")):
+        msg = ref.vl[name]
+        self.assertEqual(dec.slot_state(idx, j), (int(msg[prefix + "STATE"]), int(msg[prefix + "STATE_ALT"])))
+        want = (msg[prefix + "LONG_DIST"], msg[prefix + "LAT_DIST"], msg[prefix + "REL_SPEED"], int(msg[prefix + "AGE"]),
+                int(msg[prefix + "MOTION_STATE"]), int(msg[prefix + "NEW_SIGNAL_4"]), int(msg[prefix + "TRACK_QUALITY"]))
+        self.assertEqual(dec.slot_values(idx, j), want)
+        n += 1
+    self.assertEqual(n, 8000)
+
+  def test_checksum_function_equals_the_dbc_function(self):
+    rng = np.random.default_rng(8)
+    for _ in range(2000):
+      addr = int(rng.integers(0x210, 0x220))
+      d = rng.integers(0, 256, 32, dtype=np.uint8).tobytes()
+      expect = hkg_can_fd_checksum(addr, None, bytearray(d))
+      self.assertEqual(crc_hqx(bytes((addr & 0xFF, addr >> 8)), crc_hqx(d[2:], 0)) ^ 0x9F5B, expect)
+
+  def test_state_mapping_and_validity_equal_the_radar_interface(self):
+    for state_raw in range(8):
+      for state_alt in range(4):
+        msg = {"1_STATE": state_raw, "1_STATE_ALT": state_alt}
+        state = state_raw if state_raw != 0 else STATE_FROM_ALT[state_alt]
+        self.assertEqual(state, get_radar_track_state(RADAR_210_21F, msg, "1_"))
+        self.assertEqual(state in (3, 4), is_radar_track_valid(RADAR_210_21F, msg, "1_"))
+
+  def test_layout_is_checked_against_the_dbc(self):
+    with mock.patch.dict(SLOT_LAYOUT, {"AGE": (46, 8, False, False, 1.0, 0.0)}):
+      with self.assertRaises(RuntimeError):
+        RadarFrameDecoder(RADAR_DBC, 0x210, 16, 0)
+
+
+class TestAfterSend(unittest.TestCase):
+  """Card calls CarInterface.update_after_send after sendcan, on every step; with the mode on the parsers and the target
+  selector run there and not in update()."""
+
+  def spies(self, ci):
+    acc = ci.CC.stock_acc
+    log = []
+    orig_inputs, orig_select = acc.inputs.update, acc.selector.update
+
+    def inputs_update(can_packets):
+      log.append(("inputs", can_packets))
+      orig_inputs(can_packets)
+
+    def select_update(t, radar, cam, ego, cruise):
+      log.append(("selector", cruise))
+      return orig_select(t, radar, cam, ego, cruise)
+    acc.inputs.update = inputs_update
+    acc.selector.update = select_update
+    return acc, log
+
+  def test_update_runs_no_parser_and_no_selector(self):
+    ci = make_ci()
+    acc, log = self.spies(ci)
+    seq = Sequence(300)
+    n_radar_steps = 0
+    for k in range(seq.n):
+      pk = seq.packets(k)
+      t_before = acc.inputs.t_nanos
+      ci.update(pk)
+      self.assertEqual(log, [], k)  # update(): the mode's parsers and selector have not run
+      self.assertEqual(acc.inputs.t_nanos, t_before)
+      CC, CC_SP = seq.controls(k)
+      ci.apply(CC, CC_SP, k)
+      self.assertEqual(log, [], k)
+      ci.update_after_send()
+      self.assertEqual([x[0] for x in log], ["inputs"] + (["selector"] if k % 5 == 0 else []), k)
+      self.assertIs(log[0][1], pk)
+      n_radar_steps += k % 5 == 0
+      log.clear()
+    self.assertEqual(n_radar_steps, 60)
+    self.assertFalse(acc.faulted)
+    self.assertGreater(acc.inputs.radar_frame.cycles, 55)
+
+  def test_every_packet_reaches_the_parsers_once_in_order(self):
+    ci = make_ci()
+    acc, log = self.spies(ci)
+    seq = Sequence(400)
+    sent = []
+    for k in range(seq.n):
+      pk = seq.packets(k) if k % 17 != 5 else []  # steps without any CAN
+      sent.append(pk)
+      ci.update(pk)
+      CC, CC_SP = seq.controls(k)
+      if k % 3 != 0:  # apply does not run on every step (carControl not alive, controls not initialized)
+        ci.apply(CC, CC_SP, k)
+      ci.update_after_send()
+    seen = [x[1] for x in log if x[0] == "inputs"]
+    self.assertEqual(len(seen), len(sent))
+    self.assertTrue(all(a is b for a, b in zip(seen, sent, strict=True)))
+
+  def test_a_caller_without_the_hook_still_gets_every_packet_once(self):
+    ci = make_ci()
+    acc, log = self.spies(ci)
+    seq = Sequence(60)
+    sent = [seq.packets(k) for k in range(seq.n)]
+    for pk in sent:
+      ci.update(pk)  # no hook: the work of a step is done by the next update
+    ci.update_after_send()  # the last step
+    seen = [x[1] for x in log if x[0] == "inputs"]
+    self.assertTrue(len(seen) == len(sent) and all(a is b for a, b in zip(seen, sent, strict=True)))
+
+  def test_selector_gets_the_cruise_state_of_the_previous_step(self):
+    # as before the change: the selector at step k reads self.cruise as the car controller step k-1 left it, not step k's
+    ci = make_ci()
+    acc, log = self.spies(ci)
+    seq = Sequence(1000)
+    expected, got = [], []
+    prev = Cruise()
+    for k in range(seq.n):
+      ci.update(seq.packets(k))
+      CC, CC_SP = seq.controls(k)
+      ci.apply(CC, CC_SP, k)
+      ci.update_after_send()
+      for x in log:
+        if x[0] == "selector":
+          expected.append(prev)
+          got.append(x[1])
+      log.clear()
+      prev = Cruise.from_car_control(CC, ci.CS)  # what apply k left in self.cruise
+      self.assertEqual(acc.cruise, prev, k)
+    self.assertEqual(expected, got)
+    self.assertGreater(len({c.set_speed for c in got}), 1)  # the cruise state does change in this run
+    self.assertTrue(any(c.enabled for c in got))
+
+  def test_hook_is_a_no_op_with_the_mode_off(self):
+    ci = make_ci(stock_like=False)
+    self.assertIsNone(ci.CC.stock_acc)
+    seq = Sequence(100)
+    for k in range(seq.n):
+      ci.update(seq.packets(k))
+      self.assertIsNone(ci.update_after_send())
+    update_stock_like_acc_after_send(SimpleNamespace())  # no mode in the controller: nothing happens, no exception
+    self.assertIsNone(CarInterfaceBase.update_after_send(object()))  # the default of every other car
+    self.assertIs(interfaces["TOYOTA_RAV4_TSS2"].update_after_send, CarInterfaceBase.update_after_send)
+    # a faulted mode takes no input either
+    ci = make_ci()
+    ci.CC.stock_acc.latch_fault("test")
+    ci.update(seq.packets(0))
+    self.assertIsNone(ci.CC.stock_acc._pending)
+    self.assertIsNone(ci.update_after_send())
+
+  def test_hook_never_raises_and_latches_the_fault(self):
+    for where in ("parser", "selector", "outside"):
+      with self.subTest(where):
+        ci = make_ci()
+        acc = ci.CC.stock_acc
+        seq = Sequence(100)
+
+        def boom(*args, **kwargs):
+          raise RuntimeError("boom")
+        if where == "parser":
+          acc.inputs.update = boom
+        elif where == "selector":
+          acc.selector.update = boom
+        else:
+          acc.update_inputs = boom
+        k = 0
+        for k in range(seq.n):
+          ci.update(seq.packets(k))
+          CC, CC_SP = seq.controls(k)
+          ci.apply(CC, CC_SP, k)
+          ci.update_after_send()  # no exception into card
+          if acc.faulted:
+            break
+        self.assertTrue(acc.faulted, where)
+        self.assertEqual(acc.fault_reason.split(":")[0], {"parser": "input exception", "selector": "selector exception",
+                                                           "outside": "after-send exception"}[where])
+        cs, _ = ci.update(seq.packets(k + 1))
+        self.assertTrue(cs.accFaulted)  # carState reports it from the next step
 
 
 if __name__ == "__main__":
