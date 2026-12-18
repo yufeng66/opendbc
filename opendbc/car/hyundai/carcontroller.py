@@ -14,6 +14,7 @@ from opendbc.sunnypilot.car.hyundai.icbm import IntelligentCruiseButtonManagemen
 from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalController
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import LeadDataCarController
 from opendbc.sunnypilot.car.hyundai.mads import MadsCarController
+from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAccCarController
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -59,7 +60,7 @@ def process_hud_alert(enabled, fingerprint, hud_control):
 
 
 class CarController(CarControllerBase, CcncCarController, EsccCarController, LeadDataCarController, LongitudinalController, MadsCarController,
-                    IntelligentCruiseButtonManagementInterface):
+                    IntelligentCruiseButtonManagementInterface, StockLikeAccCarController):
   def __init__(self, dbc_names, CP, CP_SP):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     CcncCarController.__init__(self, CP, CP_SP)
@@ -68,6 +69,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     LeadDataCarController.__init__(self, CP)
     LongitudinalController.__init__(self, CP, CP_SP)
     IntelligentCruiseButtonManagementInterface.__init__(self, CP, CP_SP)
+    StockLikeAccCarController.__init__(self, CP, CP_SP)
     self.CAN = CanBus(CP)
     self.params = CarControllerParams(CP)
     self.packer = CANPacker(dbc_names[Bus.pt])
@@ -85,6 +87,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     MadsCarController.update_mads(self, self.CP, CC, CC_SP, self.frame)
     if self.frame % 5 == 0:
       LongitudinalController.update_longitudinal(self, CC, CS)
+    StockLikeAccCarController.update_stock_acc(self, CC, CS)
 
     actuators = CC.actuators
     hud_control = CC.hudControl
@@ -150,7 +153,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX
     new_actuators.torqueOutputCan = apply_torque
-    new_actuators.accel = self.tuning.actual_accel
+    new_actuators.accel = StockLikeAccCarController.stock_acc_reported_accel(self)
 
     self.frame += 1
     return new_actuators, can_sends
@@ -246,10 +249,11 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
           stopping = stopping and CS.out.vEgoRaw < 0.1
           jerk = 3.0 if actuators.longControlState == LongCtrlState.pid else 1.0
           use_fca = self.CP.flags & HyundaiFlags.USE_FCA.value
+          lead_data, tuning = StockLikeAccCarController.stock_acc_frame_data(self)
           can_sends.extend(hyundaican.create_acc_commands_can_canfd_blended(self.packer, CC.enabled, accel, jerk, int(self.frame / 2),
-                                                      self.lead_data, hud_control, set_speed_in_units, stopping,
+                                                      lead_data, hud_control, set_speed_in_units, stopping,
                                                       CC.cruiseControl.override, use_fca, self.CP,
-                                                      CS.main_cruise_enabled, self.tuning, self.CAN, CS.out.vEgo, self.ESCC))
+                                                      CS.main_cruise_enabled, tuning, self.CAN, CS.out.vEgo, self.ESCC))
         else:
           can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
                                                          set_speed_in_units, hud_control, self.lead_data, CS.main_cruise_enabled, self.tuning))

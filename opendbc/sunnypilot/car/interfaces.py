@@ -22,6 +22,7 @@ from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
+from opendbc.sunnypilot.car.hyundai.stock_acc import PARAM_KEY as HYUNDAI_STOCK_LIKE_ACC_PARAM, stock_like_acc_allowed
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
@@ -127,6 +128,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
 
   _initialize_custom_longitudinal_tuning(CI, CP, CP_SP, params_dict)
   _initialize_radar(CP, CP_SP, params_dict)
+  _initialize_hyundai_stock_like_acc(CP, CP_SP, params_dict)
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
@@ -155,6 +157,14 @@ def _initialize_radar(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
       CP_SP.flags |= HyundaiFlagsSP.RADAR_LEAD_ONLY.value
     if radar_mode == RadarType.FULL_RADAR:
       CP_SP.flags |= HyundaiFlagsSP.RADAR_FULL_RADAR.value
+
+
+def _initialize_hyundai_stock_like_acc(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # after _initialize_radar: needs the radar mode. The param is ignored unless the car meets the conditions.
+  if CP.brand == 'hyundai':
+    requested = int(params_dict.get(HYUNDAI_STOCK_LIKE_ACC_PARAM, 0)) == 1
+    if requested and stock_like_acc_allowed(CP, CP_SP):
+      CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC.value
 
 
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
