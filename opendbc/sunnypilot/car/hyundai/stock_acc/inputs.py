@@ -58,6 +58,10 @@ TRACK_ID_MAX_GAP_S = 0.3
 # frame that arrived and says the slot is empty empties it. Longer losses and gaps above TRACK_ID_MAX_GAP_S: the rule above
 # (a new id when the frame returns; the target selector's carry-over, target.py rule 6, moves the target to it within 1 s).
 RADAR_CARRY_CYCLES = 2
+# A radar that goes partly silent (frames 0x210-0x21E lost or failing their checksum while 0x21F still completes the cycles)
+# would look alive with no tracks. So each of the 16 frames has its own time of last valid arrival (arrived, checksum and
+# counter good: the CANParser's time stamp), and RadarFrame.frames_age_s is the age of the oldest; the mode treats the radar
+# as stale or faulted on the larger of the cycle age and this age (controller.py, StockAccParams.radar_stale_s, radar_fault_s).
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +95,15 @@ class RadarFrame:
   age_s: float = math.inf  # time since then, at the latest CAN packet
   tracks: tuple[RadarTrack, ...] = ()  # every non-empty slot received in this cycle
   cycles: int = 0  # complete cycles seen
+  # time since the last valid arrival of the oldest of the 16 frames 0x210-0x21F, at the latest CAN packet (inf: a frame not
+  # yet received), and that frame's address
+  frames_age_s: float = math.inf
+  oldest_frame: int = 0
+
+  @property
+  def health_age_s(self) -> float:
+    """the age the mode judges the radar by: the older of the last complete cycle and the oldest frame"""
+    return max(self.age_s, self.frames_age_s)
 
   @property
   def valid_tracks(self) -> tuple[RadarTrack, ...]:
@@ -202,6 +215,8 @@ class RadarTrackParser:
     self.start_addr = self.spec.start_addr
     self.end_addr = self.spec.end_addr
     self.msg_names = tuple(f"RADAR_TRACK_{addr:x}" for addr in self.spec.address_range)
+    self._frame_ts_key = f"{self.spec.track_prefixes[0]}LONG_DIST"  # as get_track_ts_nanos for RADAR_210_21F
+    self._frames = tuple(zip(self.spec.address_range, self.msg_names, strict=True))
     self.parser = CANParser(self.spec.dbc_name, [(name, self.spec.frequency) for name in self.msg_names], self.bus,
                             signals=RADAR_SIGNALS)
     self.cycle_times: deque[int] = deque(maxlen=RADAR_CYCLE_HISTORY)  # CAN time of each complete cycle
@@ -224,6 +239,16 @@ class RadarTrackParser:
         self.cycles += 1
         if k >= first_snapshot:
           self._snapshot(prev_cycle)
+
+  def oldest_frame(self) -> tuple[int, int]:
+    """(CAN time of the last valid arrival, address) of the frame that arrived valid least recently; time 0 = never"""
+    ts_nanos, key = self.parser.ts_nanos, self._frame_ts_key
+    t_old, addr_old = -1, 0
+    for addr, name in self._frames:
+      ts = ts_nanos[name][key]
+      if t_old < 0 or ts < t_old:
+        t_old, addr_old = ts, addr
+    return t_old, addr_old
 
   def _snapshot(self, prev_cycle: int) -> None:
     t_nanos = self.cycle_times[-1]
@@ -339,7 +364,8 @@ class StockAccInputs:
       self.camera.update(cam_batches)
 
     radar = self.radar.frame
-    self.radar_frame = replace(radar, age_s=self._age_s(radar.t_nanos))
+    t_oldest, addr_oldest = self.radar.oldest_frame()
+    self.radar_frame = replace(radar, age_s=self._age_s(radar.t_nanos), frames_age_s=self._age_s(t_oldest), oldest_frame=addr_oldest)
     cam = self.camera.frame
     oldest = min(cam.t_nanos_180, cam.t_nanos_181)
     self.camera_frame = replace(cam, age_s=self._age_s(oldest))

@@ -198,6 +198,13 @@ class TestLawBranches(unittest.TestCase):
     self.assertEqual((mu.rbuf, mu.prev_d), ([], 33.33))
     with self.assertRaises(ValueError):
       StockAccel(input_mode='bogus')
+    # the allowance grows with |rel|: 3.0 m + 3 frames of it. A step of 3.5 m is another object at rel 0 (allowance 3.0 m),
+    # the same object at a closing speed of 12 m/s (3.72 m) or an opening speed of 10 m/s (3.6 m)
+    for rel, same in ((0.0, False), (-12.0, True), (10.0, True), (-8.0, False)):  # -8: 3.48 m
+      m.reset()
+      m._input_stage(True, 40.0, rel)
+      m._input_stage(True, 40.0 + 3.5 * (1 if rel >= 0 else -1), rel)
+      self.assertEqual(len(m.rbuf), 2 if same else 1, rel)
 
   def test_rounding_of_numpy_and_python_values(self):
     # the reference rounds a numpy scalar the numpy way and a Python float the Python way (see _round2); one case of each
@@ -532,7 +539,7 @@ class TestStockLikeLaw(unittest.TestCase):
 
 class TestLawParity(unittest.TestCase):
   """The in-tree law (through StockLikeLaw, as the mode calls it, with hold_without_target off) against the reference model
-  (version 3, input_mode 'raw') on recorded inputs: seven 60 s windows of stock-cruise drives (stop and go with a gas override
+  (version 4, input_mode 'raw') on recorded inputs: seven 60 s windows of stock-cruise drives (stop and go with a gas override
   and gap changes, main switch off and on, level 3 before and after a change, level 1 on the highway). The target inputs are
   the raw radar track of the car unit's target (d_in, r_in). Fixture and generator: untracked/stockacc_build/make_law_fixture.py
   (the reference's outputs, run fresh per window). Every output field must match on every frame within 1e-6."""

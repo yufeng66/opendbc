@@ -8,7 +8,8 @@ from opendbc.car.hyundai.values import CarControllerParams
 
 @dataclass(frozen=True)
 class StockAccParams:
-  # front radar: age of the last complete track cycle (0x210-0x21F), from CAN timestamps
+  # front radar: age of the last complete track cycle (0x210-0x21F), or of the last valid arrival of any one of its 16 frames
+  # if that is older (RadarFrame.health_age_s), from CAN timestamps
   radar_stale_s: float = 0.3  # older: no valid target and no positive acceleration request
   # older while openpilot is engaged: input fault (carState.accFaulted). Armed by the first complete cycle of the drive;
   # before it, after radar_fault_s of engaged time

@@ -17,10 +17,15 @@ Faults, two classes:
   - software fault: an exception anywhere in the mode (also while building it at card start), a NaN or inf. Latched until
     card restarts: the car controller sends today's frames (its own tuning and lead data) and CarState reports accFaulted,
     so openpilot disengages with an alert and cannot engage again in this drive.
-  - input fault: no complete radar cycle for radar_fault_s while engaged (armed by the first cycle of the drive; before it,
-    radar_fault_s of engaged time), or the radar-empty check (off by default). CarState reports accFaulted while it lasts
-    and until the inputs were healthy for input_recover_s; then it clears by itself and the driver can engage again. The
-    mode keeps sending its own frames (no target and no positive request while the radar is stale).
+  - input fault: no complete radar cycle, or no valid arrival of one of the 16 radar frames, for radar_fault_s while engaged
+    (armed by the first cycle of the drive; before it, radar_fault_s of engaged time), or the radar-empty check (off by
+    default). CarState reports accFaulted while it lasts and until the inputs were healthy for input_recover_s; then it
+    clears by itself and the driver can engage again. The mode keeps sending its own frames (no target and no positive
+    request while the radar is stale).
+  The radar is stale when its last complete cycle or the last valid arrival (arrived, checksum and counter good) of any one of
+  its 16 frames 0x210-0x21F is older than radar_stale_s (RadarFrame.health_age_s). A partly silent radar (0x21F still arrives,
+  other frames lost or failing their checksum) thus goes stale and then faults like a silent one. A frame lost for one or two
+  cycles is carried by the parser (inputs.py, RADAR_CARRY_CYCLES) and stays below radar_stale_s.
 
 Known behaviors, accepted (second review of 2026-12-18):
   - Engagement with a radar that is already dead: the input fault is armed only while engaged, so the driver can engage; the
@@ -33,6 +38,14 @@ Known behaviors, accepted (second review of 2026-12-18):
     openpilot disengages, so aReqValue can step once.
   - The cluster fields (ACC_ObjDist in whole meters, ACC_ObjRelSpd with the DBC scale 0.1 / -20) are encoded as in today's
     path, not with the unit's own scale (relative speed raw x 0.1025 - 16.8). Display only.
+
+Known behaviors, accepted (third review of 2026-12-18):
+  - On the first one or two engaged frames the set speed the law gets (hudControl.setSpeed) can still be the old one.
+    aReqValue stays at or below about +0.04 m/s^2 then, because the ramp starts from 0.
+  - A target switch to another object at almost the same distance (within the law's TARGET_JUMP allowance) keeps the lead-speed
+    history of the lead-acceleration term, as the reference does.
+  - After a stall of the car process of 0.25 s or more, the selector's in-path and out-of-path wait times (T_IN, T_OUT) are
+    met in the first radar cycle after it (they count CAN time).
 """
 import math
 
@@ -162,7 +175,7 @@ class StockLikeAcc:
     cam: CamFrame = self.inputs.camera_frame
 
     self._update_input_fault(t_nanos, radar, cam, bool(CC.enabled))
-    self.radar_stale = radar.age_s > p.radar_stale_s
+    self.radar_stale = radar.health_age_s > p.radar_stale_s
 
     ego = Ego.from_car_state(CS)
     cruise = Cruise.from_car_control(CC, CS)
@@ -198,8 +211,11 @@ class StockLikeAcc:
       radar_bad = engaged and (t_nanos - self._enabled_since) * 1e-9 > p.radar_fault_s
       reason = f"radar: no complete track cycle in {p.radar_fault_s} s of engagement"
     else:
-      radar_bad = engaged and radar.age_s > p.radar_fault_s
-      reason = f"radar: no complete track cycle for {radar.age_s:.2f} s"
+      radar_bad = engaged and radar.health_age_s > p.radar_fault_s
+      if radar.frames_age_s > radar.age_s:
+        reason = f"radar: frame 0x{radar.oldest_frame:x} without a valid arrival for {radar.frames_age_s:.2f} s"
+      else:
+        reason = f"radar: no complete track cycle for {radar.age_s:.2f} s"
     empty = self._radar_empty(t_nanos, radar, cam)
     empty_bad = engaged and p.radar_empty_fault_s is not None and empty and \
                 (t_nanos - self._radar_empty_since) * 1e-9 > p.radar_empty_fault_s
@@ -213,7 +229,7 @@ class StockLikeAcc:
       return
     if not self.input_fault:
       return
-    healthy = radar.cycles > 0 and radar.age_s <= p.radar_stale_s and not (p.radar_empty_fault_s is not None and empty)
+    healthy = radar.cycles > 0 and radar.health_age_s <= p.radar_stale_s and not (p.radar_empty_fault_s is not None and empty)
     if not healthy:
       self._healthy_since = 0
     elif self._healthy_since == 0:
@@ -229,7 +245,7 @@ class StockLikeAcc:
     p = self.params
     if p.radar_empty_fault_s is None:
       return False
-    radar_alive_empty = radar.age_s <= p.radar_stale_s and radar.n_valid == 0
+    radar_alive_empty = radar.health_age_s <= p.radar_stale_s and radar.n_valid == 0
     cam_ahead = cam.age_s <= p.camera_stale_s and any(
       abs(o.y_rel) <= p.radar_empty_cam_max_lat_m and 0.0 < o.d_rel <= p.radar_empty_cam_max_dist_m for o in cam.objects)
     if not (radar_alive_empty and cam_ahead):

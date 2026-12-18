@@ -7,6 +7,7 @@ import os
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -23,7 +24,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc, up
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CAMERA_DBC, CAMERA_DIST_OFFSET, CAMERA_DIST_SCALE, CAMERA_LAT_SCALE, \
                                                            CAMERA_VREL_OFFSET, CAMERA_VREL_SCALE, CamFrame, CamObject, Cruise, Ego, \
                                                            RADAR_SIGNALS, RADAR_SNAPSHOTS_PER_UPDATE, RadarFrame, RadarTrack, StockAccInputs
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw, speed_law
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import NonFiniteOutput, raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import CAM_INLANE, NO_TARGET, STOCK_TARGET_PARAMS, StockTargetSelector, \
@@ -843,6 +844,26 @@ class TestStockLikeAcc(unittest.TestCase):
     # the next selector call gets the cruise state of the latest step
     feed(acc, [(60 * MS, self.radar.cycle({0: track(30.0)}))])
     self.assertEqual(acc.selector.calls[-1][4].set_speed, 25.0)
+
+  def test_metric_cluster(self):
+    # a metric cluster (third review of 2026-12-18, finding 7): the set speed (VSetDis) and the cluster speed (CLU11
+    # CF_Clu_Vanz) are in km/h; the law gets both in mph, and openpilot's unset set speed (255 km/h) is recognized
+    acc = self.make(law=StockLikeLaw())
+    cs = fake_cs(v=25.0)
+    cs.is_metric = True
+    cs.stock_acc_chassis = (90.0, 90.0, 90.0, 0.0, 0.0)  # rear wheels and cluster at 90 km/h
+    for set_kph, vsetdis in ((100.0, 100), (145.0, 145), (99.6, 100), (30.0, 30)):
+      feed(acc, [(T0, self.radar.cycle({}))], cs)
+      acc.step(fake_cc(set_speed=set_kph / 3.6), cs, run_law=True)
+      self.assertTrue(acc.cruise.set_speed_valid)
+      self.assertAlmostEqual(acc.cruise.set_speed_mph, vsetdis * CV.KPH_TO_MPH, places=9)
+      self.assertAlmostEqual(acc.law.last['a_speed'], speed_law(90.0 * CV.KPH_TO_MPH, vsetdis * CV.KPH_TO_MPH, 25.0), places=9)
+    self.assertAlmostEqual(Ego.from_car_state(cs).v_cluster_mph, 90.0 * CV.KPH_TO_MPH, places=9)
+    # unset (255 km/h): the law runs on the cluster speed as the set speed (a_speed 0)
+    acc.step(fake_cc(set_speed=255.0 / 3.6), cs, run_law=True)
+    self.assertFalse(acc.cruise.set_speed_valid)
+    self.assertAlmostEqual(acc.law.last['a_speed'], speed_law(90.0 * CV.KPH_TO_MPH, 90.0 * CV.KPH_TO_MPH, 25.0), places=9)
+    self.assertEqual(acc.law.last['a_speed'], 0.0)
 
   def test_stale_camera_not_passed(self):
     acc = self.make()
@@ -1666,6 +1687,125 @@ class TestTrackRestart(unittest.TestCase):
     self.check_kept(k_event, rows, k_event + 45)
     k_event, rows = self.approach(stall_s=0.45, selector=StockTargetSelector({"RS_T": 0.0}))
     self.assertFalse(any(r[0] for r in rows[k_event + 45:]))
+
+
+class TestPartlySilentRadar(unittest.TestCase):
+  """Radar frames 0x210-0x21E lost or failing their checksum while 0x21F still completes the cycles (third review of
+  2026-12-18, finding 2; its proofs partial_radar.py and lost_run.py). Each of the 16 frames has its own time of last valid
+  arrival; the radar is stale when one is older than radar_stale_s (0.3 s), an input fault rises after radar_fault_s (1.0 s).
+  The real mode on packed radar frames, the ideal car of TestLostRadarFrame; openpilot stays engaged through an input fault
+  here (in the car the fault disengages it)."""
+
+  def setUp(self):
+    self.CP = make_ci().CP
+
+  def follow(self, how, back_at=None, n=700, again=None):
+    # ego at 20 m/s follows a lead 30 m ahead at 18 m/s. From step 300 (3.0 s) the frames 0x210-0x21E of every cycle are lost
+    # (how 'drop') or fail their checksum ('corrupt'); 0x21F arrives. They come back at step back_at; again: (start, end) steps
+    # of a second loss
+    acc = StockLikeAcc(self.CP)
+    radar = RadarCan()
+    v, d = 20.0, 30.0
+    rows = []
+    for k in range(n):
+      t = T0 + k * 10 * MS
+      frames = []
+      if k % 5 == 0:
+        frames = radar.cycle({0: track(d, 0.1, 18.0 - v, NEW_SIGNAL_4=2, TRACK_QUALITY=90, MOTION_STATE=2)})
+        if (k >= 300 and (back_at is None or k < back_at)) or (again is not None and again[0] <= k < again[1]):
+          if how == 'drop':
+            frames = frames[-1:]
+          else:
+            frames = [(a, dat if a == 0x21F else dat[:9] + bytes([dat[9] ^ 0xFF]) + dat[10:], bus) for a, dat, bus in frames]
+      cs = fake_cs(v=v)
+      acc.update_inputs([(t, frames)], cs, cs.out)
+      acc.step(fake_cc(set_speed=30.0, gap=2), cs, run_law=k % 2 == 0)
+      self.assertFalse(acc.faulted)
+      v = 0.0 if acc.output.stop_req else max(0.0, v + acc.output.a_req_value * 0.01)
+      d += (18.0 - v) * 0.01
+      rows.append((acc.radar_stale, acc.input_fault, acc.output.a_req_raw, acc.output.a_req_value, acc.inputs.radar_frame,
+                   acc.selector_target.present))
+    return acc, rows
+
+  def test_partly_silent_radar(self):
+    for how in ('drop', 'corrupt'):
+      acc, rows = self.follow(how)
+      # the last valid arrival of 0x210-0x21E: step 295. The cycles still complete (cycle age below one cycle), the parser
+      # carries the target's slot for two cycles, then the radar reports no track
+      self.assertTrue(all(r[5] for r in rows[100:310]), how)
+      self.assertTrue(rows[-1][4].age_s < 0.06 and rows[-1][4].tracks == (), how)
+      self.assertEqual(rows[-1][4].oldest_frame, 0x210, how)
+      # stale after 0.3 s (step 325 is the boundary), from then on no positive request
+      self.assertFalse(any(r[0] for r in rows[:325]), how)
+      self.assertTrue(all(r[0] for r in rows[326:]), how)
+      self.assertTrue(all(r[2] <= 0.0 and r[3] <= 0.0 for r in rows[326:]), how)
+      # input fault after 1.0 s (step 395 is the boundary)
+      self.assertFalse(any(r[1] for r in rows[:395]), how)
+      self.assertTrue(all(r[1] for r in rows[396:]), how)
+      self.assertTrue("frame 0x210 without a valid arrival" in acc.input_fault_reason, acc.input_fault_reason)
+    # the frames come back at step 500: the fault clears after input_recover_s (2.0 s) of all frames healthy
+    acc, rows = self.follow('drop', back_at=500, n=760)
+    self.assertTrue(all(r[1] for r in rows[396:700]))
+    self.assertFalse(any(r[1] or r[0] for r in rows[701:]))
+    # ... and a second loss of 0.5 s during the recovery (stale, below the fault age) starts the 2.0 s again
+    acc, rows = self.follow('drop', back_at=500, n=900, again=(560, 610))
+    self.assertTrue(all(r[0] for r in rows[586:610]))
+    self.assertTrue(all(r[1] for r in rows[396:810]))
+    self.assertFalse(any(r[1] for r in rows[811:]))
+
+  def approach(self, n_lost):
+    # TestLostRadarFrame.approach with the target's frame 0x210 lost for n_lost cycles in a row (from the first cycle with the
+    # lead stopped and classed stationary while the ego is above 16 m/s)
+    acc = StockLikeAcc(self.CP)
+    radar = RadarCan()
+    v, d, lv = 20.0, 120.0, 8.0
+    k0 = None
+    rows = []
+    for k in range(1600):
+      t = T0 + k * 10 * MS
+      lv = max(0.0, lv - 4.0 * 0.01) if k >= 40 else lv
+      motion = 2 if lv > 0.5 else 1
+      frames = []
+      if k % 5 == 0:
+        frames = radar.cycle({0: track(d, 0.1, lv - v, NEW_SIGNAL_4=2, TRACK_QUALITY=90, MOTION_STATE=motion)})
+        if k0 is None and motion == 1 and v > 16.0:
+          k0 = k
+        if k0 is not None and k < k0 + 5 * n_lost:
+          frames = frames[1:]
+      cs = fake_cs(v=v)
+      acc.update_inputs([(t, frames)], cs, cs.out)
+      acc.step(fake_cc(set_speed=30.0, gap=2), cs, run_law=k % 2 == 0)
+      v = 0.0 if acc.output.stop_req else max(0.0, v + acc.output.a_req_value * 0.01)
+      d += (lv - v) * 0.01
+      rows.append((acc.selector_target.present, acc.radar_stale, acc.input_fault, acc.output.a_req_value, v, d))
+    return k0, rows
+
+  def test_target_frame_lost_for_n_cycles(self):
+    _, plain = self.approach(0)
+    for n_lost, no_target_cycles, stale_s in ((1, 0, 0.0), (2, 0, 0.0), (3, 1, 0.0), (6, 4, 0.05), (19, 17, 0.70)):
+      k0, rows = self.approach(n_lost)
+      self.assertGreater(rows[k0][4], 16.0)
+      self.assertEqual(sum(1 for r in rows[k0:] if not r[0]) // 5, no_target_cycles, n_lost)
+      # the radar is stale from 0.3 s after the last valid arrival (step k0 - 5) until the frame is back
+      stale = [k for k, r in enumerate(rows) if r[1]]
+      self.assertAlmostEqual(len(stale) * 0.01, stale_s, delta=0.015, msg=n_lost)
+      if stale:  # (0.3 s exactly: stale or not by the float rounding of the CAN time difference)
+        self.assertTrue(stale[0] in (k0 - 5 + 30, k0 - 5 + 31), n_lost)
+        self.assertEqual(stale[-1], k0 + 5 * n_lost - 1, n_lost)
+      self.assertFalse(any(r[2] for r in rows), n_lost)
+      # the stop is completed as without the loss
+      self.assertGreater(min(r[5] for r in rows), 4.0, n_lost)
+      self.assertAlmostEqual(rows[-1][5], plain[-1][5], delta=0.5)
+      if n_lost <= 2:
+        self.assertTrue(all(r[0] for r in rows[k0:]))
+      if n_lost <= 3:
+        # up to 0.15 s: the same on every step as with the radar judged by its cycle age alone (before the per-frame timer)
+        with mock.patch.object(RadarFrame, 'health_age_s', property(lambda f: f.age_s)):
+          self.assertTrue(rows == self.approach(n_lost)[1], n_lost)
+    # 21 cycles (1.05 s): an input fault 1.0 s after the last valid arrival (in the car openpilot disengages with an alert)
+    k0, rows = self.approach(21)
+    fault = [k for k, r in enumerate(rows) if r[2]]
+    self.assertTrue(fault[0] in (k0 - 5 + 100, k0 - 5 + 101), fault[0] - k0)
 
 
 if __name__ == "__main__":
