@@ -157,8 +157,7 @@ class TestInputs(unittest.TestCase):
     # signals the mode does not decode (RADAR_SIGNALS) stay 0
     self.assertEqual((t0.rel_accel, t0.rel_lat_speed, t0.rcs, t0.object_id), (0.0, 0.0, 0, 0))
     self.assertEqual(set(self.inputs.radar.parser.vl["RADAR_TRACK_210"]), RADAR_SIGNALS)
-    self.assertIn("CHECKSUM", RADAR_SIGNALS)
-    self.assertIn("COUNTER", RADAR_SIGNALS)
+    self.assertTrue({"CHECKSUM", "COUNTER"} <= RADAR_SIGNALS)
 
     # age grows with the CAN time of later packets (camera only), not with calls
     self.inputs.update([(1104 * MS, self.cam.frames({}))])
@@ -861,7 +860,7 @@ class TestStockLikeAcc(unittest.TestCase):
     finally:
       ctl.StockAccInputs = orig
     self.assertTrue(acc.faulted)
-    self.assertIn("start", acc.fault_reason)
+    self.assertTrue(acc.fault_reason.startswith("start"))
     acc.update_inputs([(T0, self.radar.cycle({}))], fake_cs(), None)  # no exception
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertTrue(ci.CC.stock_acc.faulted)  # built in the car controller: card starts, the mode is off

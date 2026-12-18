@@ -162,7 +162,7 @@ class Cruise:
   long_active: bool = False  # CC.longActive
   override: bool = False  # CC.cruiseControl.override (gas override)
   set_speed: float = 0.0  # m/s (hudControl.setSpeed)
-  gap: int = 0  # 1-3, hudControl.leadDistanceBars
+  gap: int = 0  # 1-4, hudControl.leadDistanceBars
   main_on: bool = False
   set_speed_mph: float = 0.0  # the set speed of the sent SCC12 VSetDis, in mph (below)
 
