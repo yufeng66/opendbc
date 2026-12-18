@@ -1,0 +1,85 @@
+VERSION ""
+
+
+NS_ :
+    NS_DESC_
+    CM_
+    BA_DEF_
+    BA_
+    VAL_
+    CAT_DEF_
+    CAT_
+    FILTER
+    BA_DEF_DEF_
+    EV_DATA_
+    ENVVAR_DATA_
+    SGTYPE_
+    SGTYPE_VAL_
+    BA_DEF_SGTYPE_
+    BA_SGTYPE_
+    SIG_TYPE_REF_
+    VAL_TABLE_
+    SIG_GROUP_
+    SIG_VALTYPE_
+    SIGTYPE_VALTYPE_
+    BO_TX_BU_
+    BA_DEF_REL_
+    BA_REL_
+    BA_DEF_DEF_REL_
+    BU_SG_REL_
+    BU_EV_REL_
+    BU_BO_REL_
+    SG_MUL_VAL_
+
+BS_:
+
+BU_: XXX CAMERA
+
+BO_ 384 CAM_OBJECTS_180: 32 CAMERA
+ SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
+ SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_STATUS : 24|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_AGE : 32|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_BYTE_2 : 40|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_BYTE_3 : 48|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_LONG_DIST_RAW : 64|12@1+ (1,0) [0|4095] "" XXX
+ SG_ 1_LAT_DIST_RAW : 79|8@1- (1,0) [-128|127] "" XXX
+ SG_ 1_REL_SPEED_RAW : 89|12@1- (1,0) [-2048|2047] "" XXX
+ SG_ 2_STATUS : 152|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_AGE : 160|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_BYTE_2 : 168|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_BYTE_3 : 176|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_LONG_DIST_RAW : 192|12@1+ (1,0) [0|4095] "" XXX
+ SG_ 2_LAT_DIST_RAW : 207|8@1- (1,0) [-128|127] "" XXX
+ SG_ 2_REL_SPEED_RAW : 217|12@1- (1,0) [-2048|2047] "" XXX
+
+BO_ 385 CAM_OBJECTS_181: 32 CAMERA
+ SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
+ SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_STATUS : 24|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_AGE : 32|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_BYTE_2 : 40|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_BYTE_3 : 48|8@1+ (1,0) [0|255] "" XXX
+ SG_ 1_LONG_DIST_RAW : 64|12@1+ (1,0) [0|4095] "" XXX
+ SG_ 1_LAT_DIST_RAW : 79|8@1- (1,0) [-128|127] "" XXX
+ SG_ 1_REL_SPEED_RAW : 89|12@1- (1,0) [-2048|2047] "" XXX
+ SG_ 2_STATUS : 152|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_AGE : 160|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_BYTE_2 : 168|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_BYTE_3 : 176|8@1+ (1,0) [0|255] "" XXX
+ SG_ 2_LONG_DIST_RAW : 192|12@1+ (1,0) [0|4095] "" XXX
+ SG_ 2_LAT_DIST_RAW : 207|8@1- (1,0) [-128|127] "" XXX
+ SG_ 2_REL_SPEED_RAW : 217|12@1- (1,0) [-2048|2047] "" XXX
+
+CM_ BO_ 384 "Car camera object list on the camera bus of the 2023 Palisade (CAN-FD blended), 33 Hz, two object slots per frame, 16 bytes apart. Field positions and scales are a fit of logged frames against the front radar (2026-12-17), not a factory definition. The decoder applies the scales in opendbc/sunnypilot/car/hyundai/stock_acc/inputs.py.";
+CM_ BO_ 385 "Second half of the car camera object list (slots 3 and 4); same layout as 0x180.";
+CM_ SG_ 384 CHECKSUM "16-bit HKG CAN-FD checksum using the CAN address as the data ID.";
+CM_ SG_ 384 COUNTER "8-bit transmit-cycle counter.";
+CM_ SG_ 384 1_STATUS "0 = empty slot; 0x2d only in this slot = the camera's in-lane object; 0x23 = other objects; 0x28 and 0x31-0x33 rare.";
+CM_ SG_ 384 1_AGE "Object age in frames, +1 per frame, saturates at 255.";
+CM_ SG_ 384 1_LONG_DIST_RAW "Fit: distance = raw * 0.05244 - 0.17 m.";
+CM_ SG_ 384 1_LAT_DIST_RAW "Fit: lateral position = raw * 0.0941 m, left positive.";
+CM_ SG_ 384 1_REL_SPEED_RAW "Fit, suspect: relative speed = raw * 0.01204 + 2.304 m/s; right to about -23 m/s closing, wraps below.";
+CM_ SG_ 384 2_STATUS "0 = empty slot; 0x23 = object.";
+CM_ SG_ 385 CHECKSUM "16-bit HKG CAN-FD checksum using the CAN address as the data ID.";
+CM_ SG_ 385 COUNTER "8-bit transmit-cycle counter.";
