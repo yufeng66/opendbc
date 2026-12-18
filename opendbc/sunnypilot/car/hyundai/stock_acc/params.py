@@ -12,8 +12,14 @@ class StockAccParams:
   radar_stale_s: float = 0.3  # older: no valid target and no positive acceleration request
   radar_fault_s: float = 1.0  # older while openpilot is engaged: latched fault
 
-  # car camera object list (0x180/0x181): older than this counts as no camera data (only the radar-empty check uses it)
+  # car camera object list (0x180/0x181): older than this counts as no camera data (no camera confirmation for the
+  # target selector, no object ahead for the radar-empty check)
   camera_stale_s: float = 0.3
+
+  # debug option: the cluster fields of the cruise frame (object distance, relative speed, object valid) carry the target
+  # selector's target instead of today's lead data. Off: the mode sends the frames of today's path while the law is a
+  # placeholder. Display only: the acceleration fields do not depend on it.
+  cluster_from_selector: bool = False
 
   # "radar alive but empty": the radar sends complete cycles with zero valid tracks while the camera reports an object
   # ahead, continuously for longer than radar_empty_fault_s while engaged -> latched fault. None = check off.

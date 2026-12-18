@@ -270,7 +270,7 @@ class CarInterface(CarInterfaceBase):
 
   def update(self, can_packets):
     ret, ret_sp = super().update(can_packets)
-    update_stock_like_acc_inputs(self.CC, can_packets, ret)
+    update_stock_like_acc_inputs(self.CC, can_packets, ret, self.CS)
     return ret, ret_sp
 
   @staticmethod

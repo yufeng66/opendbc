@@ -33,16 +33,27 @@ CAMERA_VREL_SCALE = 0.01204
 CAMERA_VREL_OFFSET = 2.304
 
 RADAR_CYCLE_HISTORY = 100
+# cycles completed in one card step that get a snapshot of their own (normally 1, 2 when a step is late); the older ones of a
+# longer backlog (at start) are counted but not decoded
+RADAR_SNAPSHOTS_PER_UPDATE = 4
+
+# Track id rule of the stock-target study (untracked/c3x_logs_2026-12-17/stockacc_target/build_tab.py, object_ids): a slot
+# keeps its id while it stays occupied (STATE != 0), its AGE does not fall by more than 1 and its distance does not jump by
+# more than 3 m against the previous cycle's distance + REL_SPEED * dt; any gap of more than 0.3 s between cycles starts new ids.
+TRACK_ID_JUMP_M = 3.0
+TRACK_ID_MAX_GAP_S = 0.3
 
 
 @dataclass(frozen=True, slots=True)
 class RadarTrack:
   slot: int  # 0-31: (address - 0x210) * 2 + slot in the frame
+  track_id: int  # stable while the radar keeps the object in this slot (rule above); a new object gets a new id
   valid: bool  # measured or coasted: the rule of the radar interface
   d_rel: float  # m
   y_rel: float  # m
   v_rel: float  # m/s
   motion_state: int  # 0 unknown, 1 stationary, 2 moving, 3 stopped, 4 oncoming
+  lane_flag: int  # NEW_SIGNAL_4: the radar's own lane flag, 2 = in the ego lane (0-2)
   age: int  # radar's track age count
   state: int  # lifecycle as the radar interface reads it (STATE, or STATE_ALT mapped)
   # raw fields the radar interface drops
@@ -109,6 +120,7 @@ class Ego:
   v_ego: float = 0.0  # m/s
   a_ego: float = 0.0  # m/s^2
   yaw_rate: float = 0.0  # rad/s, left positive
+  yaw_rate_deg: float = 0.0  # deg/s, left positive, as sent (ESP12)
   steering_angle_deg: float = 0.0
   gas_pressed: bool = False
   brake_pressed: bool = False
@@ -117,9 +129,11 @@ class Ego:
   right_blinker: bool = False
 
   @staticmethod
-  def from_car_state(CS) -> 'Ego':
-    out = CS.out
-    return Ego(v_ego=float(out.vEgo), a_ego=float(out.aEgo), yaw_rate=math.radians(float(getattr(CS, "adrv_yaw_rate", 0.0))),
+  def from_car_state(CS, out=None) -> 'Ego':
+    # out: the CarState of this step when CS.out is not yet updated (the car interface's hook)
+    out = CS.out if out is None else out
+    yaw_rate_deg = float(getattr(CS, "adrv_yaw_rate", 0.0))
+    return Ego(v_ego=float(out.vEgo), a_ego=float(out.aEgo), yaw_rate=math.radians(yaw_rate_deg), yaw_rate_deg=yaw_rate_deg,
                steering_angle_deg=float(out.steeringAngleDeg), gas_pressed=bool(out.gasPressed), brake_pressed=bool(out.brakePressed),
                standstill=bool(out.standstill), left_blinker=bool(out.leftBlinker), right_blinker=bool(out.rightBlinker))
 
@@ -141,7 +155,8 @@ class Cruise:
 
 
 class RadarTrackParser:
-  """Own CANParser on the radar's 0x210-0x21F frames; snapshots the 32 slots when a cycle completes (frame 0x21F)."""
+  """Own CANParser on the radar's 0x210-0x21F frames; snapshots the 32 slots when a cycle completes (frame 0x21F).
+  new_frames: the snapshots of the latest update, oldest first (one per completed cycle, up to RADAR_SNAPSHOTS_PER_UPDATE)."""
 
   def __init__(self, CP):
     self.spec = RADAR_210_21F
@@ -154,25 +169,28 @@ class RadarTrackParser:
     self.cycle_times: deque[int] = deque(maxlen=RADAR_CYCLE_HISTORY)  # CAN time of each complete cycle
     self.cycles = 0
     self.frame = RadarFrame()
+    self.new_frames: list[RadarFrame] = []
+    self._next_track_id = 1
+    self._prev_slots: dict[int, RadarTrack] = {}  # occupied slots of the previous snapshot
 
   def update(self, batches: list) -> None:
-    # parse packet by packet: a cycle completes at the time of the packet that carries its last frame
-    prev_cycle = self.cycle_times[-1] if self.cycle_times else 0
-    completed = False
-    for t, frames in batches:
+    # parse packet by packet: a cycle completes at the time of the packet that carries its last frame. Snapshots of the
+    # newest RADAR_SNAPSHOTS_PER_UPDATE cycles only (a CAN backlog at start holds many).
+    self.new_frames = []
+    ends = [k for k, (_, frames) in enumerate(batches) if any(f[0] == self.end_addr for f in frames)]
+    first_snapshot = ends[-RADAR_SNAPSHOTS_PER_UPDATE] if len(ends) > RADAR_SNAPSHOTS_PER_UPDATE else 0
+    for k, (t, frames) in enumerate(batches):
       if self.end_addr in self.parser.update([(t, frames)]):
-        if completed:
-          prev_cycle = self.cycle_times[-1]
+        prev_cycle = self.cycle_times[-1] if self.cycle_times else 0
         self.cycle_times.append(t)
         self.cycles += 1
-        completed = True
-    if completed:
-      # one snapshot of the newest cycle (more than one cycle per step only after a CAN backlog, e.g. at start)
-      self._snapshot(prev_cycle)
+        if k >= first_snapshot:
+          self._snapshot(prev_cycle)
 
   def _snapshot(self, prev_cycle: int) -> None:
     t_nanos = self.cycle_times[-1]
     spec, parser = self.spec, self.parser
+    dt = (t_nanos - self.frame.t_nanos) * 1e-9 if self.frame.t_nanos else math.inf
     tracks = []
     for i, name in enumerate(self.msg_names):
       msg = parser.vl[name]
@@ -184,15 +202,26 @@ class RadarTrackParser:
         if state == 0:
           continue
         d_rel, y_rel, v_rel = decode_radar_track(spec, msg, prefix)
+        slot = i * 2 + j
+        age = int(msg[f"{prefix}AGE"])
+        prev = self._prev_slots.get(slot)
+        if prev is None or age < prev.age - 1 or abs(d_rel - prev.d_rel - prev.v_rel * dt) > TRACK_ID_JUMP_M or dt > TRACK_ID_MAX_GAP_S:
+          track_id = self._next_track_id
+          self._next_track_id += 1
+        else:
+          track_id = prev.track_id
         tracks.append(RadarTrack(
-          slot=i * 2 + j, valid=is_radar_track_valid(spec, msg, prefix), d_rel=float(d_rel), y_rel=float(y_rel), v_rel=float(v_rel),
-          motion_state=get_radar_track_motion_state(spec, msg, prefix), age=int(msg[f"{prefix}AGE"]), state=state,
+          slot=slot, track_id=track_id, valid=is_radar_track_valid(spec, msg, prefix), d_rel=float(d_rel), y_rel=float(y_rel),
+          v_rel=float(v_rel), motion_state=get_radar_track_motion_state(spec, msg, prefix),
+          lane_flag=int(msg[f"{prefix}NEW_SIGNAL_4"]), age=age, state=state,
           state_raw=int(msg[f"{prefix}STATE"]), state_alt=int(msg[f"{prefix}STATE_ALT"]),
           track_quality=int(msg[f"{prefix}TRACK_QUALITY"]), coast_age=int(msg[f"{prefix}COAST_AGE"]), rcs=int(msg[f"{prefix}RCS"]),
           rel_accel=float(msg[f"{prefix}REL_ACCEL"]), rel_lat_speed=float(msg[f"{prefix}REL_LAT_SPEED"]),
           object_id=int(msg[f"{prefix}OBJECT_ID"]),
         ))
+    self._prev_slots = {trk.slot: trk for trk in tracks}
     self.frame = RadarFrame(t_nanos=t_nanos, tracks=tuple(tracks), cycles=self.cycles)
+    self.new_frames.append(self.frame)
 
 
 class CameraObjectParser:
@@ -239,6 +268,7 @@ class StockAccInputs:
     self.camera = CameraObjectParser(CP)
     self.t_nanos = 0  # CAN time of the latest packet seen
     self.radar_frame = self.radar.frame
+    self.new_radar_frames: list[RadarFrame] = []  # the radar cycles completed in the latest update, oldest first
     self.camera_frame = self.camera.frame
 
   def update(self, can_packets) -> None:
@@ -262,8 +292,10 @@ class StockAccInputs:
       if t > self.t_nanos:
         self.t_nanos = t
 
+    self.new_radar_frames = []
     if radar_batches:
       self.radar.update(radar_batches)
+      self.new_radar_frames = self.radar.new_frames
     if cam_batches:
       self.camera.update(cam_batches)
 

@@ -4,6 +4,14 @@ The stock-like cruise mode: inputs -> target selector -> law -> shaping step -> 
 StockLikeAcc runs inside the Hyundai car controller (card). StockLikeAccCarController is the mix-in of the car
 controller; update_stock_like_acc_inputs is the hook of the car interface's update().
 
+The target selector runs in the hook, once per complete radar cycle, engaged or not (as the car's unit does); its
+target is held between cycles. The law runs in the car controller at 50 Hz.
+
+Assembly while the law is a placeholder: the selector is the real one (StockTargetSelector), the law hands back today's
+request. The cluster fields of the cruise frame (object distance, relative speed, object valid) carry the selector's
+target only when StockAccParams.cluster_from_selector is set (a debug option, off); otherwise today's lead data. So
+the mode with its default parameters sends the frames of today's path.
+
 Fault path: an exception anywhere in the mode, a NaN or inf, or the radar stale for longer than radar_fault_s while
 engaged latches a fault. Then the car controller sends today's frames (its own tuning and lead data) and CarState
 reports accFaulted, so openpilot disengages with an alert. The latch holds until card restarts.
@@ -19,7 +27,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Eg
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, PlaceholderLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import shape_output
-from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, PlaceholderTargetSelector, Target, TargetSelector
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
 
 
 def object_gap(d_rel: float, present: bool) -> int:
@@ -39,7 +47,10 @@ class StockLikeAcc:
 
     self.faulted = False
     self.fault_reason = ""
-    self.target: Target = NO_TARGET
+    self.selector_target: Target = NO_TARGET  # the selector's output at the latest radar cycle, held between cycles
+    self.selector_cycle = 0  # RadarFrame.cycles at the latest selector call
+    self.cruise = Cruise()  # cruise state of the latest car controller step (the selector runs before it)
+    self.target: Target = NO_TARGET  # the target the law gets: the selector's, or none while the radar is stale
     self.output = AccOutput()  # last shaped output
     self.radar_stale = True
     self._radar_empty_since = 0  # CAN time the radar-empty condition began, 0 = not active
@@ -54,8 +65,9 @@ class StockLikeAcc:
       self.fault_reason = reason
       carlog.error({"event": "stock-like cruise fault", "reason": reason})
 
-  # *** inputs (card step, from CarInterface.update) ***
-  def update_inputs(self, can_packets) -> None:
+  # *** inputs and target selection (card step, from CarInterface.update) ***
+  def update_inputs(self, can_packets, CS=None, CS_out=None) -> None:
+    """CS: the CarState object, CS_out: the car state of this step (CS.out is the previous step's here)."""
     if self.faulted:
       return
     try:
@@ -63,6 +75,30 @@ class StockLikeAcc:
     except Exception as e:
       carlog.exception("stock-like cruise: input parser exception")
       self.latch_fault(f"input exception: {e!r}")
+      return
+    if CS is None or not self.inputs.new_radar_frames:
+      return
+    try:
+      ego = Ego.from_car_state(CS, CS_out)
+      for radar in self.inputs.new_radar_frames:  # normally one; two when a card step is late
+        self._select(radar, ego)
+        if self.faulted:
+          break
+    except Exception as e:
+      carlog.exception("stock-like cruise: target selector exception")
+      self.latch_fault(f"selector exception: {e!r}")
+
+  def _select(self, radar: RadarFrame, ego: Ego) -> None:
+    # once per complete radar cycle (of a CAN backlog of many cycles in one step, the newest RADAR_SNAPSHOTS_PER_UPDATE)
+    self.selector_cycle = radar.cycles
+    cam = self.inputs.camera_frame
+    if cam.age_s > self.params.camera_stale_s:
+      cam = CamFrame()  # no camera confirmation from a stale object list
+    target = self.selector.update(radar.t_nanos * 1e-9, radar, cam, ego, self.cruise)
+    if not (math.isfinite(target.d_rel) and math.isfinite(target.v_rel)):
+      self.latch_fault(f"target not finite: {target}")
+      return
+    self.selector_target = target
 
   # *** control step (car controller) ***
   def step(self, CC, CS, run_law: bool) -> None:
@@ -91,13 +127,9 @@ class StockLikeAcc:
 
     ego = Ego.from_car_state(CS)
     cruise = Cruise.from_car_control(CC, CS)
+    self.cruise = cruise
 
-    target = self.selector.update(t, radar, cam, ego, cruise)
-    if self.radar_stale:
-      target = NO_TARGET
-    if not (math.isfinite(target.d_rel) and math.isfinite(target.v_rel)):
-      self.latch_fault(f"target not finite: {target}")
-      return
+    target = NO_TARGET if self.radar_stale else self.selector_target
     if target != self.target:
       self.target = target
       self.lead_data = self._lead_data(target)
@@ -140,8 +172,8 @@ class StockLikeAccCarController:
   def __init__(self, CP, CP_SP):
     self.stock_acc: StockLikeAcc | None = None
     if stock_like_acc_enabled(CP, CP_SP):
-      # placeholders: the target and the request are what today's path computes (behaviour-neutral scaffold)
-      self.stock_acc = StockLikeAcc(CP, PlaceholderTargetSelector(lambda: self.lead_data), PlaceholderLaw(lambda: self.tuning))
+      # the real target selector; the law is a placeholder that hands back today's request (behaviour-neutral)
+      self.stock_acc = StockLikeAcc(CP, StockTargetSelector(), PlaceholderLaw(lambda: self.tuning))
 
   @property
   def stock_acc_active(self) -> bool:
@@ -154,10 +186,10 @@ class StockLikeAccCarController:
       self.stock_acc.step(CC, CS, run_law=self.frame % 2 == 0)
 
   def stock_acc_frame_data(self) -> tuple[LeadData, LongitudinalState]:
-    """(lead_data, tuning) for the blended cruise frame."""
+    """(lead_data, tuning) for the blended cruise frame. The lead data is the selector's only with the debug option."""
     acc = self.stock_acc
     if acc is not None and not acc.faulted:
-      return acc.lead_data, acc.tuning
+      return (acc.lead_data if acc.params.cluster_from_selector else self.lead_data), acc.tuning
     return self.lead_data, self.tuning
 
   def stock_acc_reported_accel(self) -> float:
@@ -168,11 +200,12 @@ class StockLikeAccCarController:
     return self.tuning.actual_accel
 
 
-def update_stock_like_acc_inputs(CC, can_packets, CS_out) -> None:
-  """Hook of the Hyundai CarInterface.update(): feeds the mode's parsers and reports a latched fault in CarState."""
+def update_stock_like_acc_inputs(CC, can_packets, CS_out, CS=None) -> None:
+  """Hook of the Hyundai CarInterface.update(): feeds the mode's parsers, runs the target selector on a new radar
+  cycle and reports a latched fault in CarState."""
   stock_acc = getattr(CC, "stock_acc", None)
   if stock_acc is None:
     return
-  stock_acc.update_inputs(can_packets)
+  stock_acc.update_inputs(can_packets, CS, CS_out)
   if stock_acc.faulted:
     CS_out.accFaulted = True

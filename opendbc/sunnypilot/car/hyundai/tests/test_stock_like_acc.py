@@ -3,23 +3,30 @@ Tests of the stock-like cruise scaffold (opendbc/sunnypilot/car/hyundai/stock_ac
 """
 import copy
 import math
+import os
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
+
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
+from opendbc.can.dbc import DBC
 from opendbc.car.hyundai.radar_interface import RadarInterface
 from opendbc.car.hyundai.values import CAR, CarControllerParams, HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.escc import ESCC_MSG
 from opendbc.sunnypilot.car.hyundai.stock_acc import stock_like_acc_allowed, stock_like_acc_enabled
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc, update_stock_like_acc_inputs
-from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CAMERA_DBC, StockAccInputs
+from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CAMERA_DBC, CAMERA_DIST_OFFSET, CAMERA_DIST_SCALE, CAMERA_LAT_SCALE, \
+                                                           CAMERA_VREL_OFFSET, CAMERA_VREL_SCALE, CamFrame, CamObject, Cruise, Ego, \
+                                                           RadarFrame, RadarTrack, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import NonFiniteOutput, shape_output
-from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSelector, TargetSource
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, STOCK_TARGET_PARAMS, StockTargetSelector, Target, \
+                                                           TargetSelector, TargetSource
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
@@ -180,15 +187,58 @@ class TestInputs(unittest.TestCase):
     self.assertEqual([t.slot for t in self.inputs.radar_frame.tracks], [0])
 
   def test_radar_backlog(self):
-    # several cycles in one card step (CAN backlog at start): all counted, the newest one is the snapshot
+    # several cycles in one card step: each gets its own snapshot, up to RADAR_SNAPSHOTS_PER_UPDATE (the newest)
     packets = [(T0, self.radar.cycle({0: track(10.0), 4: track(20.0)})),
-               (T0 + 50 * MS, self.radar.cycle({0: track(11.0)})),
-               (T0 + 100 * MS, self.radar.cycle({0: track(12.0), 6: track(33.0)}))]
+               (T0 + 50 * MS, self.radar.cycle({0: track(10.5)})),
+               (T0 + 100 * MS, self.radar.cycle({0: track(11.0), 6: track(33.0)}))]
     self.inputs.update(packets)
     rf = self.inputs.radar_frame
     self.assertEqual((rf.cycles, rf.t_nanos), (3, T0 + 100 * MS))
     self.assertEqual(list(self.inputs.radar.cycle_times), [T0, T0 + 50 * MS, T0 + 100 * MS])
-    self.assertEqual([(t.slot, round(t.d_rel, 2)) for t in rf.tracks], [(0, 12.0), (6, 33.0)])
+    self.assertEqual([(t.slot, round(t.d_rel, 2)) for t in rf.tracks], [(0, 11.0), (6, 33.0)])
+    new = self.inputs.new_radar_frames
+    self.assertEqual([(f.cycles, f.t_nanos, len(f.tracks)) for f in new], [(1, T0, 2), (2, T0 + 50 * MS, 1), (3, T0 + 100 * MS, 2)])
+    self.assertEqual(len({f.tracks[0].track_id for f in new}), 1)  # slot 0 keeps its id through the step
+    self.inputs.update([(T0 + 120 * MS, self.cam.frames({}))])
+    self.assertEqual(self.inputs.new_radar_frames, [])
+
+    # a long backlog (at start): every cycle counted, the newest 4 decoded
+    packets = [(T0 + (150 + 50 * k) * MS, self.radar.cycle({0: track(11.0 + 0.5 * k)})) for k in range(10)]
+    self.inputs.update(packets)
+    new = self.inputs.new_radar_frames
+    self.assertEqual([f.cycles for f in new], [10, 11, 12, 13])
+    self.assertEqual(self.inputs.radar_frame.t_nanos, T0 + 600 * MS)
+
+  def test_track_ids_and_lane_flag(self):
+    # the id rule of the stock-target study: kept while the slot stays occupied, AGE does not fall by more than 1 and
+    # the distance follows d + vRel * dt within 3 m; a gap of more than 0.3 s between cycles starts new ids
+    def cycle(k, tracks, dt_ms=50):
+      self.inputs.update([(T0 + k * dt_ms * MS, self.radar.cycle(tracks))])
+      return {t.slot: t for t in self.inputs.radar_frame.tracks}
+
+    t = cycle(0, {0: track(30.0, v=-10.0, AGE=10, NEW_SIGNAL_4=2), 1: track(50.0, AGE=10), 2: track(60.0, AGE=10, state=1)})
+    ids = {s: trk.track_id for s, trk in t.items()}
+    self.assertEqual(len(set(ids.values())), 3)
+    self.assertEqual((t[0].lane_flag, t[1].lane_flag), (2, 0))
+    # slot 0 closes at 10 m/s (0.5 m per cycle: same object), slot 1 jumps by 3.5 m (new object), slot 2 (tentative) keeps
+    # its id, the AGE equal or one lower keeps it
+    t = cycle(1, {0: track(29.5, v=-10.0, AGE=11), 1: track(53.5, AGE=11), 2: track(60.0, AGE=9, state=3)})
+    self.assertEqual(t[0].track_id, ids[0])
+    self.assertNotEqual(t[1].track_id, ids[1])
+    self.assertEqual(t[2].track_id, ids[2])
+    ids = {s: trk.track_id for s, trk in t.items()}
+    # AGE falls by 2: new object; slot 1 empty for a cycle, then occupied: new object
+    t = cycle(2, {0: track(29.0, v=-10.0, AGE=9), 2: track(60.0, AGE=10)})
+    self.assertNotEqual(t[0].track_id, ids[0])
+    self.assertEqual(t[2].track_id, ids[2])
+    ids = {s: trk.track_id for s, trk in t.items()}
+    t = cycle(3, {0: track(28.5, v=-10.0, AGE=10), 1: track(53.5, AGE=12), 2: track(60.0, AGE=11)})
+    self.assertEqual((t[0].track_id, t[2].track_id), (ids[0], ids[2]))
+    self.assertFalse(t[1].track_id in ids.values())
+    ids = {s: trk.track_id for s, trk in t.items()}
+    # more than 0.3 s since the last cycle: every id is new
+    t = cycle(10, {0: track(28.5, v=0.0, AGE=11), 2: track(60.0, AGE=12)}, dt_ms=50)
+    self.assertFalse({t[0].track_id, t[2].track_id} & set(ids.values()))
 
   def test_camera_objects(self):
     objs = {0: {"STATUS": 0x2D, "AGE": 120, "LONG_DIST_RAW": 600, "LAT_DIST_RAW": -10, "REL_SPEED_RAW": -400, "BYTE_2": 5, "BYTE_3": 6},
@@ -271,6 +321,224 @@ class TestShaping(unittest.TestCase):
         self.shape(AccOutput(), force_decel=True, planner=bad)
 
 
+# *** the target selector ***
+
+def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True, slot=None):
+  return RadarTrack(slot=tid % 32 if slot is None else slot, track_id=tid, valid=valid, d_rel=d, y_rel=y, v_rel=v, motion_state=motion,
+                    lane_flag=lane, age=10, state=3 if valid else 1, state_raw=3 if valid else 1, state_alt=0, track_quality=q,
+                    coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0)
+
+
+def cam_obj(d, y=0.0, v=0.0):
+  return CamObject(slot=1, t_nanos=1, status=0x23, age=10, d_rel=d, y_rel=y, v_rel=v, long_dist_raw=0, lat_dist_raw=0, rel_speed_raw=0,
+                   byte_2=0, byte_3=0)
+
+
+class SelectorRun:
+  """Feeds StockTargetSelector one radar cycle (50 ms) per call."""
+
+  def __init__(self):
+    self.sel = StockTargetSelector()
+    self.k = 0
+
+  def step(self, tracks, v=20.0, yaw_deg=0.0, cam=()):
+    self.k += 1
+    t_nanos = T0 + self.k * 50 * MS
+    return self.sel.update(t_nanos * 1e-9, RadarFrame(t_nanos=t_nanos, tracks=tuple(tracks)), CamFrame(objects=tuple(cam)),
+                           Ego(v_ego=v, yaw_rate_deg=yaw_deg), Cruise())
+
+  def run(self, n, tracks, **kw):
+    return [self.step(tracks, **kw) for _ in range(n)]
+
+
+P = STOCK_TARGET_PARAMS
+
+
+class TestStockTargetSelector(unittest.TestCase):
+  def test_parameter_block(self):
+    self.assertEqual(P, dict(YAW_TAU=0.3, W_IN=1.6, W_OUT=1.8, W_D_OUT=0.006, T_IN=0.25, T_OUT=0.15, D_TAKE=120.0, D_KEEP=130.0,
+                             V_STAND=15.0, Q_STAND=80, Q_TAKE=40, CAM_DD=3.0, CAM_DDR=0.15, CAM_DY=1.5, CAM_DV=2.5))
+
+  def test_entry_after_t_in_and_raw_values(self):
+    r = SelectorRun()
+    out = r.run(5, [rtrack(7, 40.0, 0.2, -1.5)])
+    self.assertEqual([o.present for o in out], [False] * 4 + [True])  # 5 cycles = 0.25 s inside
+    self.assertEqual(out[-1], Target(True, TargetSource.RADAR, 7, 40.0, -1.5))  # the track's raw values
+    self.assertEqual(r.step([rtrack(7, 39.9, 0.2, -1.4)]), Target(True, TargetSource.RADAR, 7, 39.9, -1.4))
+
+  def test_lane_window_hysteresis(self):
+    r = SelectorRun()
+    r.run(5, [rtrack(1, 10.0, 0.0)])
+    # between W_IN and W_OUT: the target stays, a new object at the same offset never enters
+    out = r.run(20, [rtrack(1, 10.0, 1.7), rtrack(2, 8.0, 1.7)])
+    self.assertTrue(all(o.track_id == 1 for o in out))
+    # beyond W_OUT + W_D_OUT * d (1.86 m at 10 m): leaves after T_OUT (3 cycles)
+    out = r.run(3, [rtrack(1, 10.0, 1.9)])
+    self.assertEqual([o.present for o in out], [True, True, False])
+    # back inside W_IN: enters again after T_IN; the radar lane flag is needed again for the take
+    out = r.run(5, [rtrack(1, 10.0, 0.0, lane=0)])
+    self.assertFalse(any(o.present for o in out))
+    self.assertTrue(r.step([rtrack(1, 10.0, 0.0, lane=2)]).present)
+
+  def test_leave_window_grows_with_distance(self):
+    r = SelectorRun()
+    r.run(5, [rtrack(1, 100.0, 0.0)])
+    out = r.run(10, [rtrack(1, 100.0, 2.3)])  # window 1.8 + 0.006 * 100 = 2.4 m
+    self.assertTrue(all(o.present for o in out))
+    out = r.run(3, [rtrack(1, 100.0, 2.5)])
+    self.assertEqual([o.present for o in out], [True, True, False])
+
+  def test_path_follows_the_yaw_rate(self):
+    # left turn: 5 deg/s at 20 m/s; at 40 m the arc is 3.49 m to the left
+    curv = math.radians(5.0) / 20.0
+    y_arc = curv * 40.0 ** 2 / 2
+    r = SelectorRun()
+    out = r.run(60, [rtrack(1, 40.0, 0.0), rtrack(2, 40.0, y_arc)], yaw_deg=5.0)
+    self.assertEqual(out[-1].track_id, 2)
+    self.assertAlmostEqual(r.sel.yaw_f, math.radians(5.0), places=4)  # low-pass settled
+
+    # the yaw low-pass: tau 0.3 s on the cycle time
+    r = SelectorRun()
+    r.step([], yaw_deg=10.0)
+    self.assertAlmostEqual(r.sel.yaw_f, math.radians(10.0) * 0.05 / 0.35)
+
+  def test_take_conditions(self):
+    # radar lane flag, D_TAKE
+    for tracks, expect in (([rtrack(1, 40.0, lane=1)], False), ([rtrack(1, 120.5)], False), ([rtrack(1, 119.5)], True)):
+      with self.subTest(tracks=tracks):
+        self.assertEqual(SelectorRun().run(10, tracks)[-1].present, expect)
+
+    # the target is kept beyond D_TAKE up to D_KEEP and without the lane flag
+    r = SelectorRun()
+    r.run(5, [rtrack(1, 110.0)])
+    self.assertTrue(r.step([rtrack(1, 129.0, lane=0)]).present)
+    self.assertFalse(r.step([rtrack(1, 131.0, lane=0)]).present)
+    self.assertFalse(r.step([rtrack(1, 129.0)]).present)  # not taken again beyond D_TAKE
+
+  def test_quality_and_camera_confirmation(self):
+    d, y, v = 40.0, 0.5, -2.0
+    cases = (
+      ("quality", dict(q=40), [], True),
+      ("low quality, no camera", dict(q=39), [], False),
+      ("low quality, camera", dict(q=10), [cam_obj(d + 5.9, y + 1.4, v + 2.4)], True),  # max(3 m, 15 % of 40 m) = 6 m
+      ("camera too far", dict(q=10), [cam_obj(d + 6.1, y, v)], False),
+      ("camera beside", dict(q=10), [cam_obj(d, y + 1.6, v)], False),
+      ("camera speed", dict(q=10), [cam_obj(d, y, v - 2.6)], False),
+      ("camera 3 m near", dict(q=10), [cam_obj(10.0 - 2.9, y, v)], True),
+    )
+    for name, kw, cam, expect in cases:
+      with self.subTest(name):
+        dist = 10.0 if name == "camera 3 m near" else d
+        self.assertEqual(SelectorRun().run(6, [rtrack(1, dist, y, v, **kw)], cam=cam)[-1].present, expect)
+
+    # the current target needs no quality and no camera
+    r = SelectorRun()
+    r.run(5, [rtrack(1, d, q=90)])
+    self.assertTrue(r.step([rtrack(1, d, q=0)]).present)
+
+  def test_standing_objects(self):
+    confirm = [cam_obj(30.0)]
+    cases = (
+      ("slow, stationary, quality, camera", dict(motion=1, q=80), 15.0, confirm, True),
+      ("ego above V_STAND", dict(motion=1, q=90), 15.1, confirm, False),
+      ("no camera", dict(motion=1, q=90), 5.0, [], False),
+      ("quality below Q_STAND", dict(motion=1, q=79), 5.0, confirm, False),
+      ("motion unknown", dict(motion=0, q=90), 5.0, confirm, False),
+      ("stopped (motion 3)", dict(motion=3, q=90), 5.0, confirm, False),
+    )
+    for name, kw, v, cam, expect in cases:
+      with self.subTest(name):
+        self.assertEqual(SelectorRun().run(6, [rtrack(1, 30.0, **kw)], v=v, cam=cam)[-1].present, expect)
+
+    # a standing target is held while the ego is slow, dropped above V_STAND
+    r = SelectorRun()
+    r.run(6, [rtrack(1, 30.0, motion=1)], v=10.0, cam=confirm)
+    self.assertTrue(r.step([rtrack(1, 30.0, motion=1)], v=15.0).present)
+    self.assertFalse(r.step([rtrack(1, 30.0, motion=1)], v=15.1).present)
+
+    # an object once classed moving is a moving object: no speed limit, no camera needed
+    r = SelectorRun()
+    r.step([rtrack(1, 30.0, y=5.0, motion=2)], v=25.0)
+    out = r.run(6, [rtrack(1, 30.0, motion=1)], v=25.0)
+    self.assertTrue(out[-1].present)
+
+  def test_nearest_and_order(self):
+    r = SelectorRun()
+    out = r.run(5, [rtrack(1, 50.0), rtrack(2, 30.0)])
+    self.assertEqual(out[-1].track_id, 2)
+    # a nearer object takes over once it is in the path
+    out = r.run(5, [rtrack(1, 50.0), rtrack(2, 30.0), rtrack(3, 20.0, y=0.5)])
+    self.assertEqual([o.track_id for o in out], [2, 2, 2, 2, 3])
+    # equal distance: the first in slot order
+    self.assertEqual(SelectorRun().run(5, [rtrack(4, 25.0), rtrack(5, 25.0, 0.3)])[-1].track_id, 4)
+    self.assertEqual(SelectorRun().run(5, [rtrack(5, 25.0, 0.3), rtrack(4, 25.0)])[-1].track_id, 5)
+
+  def test_invalid_and_lost_tracks(self):
+    r = SelectorRun()
+    out = r.run(6, [rtrack(1, 30.0, valid=False)])
+    self.assertFalse(out[-1].present)
+    r.run(5, [rtrack(1, 30.0)])
+    self.assertTrue(r.step([rtrack(1, 30.0)]).present)
+    # the target's track ends: no target; its state is gone (a track with this id must enter again)
+    self.assertEqual(r.step([]), NO_TARGET)
+    self.assertEqual(r.sel.objs, {})
+    self.assertFalse(r.step([rtrack(1, 30.0)]).present)
+    # a cycle as not valid also clears its state
+    r.run(5, [rtrack(1, 30.0)])
+    self.assertTrue(r.step([rtrack(1, 30.0)]).present)
+    self.assertFalse(r.step([rtrack(1, 30.0, valid=False)]).present)
+    self.assertFalse(r.step([rtrack(1, 30.0)]).present)
+
+  def test_reset(self):
+    r = SelectorRun()
+    r.run(6, [rtrack(1, 30.0)], yaw_deg=3.0)
+    r.sel.reset()
+    self.assertEqual((r.sel.objs, r.sel.yaw_f, r.sel.target, r.sel.t_last), ({}, 0.0, None, None))
+
+
+FIXTURE = os.path.join(os.path.dirname(__file__), "data", "stock_target_parity.npz")
+
+
+class TestTargetParity(unittest.TestCase):
+  """The in-tree selector against the reference model (stock_target.StockTarget) on recorded radar cycles: three
+  30 s windows of stock-cruise drives (city with camera-confirmed takes, highway, standing objects at low speed).
+  Fixture and generator: untracked/stockacc_build/make_target_fixture.py. The inputs are the values the reference saw
+  (radar float32(raw * scale), camera raw * scale + offset); the target must be identical on every cycle."""
+
+  def test_identical_target_on_every_cycle(self):
+    z = np.load(FIXTURE)
+    radar_d = (z["r_d"].astype(np.int64) * 0.05).astype(np.float32).astype(np.float64)
+    radar_y = (z["r_y"].astype(np.int64) * 0.05).astype(np.float32).astype(np.float64)
+    radar_v = (z["r_vr"].astype(np.int64) * 0.01).astype(np.float32).astype(np.float64)
+    r_off, c_off = z["r_off"], z["c_off"]
+    starts = set(z["w_start"].tolist())
+    sel = StockTargetSelector()
+    n = len(z["tc"])
+    n_target = n_changes = 0
+    prev = None
+    for i in range(n):
+      if i in starts:
+        sel.reset()
+        prev = None
+      tracks = tuple(RadarTrack(slot=int(z["r_slot"][k]), track_id=int(z["r_tid"][k]), valid=True, d_rel=float(radar_d[k]),
+                                y_rel=float(radar_y[k]), v_rel=float(radar_v[k]), motion_state=int(z["r_mo"][k]),
+                                lane_flag=int(z["r_ns4"][k]), age=0, state=3, state_raw=3, state_alt=0,
+                                track_quality=int(z["r_q"][k]), coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0)
+                     for k in range(r_off[i], r_off[i + 1]))
+      cam = tuple(cam_obj(int(z["c_d"][k]) * CAMERA_DIST_SCALE + CAMERA_DIST_OFFSET, int(z["c_y"][k]) * CAMERA_LAT_SCALE,
+                          int(z["c_vr"][k]) * CAMERA_VREL_SCALE + CAMERA_VREL_OFFSET) for k in range(c_off[i], c_off[i + 1]))
+      tgt = sel.update(float(z["tc"][i]), RadarFrame(tracks=tracks), CamFrame(objects=cam),
+                       Ego(v_ego=float(z["v"][i]), yaw_rate_deg=float(z["yaw"][i])), Cruise())
+      ref_id = int(z["out_id"][i])
+      self.assertEqual((tgt.track_id if tgt.present else -1, tgt.d_rel, tgt.v_rel), (ref_id, z["out_d"][i], z["out_v"][i]), f"cycle {i}")
+      n_target += tgt.present
+      n_changes += prev is not None and tgt.track_id != prev
+      prev = tgt.track_id
+    self.assertEqual(n, 1800)
+    self.assertGreater(n_target, 600)
+    self.assertGreater(n_changes, 20)
+
+
 # *** StockLikeAcc with fake CC / CS ***
 
 def fake_cc(enabled=True, long_active=True, accel=0.0, dm=False, set_speed=25.0, gap=2):
@@ -279,10 +547,15 @@ def fake_cc(enabled=True, long_active=True, accel=0.0, dm=False, set_speed=25.0,
                          hudControl=SimpleNamespace(setSpeed=set_speed, leadDistanceBars=gap))
 
 
-def fake_cs(v=20.0, gas=False):
+def fake_cs(v=20.0, gas=False, yaw_deg=0.0):
   out = SimpleNamespace(vEgo=v, aEgo=0.0, steeringAngleDeg=0.0, gasPressed=gas, brakePressed=False, standstill=False,
                         leftBlinker=False, rightBlinker=False)
-  return SimpleNamespace(out=out, adrv_yaw_rate=0.0, main_cruise_enabled=True)
+  return SimpleNamespace(out=out, adrv_yaw_rate=yaw_deg, main_cruise_enabled=True)
+
+
+def feed(acc, packets, cs=None):
+  # the car interface's hook: parsers, then the selector on a new radar cycle
+  acc.update_inputs(packets, cs or fake_cs(), None)
 
 
 RADAR_TARGET = Target(True, TargetSource.RADAR, 0, 30.0, -1.0)
@@ -322,25 +595,65 @@ class TestStockLikeAcc(unittest.TestCase):
   def make(self, selector=None, law=None, params=DEFAULT_PARAMS):
     return StockLikeAcc(self.CP, selector or FixedSelector(), law or FixedLaw(), params)
 
-  def test_step_passes_inputs_and_shapes(self):
+  def test_selector_once_per_radar_cycle(self):
     acc = self.make()
-    acc.update_inputs([(10 * MS, self.radar.cycle({0: track(30.0)}))])
+    cs = fake_cs(yaw_deg=2.0)
+    out = SimpleNamespace(**{**vars(cs.out), "vEgo": 21.0})  # the car state of this step (CS.out is the previous one)
+    acc.update_inputs([(10 * MS, self.radar.cycle({0: track(30.0)}))], cs, out)
+    self.assertEqual(len(acc.selector.calls), 1)
+    t, radar, cam, ego, cruise = acc.selector.calls[-1]
+    self.assertAlmostEqual(t, 0.01)  # the CAN time of the cycle
+    self.assertEqual(radar.n_valid, 1)
+    self.assertEqual((ego.v_ego, ego.yaw_rate_deg), (21.0, 2.0))
+    self.assertAlmostEqual(ego.yaw_rate, math.radians(2.0))
+    self.assertEqual(cruise, Cruise())  # no car controller step yet
+    self.assertEqual(acc.selector_target, RADAR_TARGET)
+
+    # no new cycle: no call; the target is held
+    acc.update_inputs([(20 * MS, self.cam.frames({}))], cs, out)
+    acc.update_inputs([(25 * MS, self.radar.cycle({0: track(30.0)})[:8])], cs, out)
+    self.assertEqual(len(acc.selector.calls), 1)
+    # without a car state (no ego data) the selector does not run
+    acc.update_inputs([(60 * MS, self.radar.cycle({0: track(30.0)}))])
+    self.assertEqual(len(acc.selector.calls), 1)
+    acc.update_inputs([(110 * MS, self.radar.cycle({0: track(30.0)}))], cs, out)
+    self.assertEqual(len(acc.selector.calls), 2)
+
+  def test_selector_on_each_cycle_of_a_late_step(self):
+    acc = self.make()
+    feed(acc, [(T0, self.radar.cycle({0: track(30.0)})), (T0 + 50 * MS, self.radar.cycle({0: track(30.0)}))])
+    self.assertEqual([round(c[0], 3) for c in acc.selector.calls], [1.0, 1.05])
+    self.assertEqual(acc.selector_cycle, 2)
+
+  def test_step_passes_target_and_shapes(self):
+    acc = self.make()
+    feed(acc, [(10 * MS, self.radar.cycle({0: track(30.0)}))])
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertFalse(acc.faulted)
-    sel = acc.selector.calls[-1]
-    self.assertAlmostEqual(sel[0], 0.01)
-    self.assertEqual(sel[1].n_valid, 1)
-    self.assertEqual((sel[3].v_ego, sel[4].set_speed, sel[4].gap, sel[4].long_active), (20.0, 25.0, 2, True))
     self.assertEqual(acc.target, acc.selector.target)
+    self.assertEqual(acc.cruise, Cruise(enabled=True, long_active=True, set_speed=25.0, gap=2, main_on=True))
     self.assertEqual((acc.lead_data.lead_distance, acc.lead_data.lead_rel_speed, acc.lead_data.lead_visible), (30.0, -1.0, True))
     self.assertEqual((acc.tuning.desired_accel, acc.tuning.actual_accel, acc.tuning.jerk_upper), (1.0, 0.8, 3.0))
-    # the law runs only on frames that send the cruise frame
+    # the law runs only on frames that send the cruise frame; the selector only on radar cycles
     acc.step(fake_cc(), fake_cs(), run_law=False)
-    self.assertEqual((acc.law.calls, len(acc.selector.calls)), (1, 2))
+    self.assertEqual((acc.law.calls, len(acc.selector.calls)), (1, 1))
+    # the next selector call gets the cruise state of the latest step
+    feed(acc, [(60 * MS, self.radar.cycle({0: track(30.0)}))])
+    self.assertEqual(acc.selector.calls[-1][4].set_speed, 25.0)
+
+  def test_stale_camera_not_passed(self):
+    acc = self.make()
+    objs = {0: {"STATUS": 0x2D, "LONG_DIST_RAW": 600}}
+    feed(acc, [(T0, self.cam.frames(objs) + self.radar.cycle({0: track(30.0)}))])
+    self.assertEqual(len(acc.selector.calls[-1][2].objects), 1)
+    feed(acc, [(T0 + 290 * MS, self.radar.cycle({0: track(30.0)}))])
+    self.assertEqual(len(acc.selector.calls[-1][2].objects), 1)
+    feed(acc, [(T0 + 310 * MS, self.radar.cycle({0: track(30.0)}))])
+    self.assertEqual(acc.selector.calls[-1][2], CamFrame())
 
   def test_gas_and_inactive_reset_the_law(self):
     acc = self.make()
-    acc.update_inputs([(T0, self.radar.cycle({}))])
+    feed(acc, [(T0, self.radar.cycle({}))])
     acc.step(fake_cc(), fake_cs(gas=True), run_law=True)
     self.assertEqual((acc.tuning.desired_accel, acc.tuning.actual_accel, acc.law.resets), (0.0, 0.0, 1))
     acc.step(fake_cc(long_active=False), fake_cs(), run_law=True)
@@ -350,7 +663,7 @@ class TestStockLikeAcc(unittest.TestCase):
 
   def test_stale_radar(self):
     acc = self.make()
-    acc.update_inputs([(T0, self.radar.cycle({0: track(30.0)}))])
+    feed(acc, [(T0, self.radar.cycle({0: track(30.0)}))])
     acc.update_inputs([(T0 + 290 * MS, self.cam.frames({}))])
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertFalse(acc.radar_stale)
@@ -397,7 +710,7 @@ class TestStockLikeAcc(unittest.TestCase):
     ]
     for name, acc in cases:
       with self.subTest(name):
-        acc.update_inputs([(T0, self.radar.cycle({}))])
+        feed(acc, [(T0, self.radar.cycle({}))])
         acc.step(fake_cc(), fake_cs(), run_law=True)
         self.assertTrue(acc.faulted)
 
@@ -462,6 +775,24 @@ class TestFlag(unittest.TestCase):
 
 # *** the car interface with the flag on and off ***
 
+SCC_MSGS = {0x420: "SCC11", 0x421: "SCC12", 0x389: "SCC14"}
+PALISADE_DBC = DBC("hyundai_palisade_2023_generated")
+
+
+def decode_scc(sends):
+  out = {}
+  for addr, dat, _ in sends:
+    if addr in SCC_MSGS:
+      msg = PALISADE_DBC.name_to_msg[SCC_MSGS[addr]]
+      vals = {}
+      for sig in msg.sigs.values():
+        raw = sig.get_raw_value(dat)
+        if sig.is_signed:
+          raw -= ((raw >> (sig.size - 1)) & 1) * (1 << sig.size)
+        vals[sig.name] = raw * sig.factor + sig.offset
+      out[SCC_MSGS[addr]] = vals
+  return out
+
 class Sequence:
   """A varied drive: radar cycles at 20 Hz, camera frames at 33 Hz, engagement changes, accel, lead and HUD changes.
   The inputs are realistic for the shaping rules: accel is 0 while not longActive (LongControl off), longActive
@@ -477,7 +808,9 @@ class Sequence:
     frames = []
     if k % 5 == 0:
       d = 40.0 + 15.0 * math.sin(k / 300)
-      frames += self.radar.cycle({0: track(d, 0.3, -1.0 + math.cos(k / 200)), 7: track(70.0, 3.5, 2.0), 12: track(25.0, -3.4, 0.0, state=1)})
+      # track 0: in the lane with the radar's lane flag (the target selector takes it); 7: beside; 12: tentative
+      frames += self.radar.cycle({0: track(d, 0.3, -1.0 + math.cos(k / 200), NEW_SIGNAL_4=2, TRACK_QUALITY=90),
+                                  7: track(70.0, 3.5, 2.0), 12: track(25.0, -3.4, 0.0, state=1)})
     if k % 3 == 0:
       frames += self.cam.frames({0: {"STATUS": 0x2D, "AGE": min(k, 255), "LONG_DIST_RAW": 700, "LAT_DIST_RAW": 3, "REL_SPEED_RAW": -100}})
     return [(t, frames)] if frames else []
@@ -516,6 +849,7 @@ class TestFlagOnEqualsFlagOff(unittest.TestCase):
         self.assertIsNotNone(ci_on.CC.stock_acc)
         seq = Sequence()
         n_cruise = 0
+        n_target = 0
         accels = set()
         prev_accel_off = 0.0
         for k in range(seq.n):
@@ -523,6 +857,7 @@ class TestFlagOnEqualsFlagOff(unittest.TestCase):
           cs_off, _ = ci_off.update(packets)
           cs_on, _ = ci_on.update(packets)
           self.assertEqual(cs_off.accFaulted, cs_on.accFaulted)
+          n_target += ci_on.CC.stock_acc.selector_target.present
           CC, CC_SP = seq.controls(k)
           now = (k + 1) * 10 * MS
           act_off, sends_off = ci_off.apply(CC, CC_SP, now)
@@ -542,6 +877,36 @@ class TestFlagOnEqualsFlagOff(unittest.TestCase):
         self.assertEqual(n_cruise, seq.n // 2)  # SCC11 at 50 Hz
         self.assertGreater(len(accels), 50)  # the sequence really varies the request
         self.assertGreater(ci_on.CC.stock_acc.inputs.radar_frame.cycles, 500)
+        self.assertGreater(n_target, seq.n * 0.9)  # the real selector runs and follows track 0; the frames do not show it
+
+  def test_cluster_from_selector_option(self):
+    # debug option: the cluster fields carry the selector's target; every other field is today's
+    ci_off = make_ci(stock_like=False)
+    ci_on = make_ci(stock_like=True)
+    acc = ci_on.CC.stock_acc
+    acc.params = StockAccParams(cluster_from_selector=True)
+    seq = Sequence(1200)
+    cluster = {"SCC12": {"ACC_ObjDist", "CHECKSUM"}, "SCC14": {"ACC_ObjRelSpd", "ObjValid", "ObjStatus", "CHECKSUM"}}
+    n_checked = 0
+    for k in range(seq.n):
+      packets = seq.packets(k)
+      ci_off.update(packets)
+      ci_on.update(packets)
+      CC, CC_SP = seq.controls(k)
+      _, sends_off = ci_off.apply(CC, CC_SP, k)
+      _, sends_on = ci_on.apply(CC, copy.deepcopy(CC_SP), k)
+      dec_off, dec_on = decode_scc(sends_off), decode_scc(sends_on)
+      self.assertEqual(dec_off.keys(), dec_on.keys())
+      for name in dec_on:
+        skip = cluster.get(name, set())
+        self.assertEqual({k_: v for k_, v in dec_off[name].items() if k_ not in skip},
+                         {k_: v for k_, v in dec_on[name].items() if k_ not in skip}, (k, name))
+      if "SCC12" in dec_on and acc.target.present:
+        self.assertEqual(dec_on["SCC12"]["ACC_ObjDist"], int(acc.target.d_rel))
+        self.assertAlmostEqual(dec_on["SCC14"]["ACC_ObjRelSpd"], acc.target.v_rel, delta=0.1)
+        self.assertEqual(dec_on["SCC14"]["ObjValid"], 0)
+        n_checked += 1
+    self.assertGreater(n_checked, 400)
 
 
 class TestFaultPath(unittest.TestCase):
@@ -561,7 +926,7 @@ class TestFaultPath(unittest.TestCase):
       packets = seq.packets(k)
       cs_off, _ = ci_off.update(packets)
       cs_on, _ = ci_on.update(packets)
-      self.assertEqual(cs_on.accFaulted, k > fault_at, k)  # reported from the next car state on
+      self.assertEqual(cs_on.accFaulted, k >= fault_at, k)  # k = 900 has a radar cycle: the selector raises in this update
       self.assertFalse(cs_off.accFaulted)
       CC, CC_SP = seq.controls(k)
       _, sends_off = ci_off.apply(CC, CC_SP, k)
