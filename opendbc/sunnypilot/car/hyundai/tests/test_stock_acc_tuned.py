@@ -12,8 +12,10 @@ import numpy as np
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.hyundai.values import CAR
+from opendbc.sunnypilot.car.hyundai.stock_acc import controller as stock_controller
 from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_mode, stock_like_acc_tuned
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
+from opendbc.sunnypilot.car.hyundai.stock_acc import law as stock_law
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, TUNABLE, TUNED_PARAMS, StockAccParams, \
                                                            apply_live_tune
@@ -133,6 +135,37 @@ class TestTunedSet(unittest.TestCase):
         out = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
         for key, arr in out.items():
           self.assertTrue(np.array_equal(arr, expected[f"{name}_{key}"], equal_nan=True), f"{name}.{key}")
+
+  def test_live_tune_hard_brake_v5_off_gives_the_frames_of_version_4(self):
+    # controller 3 with every tuning off and {"hard_brake_v5": false}: the cruise frames, targets and state of the copy with the term off
+    # (version 4, the copy as it was frozen); the stored data of the freeze test is version 5, so the windows with hard braking differ from it
+    data = np.load(freeze.INPUTS)
+    expected = np.load(freeze.EXPECTED)
+    v4 = dataclasses.replace(DEFAULT_PARAMS, hard_brake_v5=False)
+    off = json.dumps({"hard_brake_v5": False, "gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False, **TUNING_OFF})
+    self.assertFalse(apply_live_tune(TUNED_PARAMS, off).hard_brake_v5)
+    ci = make_car("2", tune=off)
+    self.assertFalse(ci.CC.stock_acc.law.model.hard_brake)
+    self.assertFalse(make_car("2", tune='{"hard_brake_v5": false}').CC.stock_acc.law.model.hard_brake)
+    self.assertTrue(make_car("2").CC.stock_acc.law.model.hard_brake)
+
+    def tuned_off():
+      return make_car("2", tune=off)
+
+    def copy_v4():
+      with mock.patch.object(stock_controller, "DEFAULT_PARAMS", v4), mock.patch.object(stock_law, "DEFAULT_PARAMS", v4):
+        return make_car("1")
+    differs = []
+    for name in freeze.WINDOWS:
+      with mock.patch.object(freeze, "make_car", tuned_off):
+        a = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
+      with mock.patch.object(freeze, "make_car", copy_v4):
+        b = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
+      for key, arr in a.items():
+        self.assertTrue(np.array_equal(arr, b[key], equal_nan=True), f"{name}.{key}")
+      if not all(np.array_equal(arr, expected[f"{name}_{key}"], equal_nan=True) for key, arr in a.items()):
+        differs.append(name)
+    self.assertEqual(sorted(differs), ["approach", "lowspeed", "stop"])  # the three windows version 5 changed: here they are version 4 again
 
 
 class TestGapMix(unittest.TestCase):

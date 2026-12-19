@@ -162,6 +162,8 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
         self.stock_acc_chassis = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"],
                                   cp.vl["CLU11"]["CF_Clu_Vanz"] + cp.vl["CLU11"]["CF_Clu_VanzDecimal"],
                                   cp.vl["ESP12"]["LONG_ACCEL"], cp.vl["TCS13"]["DriverBraking"])
+        # ESP12 marks LONG_ACCEL invalid with STAT = 1 (raw value 0 = -10.23, in the first 0.4-0.5 s of a drive); DIAG = 1 would be a fault
+        self.stock_acc_ax_valid = not (cp.vl["ESP12"]["LONG_ACCEL_STAT"] or cp.vl["ESP12"]["LONG_ACCEL_DIAG"])
 
     if self.CP.flags & (HyundaiFlags.HYBRID | HyundaiFlags.EV | HyundaiFlags.FCEV):
       if self.CP.flags & HyundaiFlags.FCEV:

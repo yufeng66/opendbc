@@ -164,6 +164,7 @@ class Ego:
   v_cluster_mph: float = 0.0  # mph, CLU11 CF_Clu_Vanz + CF_Clu_VanzDecimal (converted from km/h on a metric cluster: untested)
   a_long_esp: float = 0.0  # m/s^2, ESP12 LONG_ACCEL
   driver_braking: bool = False  # TCS13 DriverBraking
+  a_long_esp_valid: bool = True  # ESP12 LONG_ACCEL_STAT and LONG_ACCEL_DIAG both clear (STAT = 1 in the first 0.4-0.5 s of a drive, raw value 0)
 
   @staticmethod
   def from_car_state(CS, out=None) -> 'Ego':
@@ -172,11 +173,12 @@ class Ego:
     yaw_rate_deg = float(getattr(CS, "adrv_yaw_rate", 0.0))
     whl_rl, whl_rr, vanz, long_accel, driver_braking = getattr(CS, "stock_acc_chassis", (0.0, 0.0, 0.0, 0.0, 0.0))
     v_cluster_mph = vanz * CV.KPH_TO_MPH if getattr(CS, "is_metric", False) else vanz
+    a_long_esp_valid = bool(getattr(CS, "stock_acc_ax_valid", True))
     return Ego(v_ego=float(out.vEgo), a_ego=float(out.aEgo), yaw_rate=math.radians(yaw_rate_deg), yaw_rate_deg=yaw_rate_deg,
                steering_angle_deg=float(out.steeringAngleDeg), gas_pressed=bool(out.gasPressed), brake_pressed=bool(out.brakePressed),
                standstill=bool(out.standstill), left_blinker=bool(out.leftBlinker), right_blinker=bool(out.rightBlinker),
                v_wheels_rear=(whl_rl / 3.6 + whl_rr / 3.6) / 2, v_cluster_mph=float(v_cluster_mph), a_long_esp=float(long_accel),
-               driver_braking=bool(driver_braking))
+               driver_braking=bool(driver_braking), a_long_esp_valid=a_long_esp_valid)
 
 
 @dataclass(frozen=True, slots=True)

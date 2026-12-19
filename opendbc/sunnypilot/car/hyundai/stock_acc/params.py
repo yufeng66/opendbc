@@ -4,7 +4,7 @@ Thresholds and limits of the stock-like cruise, in one place.
 Two parameter sets exist:
   DEFAULT_PARAMS  the copy of the car's own cruise (HyundaiStockLikeAcc = 1, controller 2). FROZEN: it is not touched again
                   unless a major problem shows up (tests/test_stock_acc_freeze.py pins it and the bytes it sends). One change since the
-                  freeze (user decision 12-19): law version 5, hard braking as firm as the car's own unit (hard_brake_v5 below; the
+                  freeze (user decision 12-18): law version 5, hard braking as firm as the car's own unit (hard_brake_v5 below; the
                   freeze test's expected data was made again for it, and only the hard-braking moments differ).
   TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 2, controller 3): the same classes with this set. All tuning goes here
                   and in the new parameters of StockAccParams.
@@ -132,7 +132,7 @@ class StockAccParams:
   comfort_max: float = 1.26  # m/s^2, ComfortBandUpper / ComfortBandLower field range (6 bits x 0.02)
 
 
-DEFAULT_PARAMS = StockAccParams(hard_brake_v5=True)  # law version 5 (user decision 12-19); hard_brake_v5=False = law version 4, the copy as frozen
+DEFAULT_PARAMS = StockAccParams(hard_brake_v5=True)  # law version 5 (user decision 12-18); hard_brake_v5=False = law version 4, the copy as frozen
 
 # the tuned controller's set (inherits hard_brake_v5 from the copy); the tuning features and their values come here (see the RULE above)
 TUNED_PARAMS = replace(

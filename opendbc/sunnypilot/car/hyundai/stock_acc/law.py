@@ -17,7 +17,7 @@ The parity test (tests/test_stock_like_acc_law.py, TestLawParity) checks every o
 Not in the reference (each off = the reference): raw_max (the mode's upper bound before the ramp), hold_without_target, hard_brake
 (version 5, below) and in StockLikeLaw the stand-ins for an unset set speed and for a gap level outside 1-4.
 
-Version 5 (hard braking; StockAccParams.hard_brake_v5, user decision 12-19; off = version 4 exactly): in 124 hard-braking windows of the
+Version 5 (hard braking; StockAccParams.hard_brake_v5, user decision 12-18; off = version 4 exactly): in 124 hard-braking windows of the
 52 stock routes version 4 began to brake at the same moment as the car's own cruise unit but reached a weaker peak (lead deceleration of
 3 m/s^2 or more: -2.85 at the median, the unit -3.34; worst at gap level 1). The unit's request depends more strongly on its own
 deceleration while it brakes hard than the table's single coefficient (c_axf) says. Version 5 adds, to the distance control's request,
@@ -25,6 +25,9 @@ HARD_GAIN * (ego acceleration - HARD_AXF0) while the filtered ego acceleration i
 control already brakes (0 above HARD_GATE_LO, 1 below HARD_GATE_HI). It fires only in hard braking (7.7 h of engaged-with-target stock
 data: the request differs by more than 0.05 m/s^2 in 0.5 % of the time, all of it inside the hard-braking windows). The fit and the
 checks are in untracked/stockacc_build/hardbrake_v5/README.md.
+The term is off while the ESP acceleration is not valid (ESP12 LONG_ACCEL_STAT / _DIAG set, or the value at or below AX_INVALID: the
+first 0.4-0.5 s of 31 of the 52 routes read raw 0 = -10.23) and for HARD_AX_HOLD_S after it (a stuck -10.23 would turn the term on in
+following: -2.86 m/s^2 against -0.94 of version 4). Only the term is gated: version 4's own path (c_axf * axf) is as it was.
 
 The law, in short (the reference's own summary):
   1. Speed control: the cluster-speed error to the set speed, in steps of 0.5 mph, times a fixed gain per step
@@ -87,6 +90,8 @@ HARD_AXF0 = -1.5                # m/s^2: the term starts below this (filtered) e
 HARD_GAIN = 0.5                 # extra request per m/s^2 below HARD_AXF0 (the table's own term is c_axf = 0.095 per m/s^2, all the time)
 HARD_GATE_LO = -0.5             # the term is weighted by the distance control's own request: 0 above this value ...
 HARD_GATE_HI = -1.5             # ... 1 below this one, linear in between
+AX_INVALID = -10.0              # m/s^2: ESP12 LONG_ACCEL at or below this is the decode of raw 0 (-10.23), a value the sensor marks invalid
+HARD_AX_HOLD_S = 1.0            # s: the v5 term stays off this long after the ESP acceleration is valid again (axf is a 0.3 s low-pass)
 # --- braking floor
 A_FLOOR_V = (0.0, 12.0, 20.0, 40.0)    # the unit's deepest aReqRaw in 9.5 h: -4.30 at 11.6 m/s; below -3.5 only 3.5 s in 12 runs, all at
 A_FLOOR = (-4.3, -4.3, -3.55, -3.55)    #   6-12 m/s. Above 12 m/s nothing below -3.5 was seen: the -3.55 there is NOT measured
@@ -272,6 +277,7 @@ class StockAccel:
     self.hard_brake = hard_brake
     self.tune = tune  # StockAccParams of the tuned controller (tuning.py), None = the reference
     self.panda_floor = panda_floor
+    self.ax_bad_left = 0                      # version 5: frames left that the term stays off after an invalid ESP acceleration (kept over reset())
     self.gap_changed = False                  # the driver changed the gap level in this drive (kept over reset())
     self.prev_gap = 0
     self.reset()
@@ -334,7 +340,7 @@ class StockAccel:
       jl = _interp(raw, f['jl_neg_raw'], f['jl_neg'])
     return round(ju, 1), round(jl, 1)
 
-  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf):
+  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf, ax_valid=True):
     """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
     vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target - with
     input_mode 'raw' the raw radar track's LONG_DIST and REL_SPEED of the latest radar cycle (call at 50 Hz, hold the cycle's values
@@ -342,11 +348,19 @@ class StockAccel:
     gas: driver presses the accelerator; brake: driver brakes.
     raw_max (not in the reference; inf = the reference): an upper bound on aReqRaw that the ramp sees, set by the mode
     (shaping.raw_upper_bound: the car's limit, no positive request while the radar is stale, openpilot's request during a
-    forced deceleration), so aReqValue moves to the bounded value at the jerk limits."""
+    forced deceleration), so aReqValue moves to the bounded value at the jerk limits.
+    ax_valid (not in the reference; True = the reference): the ESP12 acceleration is valid (LONG_ACCEL_STAT / _DIAG clear); False, or ax at
+    or below AX_INVALID, switches the version 5 term off until HARD_AX_HOLD_S after the value is valid again. The rest of the law is not
+    touched (ax goes into the filter as before)."""
     f = self.f
     if self.input_mode == 'raw':
       d, rel = self._input_stage(target, d, rel)
     self.axf += (ax - self.axf) * (DT / AXF_TAU)
+    if ax_valid and ax > AX_INVALID:
+      if self.ax_bad_left:
+        self.ax_bad_left -= 1
+    else:
+      self.ax_bad_left = int(round(HARD_AX_HOLD_S / DT))
     # lead acceleration: slope of the lead speed over the last AL_WINDOW frames of the same target
     if target:
       if self.prev_d is None or abs(d - self.prev_d - rel * DT) > TARGET_JUMP:
@@ -386,7 +400,7 @@ class StockAccel:
     if tn is not None and target and tn.stop_ref_shift > 0.0:
       ref += TN.ref_shift(tn, v + rel)
     a_s, s_np = _speed_law(vclu_mph, vset_mph, v, self.speed_profile, f)
-    a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f, self.hard_brake) if target else (9.9, False)
+    a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f, self.hard_brake and not self.ax_bad_left) if target else (9.9, False)
     followed = target and a_d < a_s
     raw, raw_np = _min(a_s, s_np, a_d, d_np)
     floor = _interp(v, A_FLOOR_V, A_FLOOR)
@@ -563,7 +577,7 @@ class StockLikeLaw(AccLaw):
     vset_mph = cruise.set_speed_mph if cruise.set_speed_valid else ego.v_cluster_mph
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                  vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
-                 gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper)
+                 gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid)
     if default_gap:
       m.prev_gap = 0  # the stand-in level is not a level of the drive: the next valid level is no change
     self.last = o
