@@ -63,6 +63,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 
 # ===================== PARAMETERS (the reference's block) =====================
 DT = 0.02                       # 50 Hz, the period of the ADRV's 0x420 frames
+LAUNCH_STAND_V = 0.5            # m/s: a climb that begins below this speed is a launch from a stop (accel_launch_v)
+LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends) when the target is this far below it
 MPH = 0.44704
 
 # --- speed control (no target, or target farther than the speed control wants): measured in speed_law section of report.txt
@@ -296,6 +298,8 @@ class StockAccel:
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
     self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
     self.rel_rise = False                     # tuning: the last step was a rise of the request below 0 (a brake release): jr is carried from it
+    self.rising_prev = False                  # tuning: the last step was a rise of the request (raw above it)
+    self.launch = False                       # tuning: this climb began at a standstill (accel_launch_v): exempt from accel_start_jerk
     self.ant_active = False                   # tuning: the anticipation is the lower request
     self.rel_peak = 0.0                       # tuning: the deepest request of the brake that is on (0 when the request is not negative)
 
@@ -460,6 +464,8 @@ class StockAccel:
       self.net_hold = False
       self.jr = 0.0
       self.rel_rise = False
+      self.rising_prev = False
+      self.launch = False
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -505,26 +511,42 @@ class StockAccel:
       self.areq = 0.0
       self.jr = 0.0
       self.rel_rise = False
+      self.rising_prev = False
+      self.launch = False
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
     elif raw > self.areq:
       step = ju
       if tn is not None and tn.accel_snap > 0.0:
+        if tn.accel_launch_v > 0.0 and not self.rising_prev and v < LAUNCH_STAND_V:
+          self.launch = True  # a climb that begins at a standstill: a launch from a stop
         if self.areq < 0.0:
           self.jr = ju  # releasing the brake: the law's own rate; it carries over through 0 and falls to the S curve's limit
           self.rel_rise = True
         else:
           self.jr = min(self.jr, ju_tab)  # the rate carried from a release or an earlier table value never exceeds the table's own value now
           sj = TN.start_jerk(tn, self.areq)  # accel_start_jerk: the bound by the level of the request (inf = off)
+          snap = tn.accel_snap
+          w_ex = TN.launch_weight(tn, v) if self.launch else 0.0  # 1 below the launch speed, 0 above it + 1 m/s: the launch's exemption
+          if self.launch and w_ex <= 0.0:
+            self.launch = False  # above the launch speed + the fade: the exemption is over (a later fall below that speed is a new climb)
+          if w_ex > 0.0:
+            if sj < math.inf:
+              sj += w_ex * max(ju - sj, 0.0)  # the bound fades from the table's own limit (no extra bound) to accel_start_jerk
+            snap += w_ex * (tn.accel_launch_snap - snap) if tn.accel_launch_snap > 0.0 else 0.0
           if self.rel_rise:
             self.jr = min(self.jr, sj)  # the rate carried from a brake release is cut to the bound when the request crosses 0
             self.rel_rise = False
-          jlim = min(ju, math.sqrt(2.0 * tn.accel_snap * (raw - self.areq)), sj)
-          self.jr = min(self.jr + tn.accel_snap * DT, jlim) if self.jr <= jlim else max(jlim, self.jr - tn.accel_snap * DT)
+          jlim = min(ju, math.sqrt(2.0 * snap * (raw - self.areq)), sj)
+          self.jr = min(self.jr + snap * DT, jlim) if self.jr <= jlim else max(jlim, self.jr - snap * DT)
         step = self.jr
+      self.rising_prev = True
       self.areq, self.areq_np = _min(raw, raw_np, self.areq + step * DT, self.areq_np)
     else:
       self.jr = 0.0
       self.rel_rise = False
+      self.rising_prev = False
+      if raw < self.areq - LAUNCH_FALL:
+        self.launch = False  # a falling request ends the launch's exemption (a later climb at speed gets the full rule)
       self.areq, self.areq_np = _max(raw, raw_np, self.areq - jl * DT, self.areq_np)
     if self.stopreq:
       self.areq = 0.0
@@ -700,6 +722,8 @@ class StockLikeLaw(AccLaw):
     m.areq = 0.0
     m.jr = 0.0
     m.rel_rise = False
+    m.rising_prev = False
+    m.launch = False
     m.areq_np = False
     m.rel_peak = 0.0
     m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
@@ -709,6 +733,8 @@ class StockLikeLaw(AccLaw):
       m.areq = 0.0
       m.jr = 0.0
       m.rel_rise = False
+      m.rising_prev = False
+      m.launch = False
       m.areq_np = False
       m.rel_peak = 0.0
       m.stopreq = False

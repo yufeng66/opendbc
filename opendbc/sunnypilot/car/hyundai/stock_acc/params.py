@@ -110,6 +110,12 @@ class StockAccParams:
   # untracked/stockacc_build/accel_start). It never touches the reported JerkUpperLimit field, falling requests or the release of a brake
   # (item 5); only the rate carried over from a brake release is cut to the bound when the request crosses 0. () = off
   accel_start_jerk: tuple[float, ...] = ()
+  # launch from a stop: a climb of the request that begins at a standstill (v below 0.5 m/s) is exempt from accel_start_jerk while the car is
+  # below accel_launch_v (m/s; 0 = no exemption); the bound fades back in over the next 1 m/s of speed (it limits only the rise rate, so the
+  # request never steps). The exemption ends at the first falling request, on gas, on disengage and on reset; a climb that begins
+  # while rolling is not exempt. accel_launch_snap (m/s^4; 0 = accel_snap) is the S curve's rate of the launch (it fades with the bound).
+  accel_launch_v: float = 0.0
+  accel_launch_snap: float = 0.0
   # item 3, early gentle braking (anticipation): ant_k > 0 on. Request = -ant_k x the constant deceleration that closes the gap to the
   # reference distance of the lead's speed, from need ant_start up; deepest ant_floor; the distance left counts at least ant_dmin;
   # ant_jerk: the lower jerk limit while this request is the lower one and above -1.2; ant_lead_accel_s: the lead's braking counts
@@ -195,6 +201,8 @@ TUNED_PARAMS = replace(
   # in the first second and 0.4 in the second. Estimated chance of an engine rev-up in a start: 59 % -> 21 % (6 s window; accel_start_jerk
   # study in untracked/stockacc_build/accel_start). Faster, 23 %: [0.22, 0.5, 0.30, 1.2]
   accel_start_jerk=(0.22, 0.5, 0.22, 1.0),
+  accel_launch_v=4.5,  # a launch from a stop is exempt below about 10 mph (user decision 12-19)
+  accel_launch_snap=1.2,  # and uses the S curve of before (1.2): the standing start behind a lead is then as it was (10 mph at 6.8 s)
   # item 3, early gentle braking
   ant_k=1.0,
   ant_start=0.10,
@@ -351,6 +359,8 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "accel_snap": _float(0.0, 3.0),  # 0 = off
   "accel_cap": _cap_tuple(0.6, 2.0),
   "accel_start_jerk": _start_jerk_tuple(),  # [] = off; [j0, a_lo, j1, a_hi]
+  "accel_launch_v": _any_of(_float(0.0, 0.0), _float(1.0, 8.0)),  # m/s, 0 = no exemption of launches from a stop
+  "accel_launch_snap": _any_of(_float(0.0, 0.0), _float(0.3, 3.0)),  # m/s^4, 0 = accel_snap
   "ant_k": _float(0.0, 1.5),  # 0 = off
   "ant_start": _float(0.05, 0.4),
   "ant_floor": _float(-1.5, -0.3),  # never below the law's own braking: the anticipation is only the minimum of the two

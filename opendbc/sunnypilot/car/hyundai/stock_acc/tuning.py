@@ -35,6 +35,17 @@ def start_jerk(p: StockAccParams, areq: float) -> float:
   return _lin(areq, (a_lo, a_hi), (j0, j1))
 
 
+LAUNCH_FADE_V = 1.0  # m/s: the exemption of a launch fades out over this much speed above accel_launch_v
+
+
+def launch_weight(p: StockAccParams, v: float) -> float:
+  """Exemption of a launch from a stop from accel_start_jerk: 1 up to accel_launch_v, falling linearly to 0 over LAUNCH_FADE_V of speed
+  above it (the bound then returns without a step: it limits only the rise rate). 0 = off (accel_launch_v 0)."""
+  if p.accel_launch_v <= 0.0:
+    return 0.0
+  return min(max((p.accel_launch_v + LAUNCH_FADE_V - v) / LAUNCH_FADE_V, 0.0), 1.0)
+
+
 def anticipation(p: StockAccParams, d: float, rel: float, v: float, al: float, ref_lead: float) -> float:
   """Item 3. Request that closes the gap to the reference distance of the lead's own speed with a constant deceleration:
   need = c^2 / (2 s), c the closing speed (plus the lead's braking over ant_lead_accel_s), s = max(d - ref_lead, ant_dmin).
