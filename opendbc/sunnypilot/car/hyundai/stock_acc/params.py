@@ -81,6 +81,9 @@ TUNED_PARAMS = replace(
   DEFAULT_PARAMS,
   # following distance: level 1 = stock 1; level 2 = 2/3 stock 2 + 1/3 stock 1; level 3 = 1/2 stock 2 + 1/2 stock 3; level 4 = stock 4
   gap_mix=((1.0, 0.0, 0.0, 0.0), (1 / 3, 2 / 3, 0.0, 0.0), (0.0, 0.5, 0.5, 0.0), (0.0, 0.0, 0.0, 1.0)),
+  # level 3 always uses stock level 3's "flat" profile (the level-3 distance of the drive's start), also after the driver changed the
+  # gap level in the drive (the copy's 'auto' switches to the "rise" profile then)
+  gap3_profile='flat',
 )
 
 
