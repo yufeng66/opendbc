@@ -92,6 +92,39 @@ class StockAccParams:
   fuse_keep_s: float = 1.5
   fuse_stand_confirm: bool = False
 
+  # --- tuning of the law (tuning.py); every field's DEFAULT_PARAMS value is off
+  # item 2, gradual acceleration: accel_ju_scale multiplies the positive jerk limit while aReqValue >= 0; accel_snap (m/s^4) is the rate
+  # at which the jerk of a rising request grows from 0 (and falls back near its target): an S curve; accel_cap: upper bound on the
+  # positive request at 0 / 5 / 15 / 30 m/s (linear between), () = none
+  accel_ju_scale: float = 1.0
+  accel_snap: float = 0.0
+  accel_cap: tuple[float, ...] = ()
+  # item 3, early gentle braking (anticipation): ant_k > 0 on. Request = -ant_k x the constant deceleration that closes the gap to the
+  # reference distance of the lead's speed, from need ant_start up; deepest ant_floor; the distance left counts at least ant_dmin;
+  # ant_jerk: the lower jerk limit while this request is the lower one and above -1.2; ant_lead_accel_s: the lead's braking counts
+  # as extra closing speed over this time
+  ant_k: float = 0.0
+  ant_start: float = 0.25
+  ant_floor: float = -1.2
+  ant_dmin: float = 8.0
+  ant_jerk: float = 0.7
+  ant_lead_accel_s: float = 0.0
+  ant_hold_s: float = 0.0
+  # item 4, soft stop: stop_end_a > 0 on. While the car comes to a stop behind a standing target (target speed below stop_lead_v) below
+  # stop_soft_v, the deepest braking falls linearly from stop_hi_a at stop_soft_v to stop_end_a at the StopReq speed (the release before the
+  # stop); it is lifted to stop_plan x the constant deceleration that stops at the stop_d_floor gap when that needs more (safety).
+  # stop_ref_shift: reference distance added behind a standing lead (falls to 0 at the lead speed stop_shift_v), so the car brakes
+  # earlier and stops as far back as before. stopreq_v: the speed at which StopReq is set
+  stop_end_a: float = 0.0
+  stop_hi_a: float = 1.4
+  stop_soft_v: float = 3.0
+  stop_d_floor: float = 2.0
+  stop_plan: float = 1.2
+  stop_lead_v: float = 1.0
+  stop_ref_shift: float = 0.0
+  stop_shift_v: float = 3.0
+  stopreq_v: float = 0.85
+
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
   accel_max: float = CarControllerParams.ACCEL_MAX
@@ -115,6 +148,24 @@ TUNED_PARAMS = replace(
   fuse_far_take_m=200.0,
   fuse_keep_s=1.5,
   fuse_stand_confirm=True,
+  # item 2, gradual acceleration: lower positive jerk, an S-curve start, a cap on the request that falls with speed
+  accel_ju_scale=0.75,
+  accel_snap=1.2,
+  accel_cap=(1.5, 1.4, 1.1, 1.0),
+  # item 3, early gentle braking
+  ant_k=1.0,
+  ant_start=0.10,
+  ant_floor=-1.2,
+  ant_dmin=8.0,
+  ant_jerk=0.5,
+  ant_hold_s=0.5,
+  # item 4, soft stop
+  stop_end_a=0.30,
+  stop_hi_a=1.8,
+  stop_soft_v=3.0,
+  stop_d_floor=3.0,
+  stop_ref_shift=1.0,
+  stop_shift_v=3.0,
 )
 
 
@@ -178,6 +229,19 @@ def _gap_mix() -> Callable[[Any], tuple[tuple[float, ...], ...]]:
   return check
 
 
+def _cap_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
+  """[] (off) or four numbers in [lo, hi], the cap at 0 / 5 / 15 / 30 m/s"""
+  def check(x: Any) -> tuple[float, ...]:
+    if isinstance(x, str) or not isinstance(x, (list, tuple)):
+      raise ValueError("want a list of 4 numbers or []")
+    if len(x) == 0:
+      return ()
+    if len(x) != 4:
+      raise ValueError("want 4 numbers (0/5/15/30 m/s) or []")
+    return tuple(_float(lo, hi)(v) for v in x)
+  return check
+
+
 # field name -> function that returns the checked (and converted) value or raises ValueError with the reason
 TUNABLE: dict[str, Callable[[Any], Any]] = {
   "cluster_from_selector": _bool(),
@@ -197,6 +261,25 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and
   # leaves the law's ramp deeper than the output; braking changes come as their own features
   "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),
+  # tuning of the law (tuning.py): ranges are the span in which each was simulated and judged safe; a value at a limit is a valid tune
+  "accel_ju_scale": _float(0.4, 1.0),
+  "accel_snap": _float(0.0, 3.0),  # 0 = off
+  "accel_cap": _cap_tuple(0.6, 2.0),
+  "ant_k": _float(0.0, 1.5),  # 0 = off
+  "ant_start": _float(0.05, 0.4),
+  "ant_floor": _float(-1.5, -0.3),  # never below the law's own braking: the anticipation is only the minimum of the two
+  "ant_dmin": _float(5.0, 20.0),
+  "ant_jerk": _float(0.3, 1.0),
+  "ant_lead_accel_s": _float(0.0, 2.0),
+  "ant_hold_s": _float(0.0, 1.5),
+  "stop_end_a": _float(0.0, 0.8),  # 0 = off
+  "stop_hi_a": _float(0.8, 2.5),
+  "stop_soft_v": _float(1.5, 4.0),
+  "stop_d_floor": _float(1.5, 4.0),
+  "stop_plan": _float(1.0, 2.0),
+  "stop_lead_v": _float(0.3, 2.0),
+  "stop_ref_shift": _float(0.0, 4.0),
+  "stop_shift_v": _float(1.5, 10.0),
   "comfort_max": _float(0.0, 1.26),
 }
 

@@ -56,6 +56,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law_fit import FIT
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target
+from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 
 # ===================== PARAMETERS (the reference's block) =====================
 DT = 0.02                       # 50 Hz, the period of the ADRV's 0x420 frames
@@ -248,7 +249,7 @@ class StockAccel:
   """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
 
   def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True, input_mode='raw', hold_without_target=False,
-               gap_mix=None, hard_brake=False):
+               gap_mix=None, hard_brake=False, tune=None):
     """create once per drive (ignition cycle): the level-3 profile depends on whether the gap level was changed in this drive.
     gap3_profile: 'auto' (that rule), or 'rise' / 'flat' to force one.
     input_mode: 'raw' (default): d / rel passed to update() are the raw radar track of the target (LONG_DIST, REL_SPEED of the
@@ -269,6 +270,7 @@ class StockAccel:
     self.gap3_profile = gap3_profile
     self.gap_mix = gap_mix
     self.hard_brake = hard_brake
+    self.tune = tune  # StockAccParams of the tuned controller (tuning.py), None = the reference
     self.panda_floor = panda_floor
     self.gap_changed = False                  # the driver changed the gap level in this drive (kept over reset())
     self.prev_gap = 0
@@ -285,6 +287,8 @@ class StockAccel:
     self.stopreq = False
     self.engaged_prev = False
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
+    self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
+    self.ant_active = False                   # tuning: the anticipation is the lower request
 
   def _input_stage(self, target, d, rel):
     """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames; with INPUT_QUANTIZE cut to the
@@ -378,6 +382,9 @@ class StockAccel:
       ref = gap_policy(v, gap_level, p3, f)
     else:
       ref = gap_policy_mix(v, gap_level, self.gap_mix[int(gap_level) - 1], p3, f)
+    tn = self.tune
+    if tn is not None and target and tn.stop_ref_shift > 0.0:
+      ref += TN.ref_shift(tn, v + rel)
     a_s, s_np = _speed_law(vclu_mph, vset_mph, v, self.speed_profile, f)
     a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f, self.hard_brake) if target else (9.9, False)
     followed = target and a_d < a_s
@@ -387,6 +394,25 @@ class StockAccel:
       floor = max(floor, A_FLOOR_PANDA)
     raw, raw_np = _max(raw, raw_np, floor, False)
     raw, raw_np = _min(raw, raw_np, _interp(v, f['amax_v'], f['amax']), False)
+    self.ant_active = False
+    if tn is not None:
+      cap = TN.accel_cap(tn, v)
+      if cap < raw:
+        raw, raw_np = cap, False
+      raw_law = raw  # the law's own request, before the anticipation
+      if target and tn.ant_k > 0.0 and len(self.vl_hist) * DT >= tn.ant_hold_s:  # the same target for ant_hold_s (at most AL_WINDOW frames)
+        if self.gap_mix is None or not 1 <= gap_level <= 4:
+          ref_lead = gap_policy(max(v + rel, 0.0), gap_level, p3, f)
+        else:
+          ref_lead = gap_policy_mix(max(v + rel, 0.0), gap_level, self.gap_mix[int(gap_level) - 1], p3, f)
+        a_ant = TN.anticipation(tn, d, rel, v, al, ref_lead)
+        if a_ant < raw:
+          raw, raw_np = a_ant, False
+          self.ant_active = True
+      if target and tn.stop_end_a > 0.0:
+        fl = TN.soft_stop_floor(tn, d, rel, v, tn.stopreq_v)
+        if raw < fl:
+          raw, raw_np = fl, False
     raw, raw_np = _min(raw, raw_np, raw_max, False)  # the mode's bound (not in the reference)
 
     out = dict(status=(2 if followed else 1) if target else 0, ref=ref, a_speed=a_s, a_dist=a_d, al=al)
@@ -408,19 +434,33 @@ class StockAccel:
       # hold_without_target (not in the reference): without a target only gas ends the hold
       if gas or (raw > RESTART_A and (target or not self.hold_without_target)):
         self.stopreq = False
-    elif target and v < V_STOPREQ and raw < 0 and d < 8.0:
+    elif target and v < (V_STOPREQ if tn is None else tn.stopreq_v) and raw < 0 and d < 8.0:
       self.stopreq = True
     if self.stopreq:
       raw = 0.0
       raw_np = False
 
     ju, jl = self._jerks(raw, v, followed)
+    if tn is not None:
+      if self.ant_active and raw > -1.2 and raw_law >= self.areq:  # only while the law alone would not be falling: never slower than the law
+        jl = min(jl, tn.ant_jerk)
+      if raw > self.areq and self.areq >= 0.0:
+        ju = round(ju * tn.accel_ju_scale, 2)
     if gas:
       self.areq = 0.0
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
     elif raw > self.areq:
-      self.areq, self.areq_np = _min(raw, raw_np, self.areq + ju * DT, self.areq_np)
+      step = ju
+      if tn is not None and tn.accel_snap > 0.0:
+        if self.areq < 0.0:
+          self.jr = ju  # releasing the brake: the law's own rate; it carries over through 0 and falls to the S curve's limit
+        else:
+          jlim = min(ju, math.sqrt(2.0 * tn.accel_snap * (raw - self.areq)))
+          self.jr = min(self.jr + tn.accel_snap * DT, jlim) if self.jr <= jlim else max(jlim, self.jr - tn.accel_snap * DT)
+        step = self.jr
+      self.areq, self.areq_np = _min(raw, raw_np, self.areq + step * DT, self.areq_np)
     else:
+      self.jr = 0.0
       self.areq, self.areq_np = _max(raw, raw_np, self.areq - jl * DT, self.areq_np)
     if self.stopreq:
       self.areq = 0.0
@@ -500,7 +540,7 @@ class StockLikeLaw(AccLaw):
     self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
                             hold_without_target=params.hold_without_target,
                             gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix,  # identity: the copy's own path
-                            hard_brake=params.hard_brake_v5)
+                            hard_brake=params.hard_brake_v5, tune=None if params == DEFAULT_PARAMS else params)
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 

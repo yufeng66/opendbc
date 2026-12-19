@@ -40,6 +40,12 @@ def make_car(mode, tune=None, alpha_long=True, radar_tracks=RadarType.FULL_RADAR
   return CarInterface(CP, CP_SP)
 
 
+# the tuning of the law (items 2-4) at its off value, as a live tune: the tuned controller then sends the copy's bytes
+TUNING_OFF = {"accel_ju_scale": 1.0, "accel_snap": 0.0, "accel_cap": [], "ant_k": 0.0, "ant_start": 0.25, "ant_jerk": 0.7,
+              "ant_hold_s": 0.0, "stop_end_a": 0.0, "stop_hi_a": 1.4, "stop_soft_v": 3.0, "stop_d_floor": 2.0, "stop_ref_shift": 0.0,
+              "stop_shift_v": 3.0}
+
+
 class TestSwitch(unittest.TestCase):
   def test_mode_of_a_param_value(self):
     for value, mode in (("0", 0), ("1", 1), ("2", 2), (0, 0), (1, 1), (2, 2), (False, 0), (True, 1), (b"1", 1), (b"2", 2), (None, 0),
@@ -107,7 +113,9 @@ IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
 class TestTunedSet(unittest.TestCase):
   def test_tuned_differs_from_the_copy_only_in_its_tuning_fields(self):
     # every field that is tuned is listed here; all others are the copy's
-    tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m", "fuse_stand_confirm"}
+    tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m", "fuse_stand_confirm",
+                    "accel_ju_scale", "accel_snap", "accel_cap", "ant_k", "ant_start", "ant_jerk", "ant_hold_s",
+                    "stop_end_a", "stop_hi_a", "stop_d_floor", "stop_ref_shift"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)
@@ -119,7 +127,8 @@ class TestTunedSet(unittest.TestCase):
     # cruise frames, targets and state as the stored copy
     data = np.load(freeze.INPUTS)
     expected = np.load(freeze.EXPECTED)
-    with mock.patch.object(freeze, "make_car", lambda: make_car("2", tune=json.dumps({"gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False}))):
+    off = json.dumps({"gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False, **TUNING_OFF})
+    with mock.patch.object(freeze, "make_car", lambda: make_car("2", tune=off)):
       for name in freeze.WINDOWS:
         out = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
         for key, arr in out.items():
@@ -337,7 +346,7 @@ class TestLiveTune(unittest.TestCase):
     data = np.load(freeze.INPUTS)
     steps = freeze.window_steps(data, "follow")
     # the tuned controller's other tuning off: it is the copy but for the tune under test
-    off = '"gap_mix": %s, "gap3_profile": "auto", "fuse_cameras": false' % json.dumps(IDENTITY)
+    off = '"gap_mix": %s, "gap3_profile": "auto", "fuse_cameras": false, %s' % (json.dumps(IDENTITY), json.dumps(TUNING_OFF)[1:-1])
     tuned_text = '{"accel_max": 0.2, %s}' % off
     outs = {}
     for mode, tune in (("1", tuned_text), ("2", tuned_text), ("2", "{%s}" % off)):
