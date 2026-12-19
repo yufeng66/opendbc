@@ -124,6 +124,16 @@ class StockAccParams:
   stop_ref_shift: float = 0.0
   stop_shift_v: float = 3.0
   stopreq_v: float = 0.85
+  # item 5, smoothness. Neither lever makes braking weaker or later than the law's own ramp (tuning.py).
+  # rel_jerk > 0 on (soft release): while the brake is on (aReqValue < 0) and the request rises, the rise rate is at most
+  # max(rel_jerk, depth / t) m/s^3, depth = the deepest request of this brake: the unit's own release limit (2.5-5 m/s^3 while the request
+  # is still negative) is cut. t = rel_time s while a target is present and the law still asks for 0.3 m/s^2 of braking or more (the brake only
+  # eases); t = 1 s otherwise (the lead is gone, or the law asks to accelerate): that release ends within 1 s. It only keeps the brake on longer.
+  # deadband > 0 on: near the set speed, a positive speed-control request below deadband m/s^2 (one 0.5 mph step is 0.07) becomes 0 when
+  # there is no target or the distance control asks for at least 0.5 m/s^2 more (never while a target is followed; a brake is never touched).
+  rel_jerk: float = 0.0
+  rel_time: float = 1.0
+  deadband: float = 0.0
 
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
@@ -166,6 +176,10 @@ TUNED_PARAMS = replace(
   stop_d_floor=3.0,
   stop_ref_shift=1.0,
   stop_shift_v=3.0,
+  # item 5, smoothness
+  rel_jerk=0.5,
+  rel_time=2.0,
+  deadband=0.0,  # built but off: its felt benefit is nil and the car approaches a slower lead slightly slower with it (0.09 was tested)
 )
 
 
@@ -280,6 +294,9 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "stop_lead_v": _float(0.3, 2.0),
   "stop_ref_shift": _float(0.0, 4.0),
   "stop_shift_v": _float(1.5, 10.0),
+  "rel_jerk": _float(0.0, 3.0),  # 0 = off
+  "rel_time": _float(1.0, 3.0),  # the easing of a brake that the law still asks for takes at least this long; never below 1 s
+  "deadband": _float(0.0, 0.15),  # 0 = off; 0.15 is about two 0.5 mph steps of the speed control (positive requests only)
   "comfort_max": _float(0.0, 1.26),
 }
 

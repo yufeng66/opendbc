@@ -295,6 +295,7 @@ class StockAccel:
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
     self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
     self.ant_active = False                   # tuning: the anticipation is the lower request
+    self.rel_peak = 0.0                       # tuning: the deepest request of the brake that is on (0 when the request is not negative)
 
   def _input_stage(self, target, d, rel):
     """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames; with INPUT_QUANTIZE cut to the
@@ -409,10 +410,15 @@ class StockAccel:
     raw, raw_np = _max(raw, raw_np, floor, False)
     raw, raw_np = _min(raw, raw_np, _interp(v, f['amax_v'], f['amax']), False)
     self.ant_active = False
+    soft_stop = False  # item 4's floor is in force: the car comes to a stop behind a standing target
     if tn is not None:
       cap = TN.accel_cap(tn, v)
       if cap < raw:
         raw, raw_np = cap, False
+      if tn.deadband > 0.0:
+        db = TN.dead_band(tn, raw, a_s, a_d, target)
+        if db != raw:
+          raw, raw_np = db, False
       raw_law = raw  # the law's own request, before the anticipation
       if target and tn.ant_k > 0.0 and len(self.vl_hist) * DT >= tn.ant_hold_s:  # the same target for ant_hold_s (at most AL_WINDOW frames)
         if self.gap_mix is None or not 1 <= gap_level <= 4:
@@ -425,6 +431,7 @@ class StockAccel:
           self.ant_active = True
       if target and tn.stop_end_a > 0.0:
         fl = TN.soft_stop_floor(tn, d, rel, v, tn.stopreq_v)
+        soft_stop = fl > -math.inf
         if raw < fl:
           raw, raw_np = fl, False
     raw, raw_np = _min(raw, raw_np, raw_max, False)  # the mode's bound (not in the reference)
@@ -441,6 +448,7 @@ class StockAccel:
     if not self.engaged_prev:
       self.areq = 0.0
       self.areq_np = False  # the unit starts its ramp from 0 at engagement
+      self.rel_peak = 0.0
     self.engaged_prev = True
 
     # stop and go
@@ -460,6 +468,8 @@ class StockAccel:
         jl = min(jl, tn.ant_jerk)
       if raw > self.areq and self.areq >= 0.0:
         ju = round(ju * tn.accel_ju_scale, 2)
+      if raw > self.areq and self.areq < 0.0 and not soft_stop:  # item 5: soft release (not in item 4's release before a stop)
+        ju = min(ju, TN.release_rate(tn, -max(self.rel_peak, -self.areq), raw, target))
     if gas:
       self.areq = 0.0
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
@@ -479,6 +489,7 @@ class StockAccel:
     if self.stopreq:
       self.areq = 0.0
       self.areq_np = False
+    self.rel_peak = max(self.rel_peak, -self.areq) if self.areq < 0.0 else 0.0
     cbl = _interp(v, f['jk_v'], f['cbl_f']) if followed else 0.0
     out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
                ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(self.stopreq))
@@ -591,4 +602,5 @@ class StockLikeLaw(AccLaw):
     m = self.model
     m.areq = 0.0
     m.areq_np = False
+    m.rel_peak = 0.0
     m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)

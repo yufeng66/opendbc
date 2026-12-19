@@ -1,5 +1,5 @@
 """
-Tuning of the control law for the tuned controller (controller 3): gradual acceleration, early gentle braking, soft stop.
+Tuning of the control law for the tuned controller (controller 3): gradual acceleration, early gentle braking, soft stop, smoothness.
 Every function returns the neutral value (inf, 0.0, the input) while its fields of StockAccParams are at their DEFAULT_PARAMS value
 (off), so the copy's path of the law is unchanged.
 """
@@ -63,3 +63,36 @@ def ref_shift(p: StockAccParams, v_lead: float) -> float:
   if p.stop_ref_shift <= 0.0 or v_lead >= p.stop_shift_v:
     return 0.0
   return p.stop_ref_shift * (1.0 - max(v_lead, 0.0) / p.stop_shift_v)
+
+
+DEADBAND_CLEAR = 0.5  # m/s^2: the dead band needs the distance control at least this far above the speed control (or no target)
+
+
+REL_EASE_RAW = -0.3  # m/s^2: the law still asks for at least this much braking: the brake only eases
+REL_TIME_FREE = 1.0  # s: a release with no braking asked for any more (raw >= 0, or no target) ends within this time (a design bound)
+
+
+def release_rate(p: StockAccParams, areq: float, raw: float, target: bool) -> float:
+  """Item 5, soft release. Upper bound on the rise rate of the request (m/s^3) while the brake is on, rounded to 0.1 like the jerk field
+  it limits. areq is minus the deepest request of this brake (so a constant rate from that depth ends the release in the time below);
+  inf = off or no brake. While a target is present and the law still asks for REL_EASE_RAW of braking or more (the brake only eases) the
+  rate is at most max(rel_jerk, depth / rel_time). Otherwise (the lead is gone, or the law asks to accelerate) it is at most
+  max(rel_jerk, depth / REL_TIME_FREE): the release of any depth ends within REL_TIME_FREE. The cap only slows the release: the brake
+  stays on at least as hard as the law's ramp holds it."""
+  if p.rel_jerk <= 0.0 or areq >= 0.0:
+    return math.inf
+  t = max(p.rel_time, REL_TIME_FREE) if target and raw < REL_EASE_RAW else REL_TIME_FREE
+  return round(max(p.rel_jerk, -areq / t), 1)
+
+
+def dead_band(p: StockAccParams, raw: float, a_speed: float, a_dist: float, target: bool) -> float:
+  """Item 5, dead band of the speed control near the set speed, on the positive side only: a request of 0 to +deadband that the speed
+  control gave (raw == a_speed) becomes 0 when there is no target, or when the distance control is at least DEADBAND_CLEAR above the
+  speed control (a far lead that asks for nothing). Never with a target that the distance control follows or nearly follows, and a
+  negative request (a brake) is never touched: braking is exactly the law's. The car is then not asked to speed up by the last half
+  mile per hour below the set speed, and the request does not flip between +0.07 and -0.08 around it."""
+  if p.deadband <= 0.0 or raw != a_speed or not 0.0 < raw < p.deadband:
+    return raw
+  if target and a_dist < a_speed + DEADBAND_CLEAR:
+    return raw
+  return 0.0
