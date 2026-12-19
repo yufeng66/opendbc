@@ -35,6 +35,11 @@ continuity of the held track. A camera-valued lead is the same object as a radar
 A standing radar track that a stream took (radar + a camera agree: two of three sensors) is no longer skipped as clutter in front of a moving
 lead (CLUTTER_SKIP_CONFIRMED = False; measured on 8.65 h: no change in the phantom requests; True restores the skip and the radard vouch).
 A nearer radar-selector target is never traded for a farther, different object.
+Fifth review (12-19): `_match` takes a standing track only at the camera lead's own lateral place (VOUCH_DY), in every configuration. The
+car stream's grown lateral tolerance applies only where the path arc explains the offset (BEND_PATH_MARGIN). From STAND_FAST_V (20 m/s) a
+STANDING candidate needs STAND_TAKE_S (0.6 s) of consecutive sightings (a flicker of a vision lead on a standing radar return, an overpass,
+does not build up the wait). The car stream's take of a standing radar return together with a car-camera object within 0.8 m (rule 3:
+radar + car camera, two of three) is kept as it is. The veto logs an observation line when it drops a near standing radar-only track.
 KNOWN LIMIT (accepted, 12-19): when the radar and the comma camera both claim a standing object (a standing clutter track in the lane and a
 comma lead matched to it), two of the three sensors agree and it is followed, whatever the car camera shows. No third condition.
   (Decided 12-19 after the third review: the reviewers' radar_clutter scenes, radard matched to a standing clutter track with a moving track
@@ -106,6 +111,10 @@ VETO_MIN_V = 3.0        # m/s, below this ego speed the stand-confirm veto is of
 VETO_HYST = 0.3         # m/s, the veto turns on above VETO_MIN_V + this and off below VETO_MIN_V - this (no flapping at the border)
 SAME_OBJ_DV = 5.0       # m/s, a camera-valued lead is the same object as a radar target only within this speed difference
 CLUTTER_SKIP_CONFIRMED = False  # True: a standing radar track nearer than a moving lead is skipped as clutter even when a camera confirmed it
+STAND_FAST_V = 20.0     # m/s, from this ego speed a standing candidate needs STAND_TAKE_S of consecutive sightings (a flicker of a vision lead on
+#                         a standing radar return is no obstacle: overpass, sign gantry)
+STAND_TAKE_S = 0.6
+BEND_PATH_MARGIN = 1.0  # m, the car stream's lateral tolerance grows only for a track within W_OUT + W_D_OUT * d + this of the path
 VOUCH_DY = 1.0          # m, radard's matched lead vouches for a standing radar track only within this lateral distance
 CONFIRM_MIN_S = 0.1     # s, a camera must confirm a standing radar track this long before it counts
 STAND_HARD_V = (3.0, 0.06)  # a camera's speed must be within max(a, b * d) of a standing radar track's speed to confirm it
@@ -119,6 +128,8 @@ CAMS_DV = (4.0, 0.08)   # two cameras are the same object when their speeds are 
 CAMS_V_PICK = 3.0       # m/s, the car camera closing faster than the comma camera by more than this: its speed is the one used
 SAME_DV = 6.0           # m/s, a candidate of another object (track or the camera's own values) is the same object within this speed
 HOLD_WIDEN = 1.6        # a source keeps its last radar track within this multiple of the match window
+OBS_VETO_D = 40.0       # m, the observation log of the veto: a standing track nearer than this ...
+OBS_VETO_Q = 80         # ... with at least this quality
 LOG_EVERY_S = 1.0       # s, at most one log line of a fused take per this time
 # matching a camera lead to a radar track: distance tolerance max(abs, rel * d), lateral tolerance, speed scale of the score
 COMMA_RADAR_DD = (3.0, 0.06)     # the lead is radard's radar track already (radar True)
@@ -188,6 +199,7 @@ class _Stream:
     self.sm: tuple[float, float] | None = None  # smoothed (d, v) of a camera-only lead
     self.trk_id: int | None = None   # the radar track the source matched in the last cycle
     self.trk_v: float | None = None  # its speed in that cycle (the held track must not jump)
+    self.standing = False  # the candidate being built up stands (at speed: a longer wait, and no gap tolerance before the take)
 
   def absent(self, dt: float) -> None:
     self.gap += dt
@@ -216,6 +228,8 @@ class FusedTargetSelector(TargetSelector):
     self._lead_vals: tuple | None = None
     self._lead_changed_t = 0.0
     self._log_t = -1e9
+    self._veto_log_t = -1e9
+    self._veto_ep: int | None = None  # the track of the veto episode that was logged
     self._log_key: tuple | None = None
     self.base_stands = False
     if self.floor_sel is not None:
@@ -278,6 +292,8 @@ class FusedTargetSelector(TargetSelector):
         continue  # an oncoming track is no lead (another object), also the held one, every cycle
       if self._stands(trk, ego) and (not cam_stands or abs(trk.v_rel - v) >= max(STAND_HARD_V[0], STAND_HARD_V[1] * d)):
         continue  # a standing track only for a camera lead that stands too, at the track's own speed
+      if self._stands(trk, ego) and e_y >= VOUCH_DY:
+        continue  # ... and at the camera lead's own lateral place (a parked car at the lane edge is not the clutter in the lane)
       if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel:
         continue
       s = e_d / dd + e_y / MATCH_DY + 0.5 * min(abs(trk.v_rel - v), 20.0) / MATCH_DV - (100.0 if w > 1.0 else 0.0)
@@ -382,7 +398,9 @@ class FusedTargetSelector(TargetSelector):
       for tk in tracks:
         held = tk.track_id == hold and (hold_v is None or abs(tk.v_rel - hold_v) < HOLD_DV)
         w = 1.5 if held else 1.0
-        if abs(tk.y_rel - o.y_rel) >= self._car_dy(tk.d_rel, tk.y_rel) * w or not self._track_ok(tk, ego, curv):
+        # the tolerance grows with the lateral offset only for a bend that the path arc explains (the track is near the path)
+        y_grow = tk.y_rel if self._path_off(tk, curv) < self.p['W_OUT'] + self.p['W_D_OUT'] * tk.d_rel + BEND_PATH_MARGIN else 0.0
+        if abs(tk.y_rel - o.y_rel) >= self._car_dy(tk.d_rel, y_grow) * w or not self._track_ok(tk, ego, curv):
           continue
         if ego.v_ego + tk.v_rel < ONCOMING_V:
           continue  # oncoming
@@ -501,6 +519,8 @@ class FusedTargetSelector(TargetSelector):
     elif cand is not None:
       stream.keep_s = 0.0  # a camera confirmation again: the keep time starts over
     if cand is None:
+      if stream.standing and not stream.taken:
+        stream.reset()  # a standing candidate at speed needs consecutive sightings: a flicker does not build up the wait
       stream.absent(dt)
       if stream.taken and stream.last is not None and stream.gap <= FUSE_GAP_S:
         lt = stream.last  # held through a short gap, moved by its own speed
@@ -518,6 +538,8 @@ class FusedTargetSelector(TargetSelector):
         stream.taken = False
       stream.t += min(dt, MAX_COUNT_DT)
       stream.gap = 0.0
+    stream.standing = (ego.v_ego >= STAND_FAST_V and cand.v is not None and abs(ego.v_ego + cand.v) < STAND_V
+                       and (cand.source != TargetSource.RADAR or any(k.track_id == cand.track_id and self._stands(k, ego) for k in tracks)))
     stream.trk_id = cand.track_id if cand.source == TargetSource.RADAR else None
     stream.trk_v = cand.v if cand.source == TargetSource.RADAR else None
     d, v = cand.d, cand.v
@@ -532,7 +554,7 @@ class FusedTargetSelector(TargetSelector):
       d, v = sd, sv
     else:
       stream.sm = None
-    if stream.t < p.fuse_take_s - 1e-6:
+    if stream.t < (max(p.fuse_take_s, STAND_TAKE_S) if stream.standing else p.fuse_take_s) - 1e-6:
       stream.last = None
       return None
     stream.taken = True
@@ -649,6 +671,7 @@ class FusedTargetSelector(TargetSelector):
     self.veto_on = ego.v_ego >= VETO_MIN_V + VETO_HYST or (self.veto_on and ego.v_ego >= VETO_MIN_V - VETO_HYST)
     if self.params.fuse_stand_confirm and base.present and self.veto_on:
       vetoed = self._unconfirmed_standing(base, t, tracks, lead, cams, ego)
+    self._observe_veto(t, base, vetoed, tracks, ego)
     if self.params.fuse_stand_confirm and self.floor_sel is not None:
       # the floor runs at every speed (warm: no empty cycle at the border), and is used only while the veto drops the target
       floor = self._floor_target(t, radar, cam_objects, ego, cruise, tracks, lead, cams, base.track_id if vetoed else None)
@@ -684,6 +707,22 @@ class FusedTargetSelector(TargetSelector):
                      comma_taken=comma_t is not None, car_taken=car_t is not None, base=base.present, vetoed=vetoed, base_stands=self.base_stands)
     self._log_take(t, pick_name, pick)
     return pick
+
+  def _observe_veto(self, t: float, base: Target, vetoed: bool, tracks, ego: Ego) -> None:
+    """an observation log, no control change: the veto drops a radar-only standing track that looks like a stopped car in the lane (near,
+    closing, good quality, ego lane). Once per episode of the veto on that track, at most one line per LOG_EVERY_S. It is the case that the
+    veto exists for, and also the case in which a real stopped car with no camera sighting would be dropped: the drives show how often."""
+    if not vetoed:
+      self._veto_ep = None
+      return
+    trk = next((k for k in tracks if k.track_id == base.track_id), None)
+    if (trk is None or self._veto_ep == trk.track_id or t - self._veto_log_t < LOG_EVERY_S or trk.d_rel >= OBS_VETO_D or trk.v_rel >= -0.5
+            or ego.v_ego <= VETO_MIN_V + VETO_HYST or trk.track_quality < OBS_VETO_Q or trk.lane_flag != LANE_FLAG_EGO):
+      return
+    self._veto_ep = trk.track_id
+    self._veto_log_t = t
+    carlog.info({"event": "stock-like cruise veto dropped a standing track", "d_rel": round(trk.d_rel, 1), "v_rel": round(trk.v_rel, 1),
+                 "v_ego": round(ego.v_ego, 1), "radar_track": trk.track_id, "quality": trk.track_quality})
 
   def _log_take(self, t: float, name: str, tgt: Target) -> None:
     """one log line when a fused target is taken (or changes to another object), at most one a second"""

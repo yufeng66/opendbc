@@ -46,7 +46,7 @@ class Run:
     self.sel = FusedTargetSelector(params) if fused else StockTargetSelector()
     self.k = 0
 
-  def step(self, tracks=(), cams=(), ld=None, v=25.0, skip_ms=0):
+  def step(self, tracks=(), cams=(), ld=None, v=25.0, skip_ms=0, yaw_deg=0.0):
     self.k += 1
     self.skipped = getattr(self, "skipped", 0) + skip_ms  # a stall of the car process: the clock jumps
     t_nanos = T0 + self.k * 50 * MS + self.skipped * MS
@@ -55,7 +55,7 @@ class Run:
       if ld is not None and ld.present:
         self.sel.comma_lead = dataclasses.replace(ld, d_rel=ld.d_rel + 1e-3 * self.k)
     return self.sel.update(t_nanos * 1e-9, RadarFrame(t_nanos=t_nanos, tracks=tuple(tracks)), CamFrame(objects=tuple(cams)),
-                           Ego(v_ego=v), Cruise())
+                           Ego(v_ego=v, yaw_rate_deg=yaw_deg), Cruise())
 
   def run(self, n, **kw):
     return [self.step(**kw) for _ in range(n)]
@@ -247,7 +247,7 @@ class TestStandingAndCarCamera(unittest.TestCase):
   def test_a_stopped_car_in_the_lane_is_taken_above_the_radar_selectors_speed_limit(self):
     # ego 25 m/s, the track stands (v_rel = -25) and the radar classes it stationary, in the ego lane with good quality
     stopped = rtrack(3, 100.0, y=0.3, v=-25.0, motion=1, lane=2, q=90)
-    out = Run().run(10, tracks=[stopped], ld=lead(100.0, v=-22.0))
+    out = Run().run(16, tracks=[stopped], ld=lead(100.0, v=-22.0))  # a standing take at speed waits 0.6 s
     self.assertTrue(out[-1].present)
     self.assertEqual((out[-1].track_id, out[-1].v_rel), (3, -25.0))
     self.assertFalse(any(t.present for t in Run(fused=False).run(10, tracks=[stopped])))
@@ -295,11 +295,13 @@ class TestStandingAndCarCamera(unittest.TestCase):
   def test_the_car_cameras_slope_reads_short_far_away_and_still_agrees(self):
     # ego 38 m/s, a slow truck at 120 m closing at 36 m/s; the car camera reads 30 % short there (its slope 10.8 m/s slow): the window
     # of the speed check is widened by that bias beyond 70 m
-    r, out, d = Run(), [], 120.0
-    for _ in range(12):
-      out.append(r.step(ld=lead(d, v=-36.0), cams=[cam_obj(0.70 * d)], v=38.0))
+    r, d = Run(), 120.0
+    waited = []
+    for _ in range(26):
+      r.step(ld=lead(d, v=-36.0), cams=[cam_obj(0.70 * d)], v=38.0)
+      waited.append(r.sel.comma.t)  # the build-up of the stream (it stands: it needs 0.6 s of consecutive sightings, after the 0.25 s of slope)
       d -= 1.8
-    self.assertTrue(any(t.present for t in out))
+    self.assertGreaterEqual(max(waited), 0.45)  # the two cameras agree through the whole window that the bias widens
 
   def test_one_camera_alone_is_never_followed(self):
     # whatever its speed, distance and the ego speed: the comma camera alone, the car camera alone (both statuses)
@@ -768,12 +770,72 @@ class TestFourthReview(unittest.TestCase):
       sel.car.keep_s = 0.6  # past the hold of a confirmation flicker
       self.assertEqual(sel._keep_candidate(sel.car, [stand], Ego(v_ego=3.1), 0.0) is not None, expect, on)
 
+  def test_a_standing_track_beside_the_camera_lead_is_not_matched_in_the_default_configuration(self):
+    # the f3 geometry without any patch: a parked car at the lane edge (y 1.9, radard's lead) and a standing clutter track C in the lane, 1.8 m
+    # to the side and inside the distance window; the moving lead M beyond. The place gate of `_match` (not the vouch) keeps C out.
+    C = rtrack(3, 71.5, y=0.1, v=-28.0, motion=1, lane=2, q=90)
+    A = rtrack(5, 70.0, y=2.6, v=-28.0, motion=1, lane=0, q=90)
+    M = rtrack(4, 100.0, y=0.2, v=-8.0, motion=2, lane=2, q=90)
+    for radar in (True, False):
+      r = Run()
+      out = r.run(60, tracks=[C, A, M], ld=lead(70.0, v=-27.5, y=1.9, radar=radar), v=28.0)
+      self.assertEqual(out[-1].track_id, 4, radar)
+      self.assertFalse(any(o.present and o.track_id == 3 for o in out), radar)
+    # at its own place the standing track is matched (after the wait of a standing take at speed)
+    out = Run().run(60, tracks=[C, M], ld=lead(71.0, v=-27.5, y=0.3, radar=True), v=28.0)
+    self.assertEqual(out[-1].track_id, 3)
+
+  def test_a_standing_take_at_speed_needs_consecutive_sightings_and_waits_longer(self):
+    # an overpass-like standing radar return in the lane at 100 m; the vision lead sees an object at its place
+    stand = rtrack(657, 100.0, y=0.1, v=-28.0, motion=1, lane=2, q=90)
+    ld = lead(95.0, v=-28.0, y=0.05)
+    out = Run().run(40, tracks=[stand], ld=ld, v=28.0)
+    self.assertFalse(any(o.present for o in out[:11]))  # not after 0.3 s ...
+    self.assertTrue(out[-1].present and out[-1].track_id == 657)  # ... but after 0.6 s of consecutive sightings
+    for on, period in ((2, 3), (3, 4), (1, 2), (5, 6)):  # a flicker never builds up the wait
+      r, out = Run(), []
+      for k in range(40):
+        out.append(r.step(tracks=[stand], ld=ld if k % period < on else None, v=28.0))
+      self.assertFalse(any(o.present for o in out), (on, period))
+    # below 20 m/s, and for a track that moves, the wait stays at fuse_take_s
+    out = Run().run(12, tracks=[rtrack(3, 60.0, y=0.1, v=-15.0, motion=1, lane=2, q=90)], ld=lead(58.0, v=-15.0, y=0.05), v=15.0)
+    self.assertTrue(out[-1].present)
+    out = Run().run(12, tracks=[rtrack(3, 100.0, y=0.1, v=-10.0, motion=2, lane=2, q=90)], ld=lead(98.0, v=-10.0, y=0.05), v=25.0)
+    self.assertTrue(out[-1].present)
+    # a taken standing lead is held through a flicker as before
+    r = Run()
+    r.run(40, tracks=[stand], ld=ld, v=28.0)
+    out = [r.step(tracks=[stand], ld=ld if k % 3 else None, v=28.0) for k in range(12)]
+    self.assertTrue(all(o.present for o in out))
+
+  def test_the_observation_log_of_the_veto_does_not_change_the_output(self):
+    # a standing radar-only track at 30 m, closing, quality 90, in the ego lane; a car camera object that is not in the lane (0x23)
+    S = rtrack(3, 30.0, y=0.2, v=-10.0, motion=1, lane=2, q=90)
+    cams = [cam_obj(30.0, y=0.2, v=-10.0, status=0x23)]
+    with self.assertLogs("carlog", "INFO") as cm:
+      out = Run().run(60, tracks=[S], cams=cams, v=10.0)
+    lines = [x.msg for x in cm.records if isinstance(x.msg, dict) and x.msg.get("event") == "stock-like cruise veto dropped a standing track"]
+    self.assertEqual(len(lines), 1)  # once per episode
+    self.assertEqual((lines[0]["radar_track"], lines[0]["quality"]), (3, 90))
+    with mock.patch.object(FusedTargetSelector, "_observe_veto"):
+      ref = Run().run(60, tracks=[S], cams=cams, v=10.0)
+    self.assertEqual(out, ref)
+    # no line: low quality, far, or not closing
+    for trk in (rtrack(3, 30.0, y=0.2, v=-10.0, motion=1, lane=2, q=70), rtrack(3, 45.0, y=0.2, v=-10.0, motion=1, lane=2, q=90),
+                rtrack(3, 30.0, y=0.2, v=-10.0, motion=1, lane=1, q=90)):
+      with self.assertNoLogs("carlog", "INFO"):
+        Run().run(60, tracks=[trk], cams=cams, v=10.0)
+
   def test_the_car_stream_accepts_a_lead_in_a_bend_far_off_the_centre_line(self):
     # radar lane flag 0 (the radar selector does not take it), the car camera's lane puts the object nearer the centre
-    for d, y, dy, expect in ((30.0, 3.0, 1.1, True), (20.0, 3.5, 1.2, True), (50.0, 3.5, 1.3, True), (30.0, 1.0, 1.1, False), (30.0, 3.0, 1.9, False)):
-      with self.subTest(d=d, y=y, dy=dy):
+    # the tolerance grows only where the path arc (the yaw rate) explains the offset; no bend (yaw 0) and the offset is not explained
+    d_arc = StockTargetSelector().p['D_ARC']
+    for d, y, dy, bend, expect in ((30.0, 3.0, 1.1, True, True), (20.0, 3.5, 1.2, True, True), (50.0, 3.5, 1.3, True, True), (30.0, 1.0, 1.1, True, False),
+                                   (30.0, 3.0, 1.9, True, False), (30.0, 3.0, 1.1, False, False), (50.0, 8.0, 1.3, False, False)):
+      with self.subTest(d=d, y=y, dy=dy, bend=bend):
         trk = rtrack(7, d, y=y, v=-5.0, motion=2, lane=0, q=60)
-        out = Run().run(40, tracks=[trk], cams=[cam_obj(d * 0.98, y=y - dy, v=-5.0)], v=15.0)
+        yaw = math.degrees(2.0 * y / min(d, d_arc) ** 2 * 15.0) if bend else 0.0  # curvature of the arc through (d, y), at 15 m/s
+        out = Run().run(40, tracks=[trk], cams=[cam_obj(d * 0.98, y=y - dy, v=-5.0)], v=15.0, yaw_deg=yaw)
         self.assertEqual(out[-1].present and out[-1].track_id == 7, expect)
 
   def test_radard_vouches_only_for_a_track_at_its_own_lateral_place(self):
