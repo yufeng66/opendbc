@@ -1400,6 +1400,48 @@ class TestSeventhReview(unittest.TestCase):
     self.assertFalse(r.sel.pending)
 
 
+class TestATakenLeadStaysTaken(unittest.TestCase):
+  """The wait is a rule of the take. It was applied again in every cycle: a standing lead that all three sensors took after 0.3 s was
+  dropped again, for up to 0.3 s, when one camera let go of it before 0.6 s (the wait of two sensors)."""
+
+  @staticmethod
+  def scene(car_cycles, comma_cycles, n=16, v=25.0):
+    r, out = Run(), []
+    for k in range(n):  # a standing car in the lane, first seen at 110 m, the ego car at 25 m/s
+      d = 110.0 - v * 0.05 * k
+      out.append(r.step(tracks=[rtrack(7, d, v=-v, motion=1)], cams=[cam_obj(d)] if k in car_cycles else [],
+                        ld=lead(d, v=-v) if k in comma_cycles else None, v=v).present)
+    return out
+
+  def test_three_sensors_take_after_the_short_wait_and_two_after_the_long_one(self):
+    every = range(20)
+    self.assertEqual(self.scene(every, every, n=20).index(True), 5)  # the 6th cycle: 0.3 s
+    self.assertEqual(self.scene((), every, n=20).index(True), 11)  # radar + comma camera, the 12th cycle: 0.6 s
+    # radar + car camera: 0.6 s after the car camera's distance has the 0.25 s of history that its speed is read from
+    self.assertEqual(self.scene(every, (), n=20).index(True), 16)
+
+  def test_a_camera_that_lets_go_after_the_take_does_not_drop_the_lead(self):
+    every = range(16)
+    for name, car, comma in (("the car camera for good", range(7), every), ("the car camera for one cycle", [k for k in every if k != 7], every),
+                             ("the comma camera for good", every, range(7)), ("the car camera at the take", range(6), every)):
+      with self.subTest(name):
+        out = self.scene(car, comma)
+        self.assertEqual(out.index(True), 5)
+        self.assertTrue(all(out[5:]), out)
+
+  def test_a_standing_lead_that_both_cameras_let_go_is_still_dropped(self):
+    out = self.scene(range(7), range(7), n=30)
+    self.assertTrue(all(out[5:18]), out)  # held for the confirmation hold and the short gap
+    self.assertFalse(any(out[19:]), out)  # a standing track is followed only while a camera confirms it
+
+  def test_another_object_waits_again(self):
+    r = Run()
+    self.assertTrue(r.run(8, tracks=[rtrack(7, 110.0, v=-25.0, motion=1)], cams=[cam_obj(110.0)], ld=lead(110.0, v=-25.0), v=25.0)[-1].present)
+    out = r.run(8, tracks=[rtrack(9, 60.0, v=-25.0, motion=1)], cams=[cam_obj(60.0)], ld=lead(60.0, v=-25.0), v=25.0)
+    self.assertFalse(any(o.present for o in out[:5]), [o.present for o in out])
+    self.assertTrue(out[-1].present and out[-1].track_id == 9)
+
+
 class TestParams(unittest.TestCase):
   def test_the_copy_has_the_fusion_off_and_the_tuned_set_has_it_on(self):
     self.assertFalse(DEFAULT_PARAMS.fuse_cameras)

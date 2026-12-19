@@ -621,7 +621,9 @@ class FusedTargetSelector(TargetSelector):
     wait = p.fuse_take_s
     if stream.standing:
       wait = max(wait, STAND_TAKE3_S if cand.sensors >= 3 else STAND_TAKE_S)
-    if stream.t < wait - 1e-6:
+    # the wait is a rule of the take. A taken lead stays taken while it is the same object (_continues above): the wait can grow after the
+    # take (a standing lead that three sensors took after STAND_TAKE3_S and one camera then lets go of; a lead that slows to a stand)
+    if not stream.taken and stream.t < wait - 1e-6:
       stream.last = None
       return None
     stream.taken = True

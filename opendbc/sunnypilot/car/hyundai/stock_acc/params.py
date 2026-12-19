@@ -142,8 +142,9 @@ class StockAccParams:
   deadband: float = 0.0
   # item 6, the network's own command (CC.actuators.accel, openpilot's planner): net_mode 0 off, 1 brake-side gate, 2 plain minimum.
   # Mode 1: the planner's request is one more upper bound on aReqRaw (before the law's ramp, so the hand-over keeps the ramp's jerk limits)
-  # while the gate is on. The gate turns on when the request is below net_on_a and no lead is in view (net_lead_gate: the comma camera's
-  # leadOne or leadTwo, or the target of this controller; False = no lead condition), and turns off above net_off_a (net_off_a >= net_on_a
+  # while the gate is on. The gate turns on when the request is below net_on_a and no lead is in view (net_lead_gate: the target of this
+  # controller, or a camera lead that its fused selector is building up; the comma camera's raw leadOne / leadTwo status counts only
+  # without the fused selector or after it failed; False = no lead condition), and turns off above net_off_a (net_off_a >= net_on_a
   # + 0.05). Once on it is latched: a lead that appears after the brake began does not end it. Only the brake side acts: the planner's
   # request is a bound while it is the gate's, never a floor, so the controller is never weaker than without it. This keeps what only the
   # network does (a slow-down for a curve, a red light, a stop sign). Mode 2: the bound is always the planner's request (the literal minimum).
