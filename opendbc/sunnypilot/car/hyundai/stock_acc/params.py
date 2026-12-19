@@ -68,7 +68,9 @@ class StockAccParams:
   gap_mix: tuple[tuple[float, ...], ...] = IDENTITY_GAP_MIX
 
   # camera fusion (fusion.py): the target also follows a lead that the comma camera (CarControlSP.leadOne) or the car camera's in-lane
-  # object shows. Off = the radar selector alone (the copy). fuse_car_camera: the car camera's object counts as a source;
+  # object shows. Off = the radar selector alone (the copy). Rule (12-19): a lead is followed only when two of the three sensors (radar,
+  # comma camera, car camera) agree on it; a moving radar track in the path is followed on the radar alone.
+  # fuse_car_camera: the car camera's object counts as a sensor;
   # fuse_take_s: how long a camera lead must be there before it is taken (s); fuse_far_take_m: how far a fused lead may be taken (the radar
   # selector's own reach stays 120 m); beyond 120 m a lead needs a radar track and fuse_far_sensors sensors in agreement (2 or 3).
   fuse_cameras: bool = False
