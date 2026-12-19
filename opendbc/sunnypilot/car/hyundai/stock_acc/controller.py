@@ -320,6 +320,7 @@ class StockLikeAcc:
     fused part of the selector (the copy's selector, or the fusion failed): the comma camera's own leadOne / leadTwo status, as before"""
     if self.target.present:
       return True
+    # (while the radar is stale the selector is not called: `pending` keeps its last value, and the target above is none)
     sel = self.selector
     pending = getattr(sel, 'pending', None)
     if pending is None or getattr(sel, 'failed', False):

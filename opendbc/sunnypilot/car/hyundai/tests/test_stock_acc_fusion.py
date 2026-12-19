@@ -1333,11 +1333,11 @@ class TestSeventhReview(unittest.TestCase):
 
   def bend_scene(self, prob=0.9, radar=True, y=-14.7, d=70.0, v_rel=-10.0, motion=2, **params):
     trk = rtrack(10051, d, y=y, v=v_rel, motion=motion, lane=0, q=80)
-    r = Run(dataclasses.replace(TUNED_PARAMS, **params))
+    r = Run(dataclasses.replace(TUNED_PARAMS, **{"bend_lead": True, **params}))  # (bend_lead is off in TUNED: the tests switch it on)
     return r.run(30, tracks=[trk], ld=lead(d, v=v_rel, y=y, prob=prob, radar=radar), v=24.0)
 
   def test_a_sure_radar_lead_on_a_moving_track_in_a_bend_is_taken_off_the_straight_path(self):
-    self.assertTrue(TUNED_PARAMS.bend_lead and not DEFAULT_PARAMS.bend_lead)
+    self.assertFalse(TUNED_PARAMS.bend_lead or DEFAULT_PARAMS.bend_lead)  # eighth review: off in both, a live tune switches it on
     out = self.bend_scene()
     self.assertTrue(out[-1].present and out[-1].track_id == 10051)
     k = next(i for i, o in enumerate(out) if o.present)
@@ -1351,6 +1351,33 @@ class TestSeventhReview(unittest.TestCase):
     # the limit is 1 m + d^2 / 300: at 60 m, 13 m
     self.assertTrue(self.bend_scene(y=-12.9, d=60.0)[-1].present)
     self.assertFalse(self.bend_scene(y=-13.5, d=60.0)[-1].present)
+
+  def test_bend_lead_exempts_only_the_leads_own_track(self):
+    # the 000001e8 pattern: the held track 676 (next lane, y -4.4, 69 m) is not the lead any more; radard's lead is the track 1037 (80 m,
+    # y -3.9, closing at the same speed) and 676 lies 0.5 m beside it and nearer. bend_lead on: only 1037 may leave the straight window.
+    adj = rtrack(676, 69.0, y=-4.4, v=-7.0, motion=2, lane=0, q=80)
+    own = rtrack(1037, 80.0, y=-3.9, v=-7.2, motion=2, lane=0, q=80)
+    r = Run(dataclasses.replace(TUNED_PARAMS, bend_lead=True))
+    out = r.run(20, tracks=[adj], ld=lead(69.0, v=-7.0, y=-4.4, prob=0.9, radar=True), v=24.0)  # first the adjacent track is the lead (held)
+    self.assertTrue(out[-1].present and out[-1].track_id == 676)
+    out = r.run(20, tracks=[adj, own], ld=lead(80.0, v=-7.2, y=-3.9, prob=0.9, radar=True), v=24.0)
+    self.assertTrue(out[-1].present and out[-1].track_id == 1037)
+    self.assertFalse(any(o.present and o.track_id == 676 for o in out[4:]))
+    # a nearer off-path track beside the lead's own off-path track is not taken in its place either
+    own2 = rtrack(10051, 70.0, y=-14.7, v=-10.0, motion=2, lane=0, q=80)
+    near = rtrack(676, 66.0, y=-12.0, v=-10.0, motion=2, lane=0, q=80)
+    out = Run(dataclasses.replace(TUNED_PARAMS, bend_lead=True)).run(30, tracks=[near, own2], ld=lead(70.0, v=-10.0, y=-14.7, prob=0.9, radar=True), v=24.0)
+    self.assertTrue(out[-1].present and out[-1].track_id == 10051)
+
+  def test_without_bend_lead_a_radar_lead_in_another_lane_of_a_straight_road_is_refused(self):
+    # the s12_adj pattern (yaw 0): radard's lead is a car in the next lane, 2.5 ... 7 m off the centre line
+    for y in (-2.5, -3.5, -7.0):
+      for d in (40.0, 80.0):
+        with self.subTest(y=y, d=d):
+          trk = rtrack(8, d, y=y, v=-5.0, motion=2, lane=0, q=90)
+          out = Run().run(40, tracks=[trk], ld=lead(d, v=-5.0, y=y, prob=0.9, radar=True), v=30.0)
+          self.assertFalse(any(o.present for o in out))
+    self.assertFalse(TUNED_PARAMS.bend_lead)
 
   def test_a_bend_lead_without_a_radar_track_is_no_candidate(self):
     # a sure radar lead far off the straight path whose track is not in the list (or not a match): the camera values never make a target
@@ -1381,8 +1408,8 @@ class TestParams(unittest.TestCase):
     self.assertTrue(TUNED_PARAMS.fuse_cameras and TUNED_PARAMS.fuse_car_camera)
     self.assertEqual((TUNED_PARAMS.fuse_take_s, TUNED_PARAMS.fuse_far_take_m, TUNED_PARAMS.fuse_far_sensors), (0.3, 200.0, 2))
     self.assertEqual((TUNED_PARAMS.fuse_keep_s, TUNED_PARAMS.fuse_stand_confirm), (1.5, True))
-    self.assertEqual((TUNED_PARAMS.bend_lead, DEFAULT_PARAMS.bend_lead), (True, False))
-    self.assertFalse(apply_live_tune(TUNED_PARAMS, '{"bend_lead": false}').bend_lead)
+    self.assertEqual((TUNED_PARAMS.bend_lead, DEFAULT_PARAMS.bend_lead), (False, False))
+    self.assertTrue(apply_live_tune(TUNED_PARAMS, '{"bend_lead": true}').bend_lead)
     self.assertEqual((DEFAULT_PARAMS.fuse_keep_s, DEFAULT_PARAMS.fuse_stand_confirm), (1.5, False))  # the copy never reads them
 
   def test_live_tune_of_the_fusion(self):

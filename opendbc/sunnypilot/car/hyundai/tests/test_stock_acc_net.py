@@ -218,6 +218,15 @@ class TestGate(unittest.TestCase):
           self.assertFalse(r.on)
           self.assertEqual(r.acc.net_bound, math.inf)
 
+  def test_pending_keeps_its_last_value_while_the_radar_is_stale(self):
+    # the selector is not called while the radar is stale: a candidate that was being built up still keeps the gate off, none leaves it free
+    for pending, on in ((True, False), (False, True)):
+      r = Rig(NET_GATE)
+      r.acc.inputs.radar_frame = RadarFrame(t_nanos=1, age_s=1.0, cycles=1, frames_age_s=1.0)
+      r.run(5, accel=-1.0, lead1=pending)
+      self.assertTrue(r.acc.radar_stale)
+      self.assertEqual(r.on, on, pending)
+
   def test_a_failed_fused_selector_falls_back_to_the_raw_comma_status(self):
     r = Rig(NET_GATE)
     r.acc.selector.failed = True

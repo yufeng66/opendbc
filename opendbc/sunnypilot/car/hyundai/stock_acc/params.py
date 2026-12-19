@@ -92,7 +92,7 @@ class StockAccParams:
   fuse_keep_s: float = 1.5
   fuse_stand_confirm: bool = False
   # bend_lead: a lead on a moving radar track that radard matched (radar = True, model probability 0.7 or more) is followed also where a bend
-  # puts it off the straight path (fusion.py BEND_LEAD_*); off = the straight window and the lateral limit of the copy
+  # puts it off the straight path (fusion.py BEND_LEAD_*); off = the straight window and the lateral limit of the copy. Off in TUNED too.
   bend_lead: bool = False
 
   # --- tuning of the law (tuning.py); every field's DEFAULT_PARAMS value is off
@@ -178,7 +178,7 @@ TUNED_PARAMS = replace(
   fuse_far_take_m=200.0,
   fuse_keep_s=1.5,
   fuse_stand_confirm=True,
-  bend_lead=True,
+  # bend_lead stays off (eighth review: no bend direction); a live tune {"bend_lead": true} tries it
   # item 2, gradual acceleration: lower positive jerk, an S-curve start, a cap on the request that falls with speed
   accel_ju_scale=0.75,
   accel_snap=1.2,

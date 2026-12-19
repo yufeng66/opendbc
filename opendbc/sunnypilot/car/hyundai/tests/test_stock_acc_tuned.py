@@ -116,7 +116,7 @@ IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
 class TestTunedSet(unittest.TestCase):
   def test_tuned_differs_from_the_copy_only_in_its_tuning_fields(self):
     # every field that is tuned is listed here; all others are the copy's
-    tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m", "fuse_stand_confirm", "bend_lead",
+    tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m", "fuse_stand_confirm",
                     "accel_ju_scale", "accel_snap", "accel_cap", "ant_k", "ant_start", "ant_jerk", "ant_hold_s",
                     "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time", "net_mode", "net_stop_hold"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)

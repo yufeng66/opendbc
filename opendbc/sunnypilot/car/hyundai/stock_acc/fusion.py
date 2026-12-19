@@ -53,7 +53,10 @@ candidate at speed (STAND_TAKE_S, 0.6 s) bridges one missing cycle after STAND_M
 still resets it), keeps down to STAND_FAST_V - STAND_FAST_HYST (no cliff at 20 m/s) and is STAND_TAKE3_S (0.3 s) where radar, comma camera and car
 camera all show the object. BEND_PATH_MARGIN is 2.0 m (the yaw rate lags a bend entry). bend_lead (StockAccParams): a lead on a MOVING radar
 track that radard matched (radar = True, modelProb 0.7 or more) may stand off the straight path by 1 m + d^2 / (2 * 150 m): the straight window
-and FUSE_MAX_Y do not apply to that pair. `pending` tells the controller that a candidate is being built up (item 6's gate).
+and FUSE_MAX_Y do not apply to that pair, and only to the lead's OWN track (within 0.5 m laterally, max(1.5 m, 3 % of d) in distance and 1.5 m/s
+in speed of the lead). bend_lead is OFF in TUNED (eighth review: it has no bend direction, so on a straight road it takes a radar lead in another lane;
+it brings nothing at 000001e7 t 1882 once item 6 acts); it stays in TUNABLE for a live trial. `pending` tells the controller that a candidate is
+being built up (item 6's gate); the selector is not called while the radar is stale, so it keeps its last value then.
 
 Rules (parameters in StockAccParams, constants below):
   - Persistence: a lead is taken after fuse_take_s of continuous presence (the radar selector's own wait times T_IN / T_OUT do
@@ -337,8 +340,9 @@ class FusedTargetSelector(TargetSelector):
           continue  # a standing track only for a camera lead that stands too, at the track's own speed
         stands.append((s, trk, w))
         continue
-      if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel and not self._bend_lead(lead, trk.d_rel, trk.y_rel):
-        continue
+      if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel and not (
+          self._bend_lead(lead, trk.d_rel, trk.y_rel) and e_y < 0.5 and e_d < max(1.5, 0.03 * d) and abs(trk.v_rel - v) < 1.5):
+        continue  # (bend_lead: only the lead's own track is exempt from the straight window, not a nearer one beside it)
       if best_s is None or s < best_s:
         best, best_s = trk, s
     # the standing tracks, the best fit first. One that lies outside the ego lane (the radar's flag, the path) is the object: the lead is
