@@ -176,10 +176,10 @@ TUNED_PARAMS = replace(
   stop_end_a=0.30,
   stop_hi_a=1.8,
   stop_soft_v=3.0,
-  stop_d_floor=3.5,
-  stop_lag_s=0.5,
+  stop_d_floor=3.0,
+  stop_lag_s=0.65,
   stop_plan=1.8,
-  stop_ref_shift=3.0,
+  stop_ref_shift=1.0,
   stop_shift_v=3.0,
   # item 5, smoothness
   rel_jerk=0.5,

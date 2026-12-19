@@ -117,7 +117,7 @@ class TestTunedSet(unittest.TestCase):
     # every field that is tuned is listed here; all others are the copy's
     tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m", "fuse_stand_confirm",
                     "accel_ju_scale", "accel_snap", "accel_cap", "ant_k", "ant_start", "ant_jerk", "ant_hold_s",
-                    "stop_end_a", "stop_hi_a", "stop_d_floor", "stop_plan", "stop_ref_shift", "rel_jerk", "rel_time"}
+                    "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)
