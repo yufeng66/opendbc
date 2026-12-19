@@ -137,6 +137,20 @@ class StockAccParams:
   rel_jerk: float = 0.0
   rel_time: float = 1.0
   deadband: float = 0.0
+  # item 6, the network's own command (CC.actuators.accel, openpilot's planner): net_mode 0 off, 1 brake-side gate, 2 plain minimum.
+  # Mode 1: the planner's request is one more upper bound on aReqRaw (before the law's ramp, so the hand-over keeps the ramp's jerk limits)
+  # while the gate is on. The gate turns on when the request is below net_on_a and no lead is in view (net_lead_gate: the comma camera's
+  # leadOne or leadTwo, or the target of this controller; False = no lead condition), and turns off above net_off_a (net_off_a >= net_on_a
+  # + 0.05). Once on it is latched: a lead that appears after the brake began does not end it. Only the brake side acts: the planner's
+  # request is a bound while it is the gate's, never a floor, so the controller is never weaker than without it. This keeps what only the
+  # network does (a slow-down for a curve, a red light, a stop sign). Mode 2: the bound is always the planner's request (the literal minimum).
+  # net_stop_hold: while the planner is in its stopping state (v < 0.3 m/s), StopReq is set below stopreq_v with no target and a request
+  # below 0, and released when the planner leaves stopping and the request is above 0.05, or on gas.
+  net_mode: int = 0
+  net_on_a: float = -0.30
+  net_off_a: float = -0.10
+  net_lead_gate: bool = True
+  net_stop_hold: bool = False
 
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
@@ -185,6 +199,12 @@ TUNED_PARAMS = replace(
   rel_jerk=0.5,
   rel_time=2.0,
   deadband=0.0,  # built but off: its felt benefit is nil and the car approaches a slower lead slightly slower with it (0.09 was tested)
+  # item 6, the network's own command: the brake-side gate with the lead condition and the network's stop hold
+  net_mode=1,
+  net_on_a=-0.30,
+  net_off_a=-0.10,
+  net_lead_gate=True,
+  net_stop_hold=True,
 )
 
 
@@ -304,6 +324,12 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "rel_time": _float(1.0, 3.0),  # the easing of a brake that the law still asks for takes at least this long; never below 1 s
   "deadband": _float(0.0, 0.15),  # 0 = off; 0.15 is about two 0.5 mph steps of the speed control (positive requests only)
   "comfort_max": _float(0.0, 1.26),
+  # item 6: the network's own command. net_mode 0 off, 1 brake-side gate, 2 plain minimum with the planner's request
+  "net_mode": _int(0, 2),
+  "net_on_a": _float(-1.5, -0.1),
+  "net_off_a": _float(-0.6, 0.0),  # also at least net_on_a + 0.05 (checked on the pair below)
+  "net_lead_gate": _bool(),
+  "net_stop_hold": _bool(),
 }
 
 
@@ -345,4 +371,11 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
       changes[key] = check(value)
     except Exception as e:  # a huge int raises OverflowError in math.isfinite
       carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e) if isinstance(e, ValueError) else type(e).__name__})
+  if changes and ("net_on_a" in changes or "net_off_a" in changes):
+    on, off = changes.get("net_on_a", base.net_on_a), changes.get("net_off_a", base.net_off_a)
+    if off < on + 0.05 - 1e-9:  # the pair must keep a hysteresis of 0.05 m/s^2: both are ignored (the built-in pair stays)
+      for key in ("net_on_a", "net_off_a"):
+        changes.pop(key, None)
+      carlog.error({"event": "stock-like cruise tune ignored", "key": "net_on_a/net_off_a",
+                    "reason": f"net_off_a {off} is below net_on_a {on} + 0.05"})
   return replace(base, **changes) if changes else base

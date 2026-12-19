@@ -22,6 +22,15 @@ comma camera's lead (CarControlSP.leadOne, a reference stored by the car control
 camera's in-lane object as leads. The radar measures; a standing radar track is followed only while a camera confirms it
 (StockAccParams.fuse_stand_confirm). The copy never stores or reads the lead.
 
+The network's own command (item 6, controller 3 only, StockAccParams.net_mode; CarControl.actuators.accel is openpilot's planner request):
+mode 1, the brake-side gate. At every law step the gate turns on when the planner's request is below net_on_a and no lead is in view
+(CarControlSP.leadOne or leadTwo status, or this controller's own target), and turns off above net_off_a or when longitudinal control is
+not active; a lead that appears after it turned on does not end it (latch). While it is on, the request is one more upper bound on
+aReqRaw (shaping.raw_upper_bound), before the law's ramp. So the mode only ever lowers the request, never raises it, and the hand-over
+follows the ramp's jerk limits. Mode 2 is the plain minimum. A planner request that is NaN or inf is no bound (logged once). With
+net_stop_hold the planner's stopping state (longControlState) also sets the stop hold without a target (law.py). The copy (net_mode 0)
+never reads any of it, and never stores the second lead.
+
 Faults, two classes:
   - software fault: an exception anywhere in the mode (also while building it at card start), a NaN or inf. Latched until
     card restarts: the car controller sends today's frames (its own tuning and lead data) and CarState reports accFaulted,
@@ -59,6 +68,7 @@ Known behaviors, accepted (third review of 2026-12-18):
 import dataclasses
 import math
 
+from opendbc.car import structs
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData, CanLeadData, LeadData
@@ -70,6 +80,18 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, Stoc
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, StockAccParams, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
+
+
+LongCtrlState = structs.CarControl.Actuators.LongControlState
+NET_LOG_MIN_S = 1.0  # at most one gate edge line per this many seconds of CAN time (the lines in between are counted in the next one)
+
+
+def _lead_in_view(ref) -> bool:
+  """CarControlSP.leadOne / leadTwo status. A lead that cannot be read (never stored, no status) counts as in view: the gate then stays off."""
+  try:
+    return bool(ref.status)
+  except Exception:
+    return True
 
 
 def object_gap(d_rel: float, present: bool) -> int:
@@ -100,6 +122,13 @@ class StockLikeAcc:
     # the comma camera's lead (CarControlSP.leadOne) as the car controller step of the latest card step saw it: a reference only
     # (read in the after-send step, on a radar cycle). Only the fused selector (params.fuse_cameras) reads it; the copy never does.
     self.lead_ref = None
+    self.lead_two_ref = None  # the same for CarControlSP.leadTwo; stored and read by the gate of net_mode 1 only
+    self.net_on = False  # item 6: the gate is on
+    self.net_bound = math.inf  # the bound the gate gave the latest law step
+    self.net_stop = False  # the planner is in its stopping state (and net_stop_hold is on)
+    self._net_nan_logged = False
+    self._net_log_t = -math.inf  # CAN time of the latest gate edge line
+    self._net_log_skipped = 0  # edges since then whose line was held back
     self.cruise = Cruise()  # cruise state of the latest car controller step
     # the step's inputs kept by update() for update_after_send(): (can packets, CarState, car state of the step, self.cruise as
     # it was when update() ran, i.e. before this step's car controller step; the selector reads that one)
@@ -232,9 +261,15 @@ class StockLikeAcc:
 
     if run_law:
       self.law_target = self.target  # no target while the radar is stale
-      raw_upper = raw_upper_bound(p, radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation),
-                                  planner_accel=float(CC.actuators.accel))
-      out = self.law.update(t, self.law_target, ego, cruise, raw_upper)
+      bounds = dict(radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation), planner_accel=float(CC.actuators.accel))
+      if p.net_mode:
+        # item 6: the law also gets the bound without the network's part (its second model is controller 3 without the item) and the
+        # planner's stopping state
+        net_bound = self._net_gate(t, CC, ego)
+        out = self.law.update(t, self.law_target, ego, cruise, raw_upper_bound(p, **bounds, net_bound=net_bound), net_stop=self.net_stop,
+                              raw_upper_free=raw_upper_bound(p, **bounds))
+      else:
+        out = self.law.update(t, self.law_target, ego, cruise, raw_upper_bound(p, **bounds))
       shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed))
       if reset_ramp:
         self.law.reset()
@@ -243,6 +278,46 @@ class StockLikeAcc:
                                       jerk_upper=shaped.jerk_upper, jerk_lower=shaped.jerk_lower,
                                       comfort_band_upper=shaped.comfort_upper, comfort_band_lower=shaped.comfort_lower,
                                       stopping=shaped.stop_req)
+
+  def _net_gate(self, t: float, CC, ego: Ego) -> float:
+    """Item 6, net_mode 1 and 2, at every law step: the bound on aReqRaw from the planner's request (math.inf = none), and self.net_stop."""
+    p = self.params
+    a_net = float(CC.actuators.accel)
+    self.net_stop = False
+    if not math.isfinite(a_net):  # no bound, no stop hold (once in the log); the gate falls
+      if not self._net_nan_logged:
+        self._net_nan_logged = True
+        carlog.error({"event": "stock-like cruise net command not finite", "a_net": a_net})
+      self._net_edge(t, False, a_net, ego.v_ego)
+      self.net_bound = math.inf
+      return math.inf
+    long_active = bool(CC.longActive)
+    if p.net_stop_hold and long_active and CC.actuators.longControlState == LongCtrlState.stopping:
+      self.net_stop = True
+    if p.net_mode == 2:  # the plain minimum
+      self.net_bound = a_net
+      return a_net
+    lead = _lead_in_view(self.lead_ref) or _lead_in_view(self.lead_two_ref) or self.target.present
+    on = self.net_on
+    if not long_active or a_net > p.net_off_a:
+      on = False
+    elif a_net < p.net_on_a and not (p.net_lead_gate and lead):
+      on = True
+    self._net_edge(t, on, a_net, ego.v_ego, lead)
+    self.net_bound = a_net if on else math.inf
+    return self.net_bound
+
+  def _net_edge(self, t: float, on: bool, a_net: float, v: float, lead: bool = False) -> None:
+    if on == self.net_on:
+      return
+    self.net_on = on
+    if t - self._net_log_t < NET_LOG_MIN_S:
+      self._net_log_skipped += 1
+      return
+    carlog.info({"event": "stock-like cruise net gate", "on": on, "a_net": a_net, "v": v, "lead_in_view": lead,
+                 "target": self.target.present, "net_stop": self.net_stop, "skipped": self._net_log_skipped})
+    self._net_log_t = t
+    self._net_log_skipped = 0
 
   def _update_input_fault(self, t_nanos: int, radar: RadarFrame, cam: CamFrame, engaged: bool) -> None:
     p = self.params
@@ -334,8 +409,10 @@ class StockLikeAccCarController:
     the frames that send the cruise frame (50 Hz)."""
     acc = self.stock_acc
     if acc is not None:
-      if acc.params.fuse_cameras:
-        acc.lead_ref = self.lead_one  # the comma camera's lead: stored here, read after sendcan
+      if acc.params.fuse_cameras or acc.params.net_mode:
+        acc.lead_ref = self.lead_one  # the comma camera's lead: stored here, read after sendcan (the gate of item 6 reads it in the next step)
+      if acc.params.net_mode:
+        acc.lead_two_ref = self.lead_two
       acc.step(CC, CS, run_law=self.frame % 2 == 0)
 
   def stock_acc_frame_data(self) -> tuple[LeadData, LongitudinalState, int | None, float | None]:

@@ -291,6 +291,7 @@ class StockAccel:
     self.prev_d = None
     self.prev_rel = 0.0
     self.stopreq = False
+    self.net_hold = False                     # item 6: the stop hold was set by the planner's stopping state (net_stop), not by a target
     self.engaged_prev = False
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
     self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
@@ -342,7 +343,7 @@ class StockAccel:
       jl = _interp(raw, f['jl_neg_raw'], f['jl_neg'])
     return round(ju, 1), round(jl, 1)
 
-  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf, ax_valid=True):
+  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf, ax_valid=True, net_stop=False):
     """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
     vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target - with
     input_mode 'raw' the raw radar track's LONG_DIST and REL_SPEED of the latest radar cycle (call at 50 Hz, hold the cycle's values
@@ -353,7 +354,10 @@ class StockAccel:
     forced deceleration), so aReqValue moves to the bounded value at the jerk limits.
     ax_valid (not in the reference; True = the reference): the ESP12 acceleration is valid (LONG_ACCEL_STAT / _DIAG clear); False, or ax at
     or below AX_INVALID, switches the version 5 term off until HARD_AX_HOLD_S after the value is valid again. The rest of the law is not
-    touched (ax goes into the filter as before)."""
+    touched (ax goes into the filter as before).
+    net_stop (not in the reference; False = the reference): the planner is in its stopping state (item 6, StockAccParams.net_stop_hold).
+    With no target, below the StopReq speed and a request below 0 it sets the stop hold; that hold ends on gas, or when net_stop is False
+    and the request is above RESTART_A. A hold set by a target ends by the target rule as before."""
     f = self.f
     if self.input_mode == 'raw':
       d, rel = self._input_stage(target, d, rel)
@@ -445,6 +449,7 @@ class StockAccel:
       self.areq = 0.0
       self.areq_np = False
       self.stopreq = False
+      self.net_hold = False
       self.jr = 0.0
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
@@ -459,11 +464,19 @@ class StockAccel:
 
     # stop and go
     if self.stopreq:
-      # hold_without_target (not in the reference): without a target only gas ends the hold
-      if gas or (raw > RESTART_A and (target or not self.hold_without_target)):
+      # a hold set by the planner's stopping state ends when the planner leaves it and the request is above RESTART_A (item 6; a target
+      # alone does not end it); otherwise, hold_without_target (not in the reference): without a target only gas ends the hold
+      if self.net_hold:
+        if gas or (raw > RESTART_A and not net_stop):
+          self.stopreq = False
+          self.net_hold = False
+      elif gas or (raw > RESTART_A and (target or not self.hold_without_target)):
         self.stopreq = False
     elif target and v < (V_STOPREQ if tn is None else tn.stopreq_v) and raw < 0 and d < 8.0:
       self.stopreq = True
+    elif net_stop and not target and v < (V_STOPREQ if tn is None else tn.stopreq_v) and raw < 0:
+      self.stopreq = True
+      self.net_hold = True
     if self.stopreq:
       raw = 0.0
       raw_np = False
@@ -537,9 +550,9 @@ class AccOutput:
 
 class AccLaw(ABC):
   @abstractmethod
-  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf) -> AccOutput:
+  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf, net_stop: bool = False) -> AccOutput:
     """t: CAN time in s. Called once per sent cruise frame (50 Hz), engaged or not. raw_upper: upper bound on aReqRaw before
-    the law's ramp (shaping.raw_upper_bound)."""
+    the law's ramp (shaping.raw_upper_bound). net_stop: the planner is in its stopping state and item 6's stop hold is on."""
 
   def reset(self) -> None:
     """Clear the ramp state. Called whenever the shaping step forced the request to zero (not longActive, or gas pressed)."""
@@ -582,18 +595,32 @@ class StockLikeLaw(AccLaw):
       raise ValueError(f"unknown law profile: {params.speed_profile!r} / {params.gap3_profile!r}")
     if len(params.gap_mix) != 4 or any(len(r) != 4 or min(r) < 0.0 or abs(sum(r) - 1.0) > 0.01 for r in params.gap_mix):
       raise ValueError(f"gap_mix is not 4 rows of 4 weights that sum to 1: {params.gap_mix!r}")
-    self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
-                            hold_without_target=params.hold_without_target,
-                            gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix,  # identity: the copy's own path
-                            hard_brake=params.hard_brake_v5, tune=None if params == DEFAULT_PARAMS else params)
+
+    def build():
+      return StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
+                        hold_without_target=params.hold_without_target,
+                        gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix,  # identity: the copy's own path
+                        hard_brake=params.hard_brake_v5, tune=None if params == DEFAULT_PARAMS else params)
+    self.model = build()
+    # item 6 (net_mode on): a second model of the same law that gets the same inputs and none of the network's bound (and no network
+    # stop hold): controller 3 without item 6. The law's ramp has jerk limits that depend on the sign of its own request, so a request
+    # that a bound lowered can rise or fall at another rate than the unbounded one, and for some frames end up above it. The output is
+    # the lower of the two ramps' values: never above controller 3 without the bound, and the minimum of two jerk-limited ramps is
+    # jerk-limited (no step when the lower one changes sides)
+    self.shadow = build() if params.net_mode else None
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 
-  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf) -> AccOutput:
+  def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf, net_stop: bool = False,
+             raw_upper_free: float | None = None) -> AccOutput:
+    """raw_upper_free: the bound without the network's part (item 6), for the second model; None = raw_upper"""
     m = self.model
+    sh = self.shadow
     if not cruise.main_on:
       if m.engaged_prev:
         m.reset()
+      if sh is not None and sh.engaged_prev:
+        sh.reset()
       self.last = None
       return MAIN_OFF_OUTPUT
     gap = cruise.gap
@@ -608,13 +635,37 @@ class StockLikeLaw(AccLaw):
     vset_mph = cruise.set_speed_mph if cruise.set_speed_valid else ego.v_cluster_mph
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                  vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
-                 gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid)
+                 gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, net_stop=net_stop)
+    if sh is not None:
+      s = sh.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
+                    vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
+                    gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper if raw_upper_free is None else raw_upper_free,
+                    ax_valid=ego.a_long_esp_valid)
+      o = self._lower_of(o, s)
     if default_gap:
       m.prev_gap = 0  # the stand-in level is not a level of the drive: the next valid level is no change
+      if sh is not None:
+        sh.prev_gap = 0
     self.last = o
     return AccOutput(a_req_raw=o['aReqRaw'], a_req_value=o['aReqValue'], jerk_upper=o['JerkUpperLimit'], jerk_lower=o['JerkLowerLimit'],
                      comfort_upper=o['ComfortBandUpper'], comfort_lower=o['ComfortBandLower'], stop_req=bool(o['stopreq']),
                      status=o['status'], ref_distance=o['ref'])
+
+  @staticmethod
+  def _lower_of(o: dict, s: dict) -> dict:
+    """o: the output of the model with the network's bound, s: of the second model (controller 3 without it). A stop hold of o is the
+    output as it is (StopReq, request 0: the car's hold at a stop). Otherwise the request is the lower of the two ramps' values; the jerk
+    limit fields are the larger of the two (either ramp may have made the step), the rest is o's."""
+    if o['stopreq']:
+      return o
+    if s['stopreq']:
+      return s
+    if s['aReqValue'] >= o['aReqValue'] and s['JerkUpperLimit'] <= o['JerkUpperLimit'] and s['JerkLowerLimit'] <= o['JerkLowerLimit']:
+      return o
+    out = dict(o)
+    out.update(aReqValue=min(o['aReqValue'], s['aReqValue']), JerkUpperLimit=max(o['JerkUpperLimit'], s['JerkUpperLimit']),
+               JerkLowerLimit=max(o['JerkLowerLimit'], s['JerkLowerLimit']))
+    return out
 
   def reset(self) -> None:
     # the ramp only: the model's filters and the gap-change memory stay (the reference zeroes the ramp itself on gas and when
@@ -626,3 +677,12 @@ class StockLikeLaw(AccLaw):
     m.rel_peak = 0.0
     m.ant_seen = False
     m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
+    m.net_hold = False
+    m = self.shadow
+    if m is not None:
+      m.areq = 0.0
+      m.jr = 0.0
+      m.areq_np = False
+      m.rel_peak = 0.0
+      m.ant_seen = False
+      m.stopreq = False
