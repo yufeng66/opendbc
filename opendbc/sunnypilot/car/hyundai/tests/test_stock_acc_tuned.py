@@ -107,7 +107,7 @@ IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
 class TestTunedSet(unittest.TestCase):
   def test_tuned_differs_from_the_copy_only_in_its_tuning_fields(self):
     # every field that is tuned is listed here; all others are the copy's
-    tuned_fields = {"gap_mix", "gap3_profile"}
+    tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)
@@ -119,7 +119,7 @@ class TestTunedSet(unittest.TestCase):
     # cruise frames, targets and state as the stored copy
     data = np.load(freeze.INPUTS)
     expected = np.load(freeze.EXPECTED)
-    with mock.patch.object(freeze, "make_car", lambda: make_car("2", tune=json.dumps({"gap_mix": IDENTITY, "gap3_profile": "auto"}))):
+    with mock.patch.object(freeze, "make_car", lambda: make_car("2", tune=json.dumps({"gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False}))):
       for name in freeze.WINDOWS:
         out = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
         for key, arr in out.items():
@@ -336,7 +336,8 @@ class TestLiveTune(unittest.TestCase):
   def test_a_tune_changes_the_frames_of_the_tuned_controller_only(self):
     data = np.load(freeze.INPUTS)
     steps = freeze.window_steps(data, "follow")
-    off = '"gap_mix": %s, "gap3_profile": "auto"' % json.dumps(IDENTITY)  # the tuned controller's other tuning off: it is the copy but for the tune under test
+    # the tuned controller's other tuning off: it is the copy but for the tune under test
+    off = '"gap_mix": %s, "gap3_profile": "auto", "fuse_cameras": false' % json.dumps(IDENTITY)
     tuned_text = '{"accel_max": 0.2, %s}' % off
     outs = {}
     for mode, tune in (("1", tuned_text), ("2", tuned_text), ("2", "{%s}" % off)):

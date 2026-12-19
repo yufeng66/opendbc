@@ -67,6 +67,16 @@ class StockAccParams:
   # identity is the copy: every level is the stock level. Each row sums to 1.
   gap_mix: tuple[tuple[float, ...], ...] = IDENTITY_GAP_MIX
 
+  # camera fusion (fusion.py): the target also follows a lead that the comma camera (CarControlSP.leadOne) or the car camera's in-lane
+  # object shows. Off = the radar selector alone (the copy). fuse_car_camera: the car camera's object counts as a source;
+  # fuse_take_s: how long a camera lead must be there before it is taken (s); fuse_far_take_m: how far a fused lead may be taken (the radar
+  # selector's own reach stays 120 m); beyond 120 m a lead needs a radar track and fuse_far_sensors sensors in agreement (2 or 3).
+  fuse_cameras: bool = False
+  fuse_car_camera: bool = False
+  fuse_take_s: float = 0.3
+  fuse_far_take_m: float = 120.0
+  fuse_far_sensors: int = 2
+
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
   accel_max: float = CarControllerParams.ACCEL_MAX
@@ -84,6 +94,10 @@ TUNED_PARAMS = replace(
   # level 3 always uses stock level 3's "flat" profile (the level-3 distance of the drive's start), also after the driver changed the
   # gap level in the drive (the copy's 'auto' switches to the "rise" profile then)
   gap3_profile='flat',
+  # camera fusion on: both cameras, taken after 0.3 s, up to 200 m with the radar and one camera in agreement
+  fuse_cameras=True,
+  fuse_car_camera=True,
+  fuse_far_take_m=200.0,
 )
 
 
@@ -122,6 +136,16 @@ def _choice(*choices: str) -> Callable[[Any], str]:
   return check
 
 
+def _int(lo: int, hi: int) -> Callable[[Any], int]:
+  def check(v):
+    if isinstance(v, bool) or not isinstance(v, int):
+      raise ValueError("not a whole number")
+    if not lo <= v <= hi:
+      raise ValueError(f"outside [{lo}, {hi}]")
+    return v
+  return check
+
+
 def _gap_mix() -> Callable[[Any], tuple[tuple[float, ...], ...]]:
   def check(v):
     if not isinstance(v, list) or len(v) != 4 or any(not isinstance(r, list) or len(r) != 4 for r in v):
@@ -145,6 +169,11 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "hold_without_target": _bool(),
   "camera_stale_s": _float(0.2, 1.0),
   "gap_mix": _gap_mix(),
+  "fuse_cameras": _bool(),
+  "fuse_car_camera": _bool(),
+  "fuse_take_s": _float(0.1, 1.0),
+  "fuse_far_take_m": _float(120.0, 220.0),
+  "fuse_far_sensors": _int(2, 3),
   # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and
   # leaves the law's ramp deeper than the output; braking changes come as their own features
   "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),

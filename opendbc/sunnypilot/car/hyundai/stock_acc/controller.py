@@ -17,6 +17,10 @@ SCC12 StopReq and ACC_ObjDist_Ref (the reference distance); SCC14 ObjStatus (0 n
 StockAccParams.cluster_from_selector (on) also the cluster fields SCC12 ACC_ObjDist, SCC14 ACC_ObjRelSpd and ObjValid from
 the selector's held target. Every other field is today's.
 
+Camera fusion (controller 3 only, StockAccParams.fuse_cameras; fusion.py): the selector is a FusedTargetSelector, which also takes the
+comma camera's lead (CarControlSP.leadOne, a reference stored by the car controller step and read in the after-send step) and the car
+camera's in-lane object as leads. The copy never stores or reads the lead.
+
 Faults, two classes:
   - software fault: an exception anywhere in the mode (also while building it at card start), a NaN or inf. Latched until
     card restarts: the car controller sends today's frames (its own tuning and lead data) and CarState reports accFaulted,
@@ -59,6 +63,7 @@ from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData, CanLeadData, LeadData
 from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalState
 from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_tuned
+from opendbc.sunnypilot.car.hyundai.stock_acc.fusion import FusedTargetSelector, read_comma_lead
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, StockAccParams, apply_live_tune
@@ -91,6 +96,9 @@ class StockLikeAcc:
     self._enabled_since = 0  # CAN time openpilot was engaged at, 0 = not engaged
     self.selector_target: Target = NO_TARGET  # the selector's output at the latest radar cycle, held between cycles
     self.selector_cycle = 0  # RadarFrame.cycles at the latest selector call
+    # the comma camera's lead (CarControlSP.leadOne) as the car controller step of the latest card step saw it: a reference only
+    # (read in the after-send step, on a radar cycle). Only the fused selector (params.fuse_cameras) reads it; the copy never does.
+    self.lead_ref = None
     self.cruise = Cruise()  # cruise state of the latest car controller step
     # the step's inputs kept by update() for update_after_send(): (can packets, CarState, car state of the step, self.cruise as
     # it was when update() ran, i.e. before this step's car controller step; the selector reads that one)
@@ -110,7 +118,9 @@ class StockLikeAcc:
     self.law = law
     self.inputs: StockAccInputs | None = None
     try:
-      self.selector = selector if selector is not None else StockTargetSelector()
+      if selector is None:
+        selector = FusedTargetSelector(params) if params.fuse_cameras else StockTargetSelector()
+      self.selector = selector
       self.law = law if law is not None else StockLikeLaw(params)
       self.inputs = StockAccInputs(CP)
     except Exception as e:
@@ -182,6 +192,8 @@ class StockLikeAcc:
     cam = self.inputs.camera_frame
     if cam.age_s > self.params.camera_stale_s:
       cam = CamFrame()  # no camera confirmation from a stale object list
+    if isinstance(self.selector, FusedTargetSelector):
+      self.selector.comma_lead = read_comma_lead(self.lead_ref)
     target = self.selector.update(radar.t_nanos * 1e-9, radar, cam, ego, cruise)
     if not (math.isfinite(target.d_rel) and math.isfinite(target.v_rel)):
       self.latch_fault(f"target not finite: {target}")
@@ -319,8 +331,11 @@ class StockLikeAccCarController:
   def update_stock_acc(self, CC, CS) -> None:
     """Every car controller frame (100 Hz), after the lead data and the tuning state are updated. The law runs on
     the frames that send the cruise frame (50 Hz)."""
-    if self.stock_acc is not None:
-      self.stock_acc.step(CC, CS, run_law=self.frame % 2 == 0)
+    acc = self.stock_acc
+    if acc is not None:
+      if acc.params.fuse_cameras:
+        acc.lead_ref = self.lead_one  # the comma camera's lead: stored here, read after sendcan
+      acc.step(CC, CS, run_law=self.frame % 2 == 0)
 
   def stock_acc_frame_data(self) -> tuple[LeadData, LongitudinalState, int | None, float | None]:
     """(lead_data, tuning, ObjStatus, ACC_ObjDist_Ref) for the blended cruise frame; None = today's field. The lead data is
