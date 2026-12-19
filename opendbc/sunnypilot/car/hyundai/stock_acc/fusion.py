@@ -19,6 +19,14 @@ Values of the target: when the radar is one of the agreeing sensors, its distanc
 radar track: the nearer of the two distances (conservative; the car camera reads 15-30 % short beyond 70 m), and the comma camera's speed
 unless the car camera's speed (its speed field below CAR_FIELD_MAX_V, above it the slope of its own distance) closes faster by more
 than CAMS_V_PICK (then the one that closes faster).
+Third review (12-19): an oncoming radar track (absolute speed below ONCOMING_V) is never matched, also not as the held track; the held
+track must not jump in speed from one cycle to the next (HOLD_DV). The car stream's radar track must sit within the measured lateral
+difference of the car camera's object (CAR_STREAM_DY). The two-camera reach (120 m) is tested with the farther of the two readings. When the
+veto drops the radar selector's standing target, a second unchanged radar selector (the floor) on the frame without the unconfirmed
+never-moving standing tracks gives the target, so a moving radar lead behind the dropped track is not lost (only with the veto on, from
+VETO_MIN_V). A stopped car that radard matched (radar = True, standing speed) is not clutter in front of a moving track. A cycle counts at
+most MAX_COUNT_DT toward a stream's persistence (a stall); a lead beyond 120 m is kept at most KEEP_FAR_S; a car-camera object that is not the
+nearest one needs a usable speed check above CAR_FIELD_MAX_V.
 KNOWN LIMIT (accepted, 12-19): when the radar and the comma camera both claim a standing object (a standing clutter track in the lane and a
 comma lead matched to it), two of the three sensors agree and it is followed, whatever the car camera shows. No third condition.
 The radard override (a lead with radar = True and modelProb 0 below 4 m/s) names a radar point: it is no camera sighting.
@@ -59,7 +67,7 @@ returns the radar selector's target for the rest of the drive: the proven radar 
 target is logged (at most once a second): source, distance, speed, matched radar track.
 """
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from opendbc.car.carlog import carlog
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, CamObject, Cruise, Ego, RadarFrame, RadarTrack
@@ -80,6 +88,10 @@ STAND_V = 3.0           # m/s, the radar track's absolute speed below this: stan
 STAND_CAM_V = (4.0, 0.08)  # the comma camera's absolute speed below a + b * d looks standing: only then may its lead match a standing track
 CAR_FIELD_MAX_V = 20.0  # m/s, below this ego speed the car camera's speed field is used to see an object as standing (it wraps beyond -23 m/s)
 CONFIRM_HOLD_S = 0.5    # s, a camera confirmation of a standing radar track holds this long
+ONCOMING_V = -2.0       # m/s, a radar track whose absolute speed is below this is oncoming: no lead
+HOLD_DV = 2.5           # m/s, the held radar track must not jump in speed from one cycle to the next by more than this
+MAX_COUNT_DT = 0.1      # s, one cycle counts at most this long toward a stream's persistence (a stall of the car process is no evidence)
+KEEP_FAR_S = 0.5        # s, a lead beyond the radar selector's reach (D_TAKE) is kept at most this long after its cameras let go
 VETO_MIN_V = 3.0        # m/s, below this ego speed the stand-confirm veto is off (a false target at standstill only keeps the car still)
 CONFIRM_MIN_S = 0.1     # s, a camera must confirm a standing radar track this long before it counts
 STAND_HARD_V = (3.0, 0.06)  # a camera's speed must be within max(a, b * d) of a standing radar track's speed to confirm it
@@ -106,6 +118,9 @@ SAME_NEAR_D = 40.0
 CAR_CAM_DD = (3.0, 0.15)
 CAR_CAM_FAR_SHORT = 0.30         # beyond 100 m the car camera reads up to this share short (the window widens from 70 m to 100 m)
 CAR_CAM_DY = 2.0
+# the car stream's radar track must be within min(CAR_CAM_DY, max(c, a + b * d)) m sideways of the car camera's object (a, b, c below): about the
+# p99 of that difference for surely-the-same pairs (111k pairs of real logs: p99 0.64 m below 30 m, 0.75 m at 30-60 m, 1.6 m at 60-100 m, 1.8 m beyond)
+CAR_STREAM_DY = (0.5, 0.015, 0.8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +172,7 @@ class _Stream:
     self.last: Target | None = None   # last output, held through a short gap
     self.sm: tuple[float, float] | None = None  # smoothed (d, v) of a camera-only lead
     self.trk_id: int | None = None   # the radar track the source matched in the last cycle
+    self.trk_v: float | None = None  # its speed in that cycle (the held track must not jump)
 
   def absent(self, dt: float) -> None:
     self.gap += dt
@@ -168,6 +184,9 @@ class FusedTargetSelector(TargetSelector):
   def __init__(self, params: StockAccParams, base: TargetSelector | None = None):
     self.params = params
     self.base = base if base is not None else StockTargetSelector()
+    # the floor of the veto: a second, unchanged radar selector on the radar frame without the standing tracks the veto drops
+    self.floor_sel = StockTargetSelector() if isinstance(self.base, StockTargetSelector) else None
+    self.floor_on = False
     self.p = getattr(self.base, 'p', None) or StockTargetSelector().p
     self.comma_lead: CommaLead = NO_COMMA_LEAD  # set by the mode before each call
     self.failed = False  # an exception in the fused part: the radar selector's target alone for the rest of the drive
@@ -183,6 +202,9 @@ class FusedTargetSelector(TargetSelector):
     self._log_t = -1e9
     self._log_key: tuple | None = None
     self.base_stands = False
+    if self.floor_sel is not None:
+      self.floor_sel.reset()
+    self.floor_on = False
     self.hist: list[tuple[float, float]] = []   # (cycle time, reading) of the car camera's nearest in-lane object, for its slope
     self._conf: list | None = None  # [track id, first, last] time of the camera confirmation of the radar selector's standing target
     self.info: dict = {}  # of the latest call, for tests and the replay tools: sources seen, the pick
@@ -218,7 +240,7 @@ class FusedTargetSelector(TargetSelector):
     p = self.p
     return trk.lane_flag == LANE_FLAG_EGO and trk.track_quality >= p['Q_STAND'] and self._path_off(trk, curv) < p['W_IN']
 
-  def _match(self, lead: CommaLead, dd_rule, tracks, ego, curv, hold: int | None):
+  def _match(self, lead: CommaLead, dd_rule, tracks, ego, curv, hold: int | None, hold_v: float | None = None):
     """the radar track at the comma lead's place (distance, lateral offset, speed) with the best score, or None. A standing track
     only if the camera's own absolute speed looks standing; a moving track only inside the path's leave window. The track `hold`
     (the last match) fits a window HOLD_WIDEN times wider and wins when it fits."""
@@ -228,12 +250,15 @@ class FusedTargetSelector(TargetSelector):
     cam_stands = abs(ego.v_ego + v) < STAND_CAM_V[0] + STAND_CAM_V[1] * d
     best, best_s = None, None
     for trk in tracks:
-      w = HOLD_WIDEN if trk.track_id == hold else 1.0
+      held = trk.track_id == hold and (hold_v is None or abs(trk.v_rel - hold_v) < HOLD_DV)  # the held track must not jump in speed
+      w = HOLD_WIDEN if held else 1.0
       e_d = abs(trk.d_rel - d)
       e_y = abs(trk.y_rel - y)
-      lim = max(dd * w, HOLD_TOL * max(d, trk.d_rel)) if trk.track_id == hold else dd
+      lim = max(dd * w, HOLD_TOL * max(d, trk.d_rel)) if held else dd
       if e_d >= lim or e_y >= MATCH_DY * w or not self._track_ok(trk, ego, curv):
         continue
+      if ego.v_ego + trk.v_rel < ONCOMING_V:
+        continue  # an oncoming track is no lead (another object), also the held one, every cycle
       if self._stands(trk, ego) and (not cam_stands or abs(trk.v_rel - v) >= max(STAND_HARD_V[0], STAND_HARD_V[1] * d)):
         continue  # a standing track only for a camera lead that stands too, at the track's own speed
       if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel:
@@ -269,7 +294,7 @@ class FusedTargetSelector(TargetSelector):
     if not lead.present:
       return None
     dd_rule = COMMA_RADAR_DD if lead.radar else COMMA_VISION_DD
-    trk = self._match(lead, dd_rule, tracks, ego, curv, self.comma.trk_id)
+    trk = self._match(lead, dd_rule, tracks, ego, curv, self.comma.trk_id, self.comma.trk_v)
     if trk is not None:
       d, v, y, tid, src = trk.d_rel, trk.v_rel, trk.y_rel, trk.track_id, TargetSource.RADAR
       car = any(self._car_agrees(o, d, y) for o in cams)
@@ -307,6 +332,8 @@ class FusedTargetSelector(TargetSelector):
       if not self._car_agrees(o, lead.d_rel, lead.y_rel):
         continue
       cv, bias = self._car_speed(o, ego, t)
+      if cv is None and ego.v_ego >= CAR_FIELD_MAX_V:
+        continue  # no usable speed check (a non-nearest object, or no history yet): no agreement by position alone
       if cv is not None and abs(cv - lead.v_rel) >= max(CAMS_DV[0], CAMS_DV[1] * lead.d_rel) + bias * abs(lead.v_rel):
         continue
       if best is None or o.d_rel < best.d_rel:
@@ -323,16 +350,23 @@ class FusedTargetSelector(TargetSelector):
       v = cv
     return d, v
 
+  @staticmethod
+  def _car_dy(d: float) -> float:
+    return min(CAR_CAM_DY, max(CAR_STREAM_DY[2], CAR_STREAM_DY[0] + CAR_STREAM_DY[1] * d))
+
   def _car_candidate(self, cams, tracks, lead_cand: _Cand | None, ego, curv, t: float) -> _Cand | None:
     """the car camera's in-lane object at a radar track's place: radar + car camera"""
-    hold = self.car.trk_id
+    hold, hold_v = self.car.trk_id, self.car.trk_v
     for o in sorted(cams, key=lambda o: o.d_rel):
       # the radar track at its place (the car camera's speed is not used: it wraps)
       trk, best_key = None, None
       for tk in tracks:
-        w = 1.5 if tk.track_id == hold else 1.0
-        if abs(tk.y_rel - o.y_rel) >= CAR_CAM_DY * w or not self._track_ok(tk, ego, curv):
+        held = tk.track_id == hold and (hold_v is None or abs(tk.v_rel - hold_v) < HOLD_DV)
+        w = 1.5 if held else 1.0
+        if abs(tk.y_rel - o.y_rel) >= self._car_dy(tk.d_rel) * w or not self._track_ok(tk, ego, curv):
           continue
+        if ego.v_ego + tk.v_rel < ONCOMING_V:
+          continue  # oncoming
         if not self._car_agrees(o, tk.d_rel, tk.y_rel, w):
           continue
         if self._stands(tk, ego) and not self._car_stands(o, ego, t, tk):
@@ -351,7 +385,8 @@ class FusedTargetSelector(TargetSelector):
     if c.sensors < MIN_SENSORS:
       return False
     cap = near['D_KEEP'] if stream.taken else near['D_TAKE']
-    if c.d <= cap:
+    reach = c.d if c.has_radar else max(c.d, c.raw if c.raw is not None else 0.0)  # two cameras: the farther reading counts (the car camera reads short)
+    if reach <= cap:
       return True
     return c.has_radar and c.d <= p.fuse_far_take_m and c.sensors >= p.fuse_far_sensors
 
@@ -361,11 +396,14 @@ class FusedTargetSelector(TargetSelector):
     last = stream.last
     if last is None or last.track_id == -1 or stream.keep_s >= self.params.fuse_keep_s:
       return None
+    keep_far = min(self.params.fuse_keep_s, KEEP_FAR_S)
     p = self.p
     for trk in tracks:
       if trk.track_id == last.track_id:
         if trk.d_rel > self.params.fuse_far_take_m or not self._track_ok(trk, ego, curv):
           return None
+        if trk.d_rel > p['D_TAKE'] and stream.keep_s >= keep_far:
+          return None  # beyond the radar selector's reach a lead is kept only a short time
         if self.params.fuse_stand_confirm and ego.v_ego >= VETO_MIN_V and self._stands(trk, ego) and stream.keep_s >= CONFIRM_HOLD_S:
           return None  # a standing track is followed only while a camera confirms it (a short hold for a flicker)
         if self._path_off(trk, curv) > p['W_OUT'] + p['W_D_OUT'] * trk.d_rel:
@@ -446,7 +484,7 @@ class FusedTargetSelector(TargetSelector):
         return Target(True, lt.source, lt.track_id, lt.d_rel + lt.v_rel * dt, lt.v_rel)
       return None
     if kept:
-      stream.t += dt
+      stream.t += min(dt, MAX_COUNT_DT)
       stream.gap = 0.0
       if stream.ident is not None:
         stream.ident = (None, cand.d, cand.v, cand.track_id, cand.kind)
@@ -455,9 +493,10 @@ class FusedTargetSelector(TargetSelector):
         stream.t = 0.0
         stream.sm = None
         stream.taken = False
-      stream.t += dt
+      stream.t += min(dt, MAX_COUNT_DT)
       stream.gap = 0.0
     stream.trk_id = cand.track_id if cand.source == TargetSource.RADAR else None
+    stream.trk_v = cand.v if cand.source == TargetSource.RADAR else None
     d, v = cand.d, cand.v
     if not kept:
       stream.ident = (cand.raw, cand.d, v, cand.track_id, cand.kind)
@@ -509,6 +548,30 @@ class FusedTargetSelector(TargetSelector):
     c = self._conf
     return not (c is not None and c[0] == trk.track_id and t - c[2] <= CONFIRM_HOLD_S + 1e-6 and c[2] - c[1] >= CONFIRM_MIN_S - 1e-6)
 
+  def _floor_target(self, t, radar, cam_objects, ego, cruise, tracks, lead, cams) -> Target:
+    """the unchanged radar selector on the radar frame without the standing tracks that were never seen moving and that no camera confirms
+    (the ones the veto drops): a moving radar track behind a dropped standing one is still followed"""
+    objs = getattr(self.base, 'objs', {})
+    keep = []
+    for trk in radar.tracks:
+      if trk.valid and self._stands(trk, ego):
+        o = objs.get(trk.track_id)
+        c = self._conf
+        confirmed = self._confirms(trk, lead, cams, ego, t) or (c is not None and c[0] == trk.track_id and t - c[2] <= CONFIRM_HOLD_S + 1e-6)
+        if not (o is not None and o.ever_moving) and not confirmed:
+          continue
+      keep.append(trk)
+    self.floor_on = True
+    return self.floor_sel.update(t, replace(radar, tracks=tuple(keep)), cam_objects, ego, cruise)
+
+  @staticmethod
+  def _radard_vouches(tgt: Target, lead: CommaLead, ego: Ego) -> bool:
+    """radard's lead is matched to this radar track (radar = True) at its place and shows a standing speed: a stopped car with a moving
+    track beyond it, not clutter"""
+    return (lead.present and lead.radar and tgt.source == TargetSource.RADAR and tgt.track_id != -1
+            and abs(lead.d_rel - tgt.d_rel) < max(COMMA_RADAR_DD[0], COMMA_RADAR_DD[1] * lead.d_rel)
+            and abs(ego.v_ego + lead.v_rel) < STAND_CAM_V[0] + STAND_CAM_V[1] * lead.d_rel)
+
   def _standing(self, tgt: Target, ego: Ego) -> bool:
     return abs(ego.v_ego + tgt.v_rel) < STAND_V
 
@@ -529,14 +592,14 @@ class FusedTargetSelector(TargetSelector):
     if self.failed:
       return base
     try:
-      return self._fuse(base, t, radar, cam_objects, ego)
+      return self._fuse(base, t, radar, cam_objects, ego, cruise)
     except Exception:
       self.failed = True
       carlog.exception("stock-like cruise: camera fusion failed, the radar selector alone for the rest of the drive")
       self.info = dict(pick='failed')
       return base
 
-  def _fuse(self, base: Target, t: float, radar: RadarFrame, cam_objects: CamFrame, ego: Ego) -> Target:
+  def _fuse(self, base: Target, t: float, radar: RadarFrame, cam_objects: CamFrame, ego: Ego, cruise: Cruise) -> Target:
     dt = 0.05 if self.t_last is None else min(max(t - self.t_last, 0.0), 0.5)
     self.t_last = t
     tracks = [trk for trk in radar.tracks if trk.valid]
@@ -549,8 +612,15 @@ class FusedTargetSelector(TargetSelector):
     self.base_stands = False  # the radar selector's target is a standing radar track (for the replay tools)
     if self.params.fuse_stand_confirm and base.present and ego.v_ego >= VETO_MIN_V:
       vetoed = self._unconfirmed_standing(base, t, tracks, lead, cams, ego)
+    if self.params.fuse_stand_confirm and ego.v_ego >= VETO_MIN_V and self.floor_sel is not None:
+      floor = self._floor_target(t, radar, cam_objects, ego, cruise, tracks, lead, cams)
       if vetoed:
-        base = NO_TARGET  # the radar selector's standing target without a camera that confirms it
+        base = floor  # the radar selector's standing target without a camera that confirms it: the radar selector's target without it
+    elif vetoed:
+      base = NO_TARGET
+    if self.floor_on and not (self.params.fuse_stand_confirm and ego.v_ego >= VETO_MIN_V):
+      self.floor_sel.reset()
+      self.floor_on = False
     lead_cand = self._comma_candidate(lead, tracks, cams, ego, curv, t)
     comma_t = self._stream_step(self.comma, lead_cand, t, dt, ego, tracks, curv)
     car_cand = self._car_candidate(cams, tracks, lead_cand, ego, curv, t) if cams else None
@@ -566,7 +636,7 @@ class FusedTargetSelector(TargetSelector):
       elif self._same_object(pick, tgt, pick_name == 'radar', ego):
         if pick_name != 'radar' and pick.source == TargetSource.CAMERA and tgt.source == TargetSource.RADAR:
           pick, pick_name = tgt, name  # the same car: the one with the radar track's values
-      elif not self._standing(pick, ego) and self._standing(tgt, ego) and tgt.d_rel < pick.d_rel:
+      elif not self._standing(pick, ego) and self._standing(tgt, ego) and tgt.d_rel < pick.d_rel and not self._radard_vouches(tgt, lead, ego):
         continue  # a standing object nearer than a moving lead is clutter in front of it, not an obstacle in the lane
       elif tgt.d_rel < pick.d_rel:
         pick, pick_name = tgt, name
