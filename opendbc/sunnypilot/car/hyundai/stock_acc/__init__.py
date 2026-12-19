@@ -10,7 +10,34 @@ Keep this module light: the planner imports it to read the flag.
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
-PARAM_KEY = "HyundaiStockLikeAcc"
+PARAM_KEY = "HyundaiStockLikeAcc"  # INT: 0 openpilot's own cruise, 1 the frozen copy of the car's cruise, 2 the tuned controller
+TUNE_PARAM_KEY = "HyundaiStockAccTune"  # STRING: JSON object with the live tuning of the tuned controller (params.py)
+
+MODE_OFF, MODE_COPY, MODE_TUNED = 0, 1, 2
+
+
+def stock_like_acc_mode(value) -> int:
+  """The mode of the param value (an int; a "1" or "0" stored when the param was a bool reads as 1 and 0; bytes and str are read
+  too). Any other value is 0: the car stays on openpilot's own cruise."""
+  try:
+    mode = int(value)
+  except (TypeError, ValueError):
+    return MODE_OFF
+  return mode if mode in (MODE_COPY, MODE_TUNED) else MODE_OFF
+
+
+# The JSON text of the live tuning, handed from setup_interfaces to the car controller of the same process (CarParamsSP has no field
+# for it). Set only when the mode is MODE_TUNED; the copy never gets it.
+_live_tune: str | None = None
+
+
+def set_live_tune(text) -> None:
+  global _live_tune
+  _live_tune = text if isinstance(text, (str, bytes)) else None
+
+
+def get_live_tune():
+  return _live_tune
 
 
 def stock_like_acc_allowed(CP, CP_SP) -> bool:
@@ -31,3 +58,8 @@ def stock_like_acc_allowed(CP, CP_SP) -> bool:
 def stock_like_acc_enabled(CP, CP_SP) -> bool:
   """True when the flag is set (read once at start; CarParamsSP.flags bits are brand-specific, so check the brand)."""
   return CP.brand == "hyundai" and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC)
+
+
+def stock_like_acc_tuned(CP, CP_SP) -> bool:
+  """True when the mode runs the tuned controller (controller 3) instead of the frozen copy (controller 2)."""
+  return stock_like_acc_enabled(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_TUNED)

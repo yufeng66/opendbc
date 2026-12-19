@@ -1,8 +1,24 @@
 """
 Thresholds and limits of the stock-like cruise, in one place.
-"""
-from dataclasses import dataclass
 
+Two parameter sets exist:
+  DEFAULT_PARAMS  the copy of the car's own cruise (HyundaiStockLikeAcc = 1, controller 2). FROZEN: it is not touched again
+                  unless a major problem shows up (tests/test_stock_acc_freeze.py pins it and the bytes it sends).
+  TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 2, controller 3): the same classes with this set. All tuning goes here
+                  and in the new parameters of StockAccParams.
+
+RULE for every tuning feature: it is a new field of StockAccParams whose DEFAULT_PARAMS value switches the feature off, so that the
+code path of the copy stays what it was (identity, None, 0, off). TUNED_PARAMS then turns it on. A feature that cannot be written
+that way is a change of the copy and needs the user's decision first. A tunable number also gets an entry in TUNABLE with its valid
+range, so the live tuning (HyundaiStockAccTune) can set it for the tuned controller only.
+"""
+import json
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, fields, replace
+from typing import Any
+
+from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import CarControllerParams
 
 
@@ -50,3 +66,88 @@ class StockAccParams:
 
 
 DEFAULT_PARAMS = StockAccParams()
+
+# the tuned controller's set; the tuning features and their values come here (see the RULE above)
+TUNED_PARAMS = replace(DEFAULT_PARAMS)
+
+
+# *** live tuning (controller 3 only) ***
+# The param HyundaiStockAccTune holds a JSON object, for example {"speed_profile": "B", "accel_max": 1.5}. At card start its keys
+# replace the fields of TUNED_PARAMS. A key that is not in TUNABLE, has the wrong type or lies outside its range is ignored (the
+# built-in value stays) with one error line that names the key. Nothing here can fault the car. The copy (controller 2) never reads it.
+# Not tunable: the radar and input fault timing (radar_stale_s, radar_fault_s, input_recover_s, radar_empty_*): they guard against a
+# silent radar and change only with the code.
+
+def _bool() -> Callable[[Any], bool]:
+  def check(v):
+    if not isinstance(v, bool):
+      raise ValueError("not true or false")
+    return v
+  return check
+
+
+def _float(lo: float, hi: float) -> Callable[[Any], float]:
+  def check(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+      raise ValueError("not a number")
+    if not math.isfinite(v):
+      raise ValueError("not finite")
+    if not lo <= v <= hi:
+      raise ValueError(f"outside [{lo}, {hi}]")
+    return float(v)
+  return check
+
+
+def _choice(*choices: str) -> Callable[[Any], str]:
+  def check(v):
+    if v not in choices or not isinstance(v, str):
+      raise ValueError(f"not one of {list(choices)}")
+    return v
+  return check
+
+
+# field name -> function that returns the checked (and converted) value or raises ValueError with the reason
+TUNABLE: dict[str, Callable[[Any], Any]] = {
+  "cluster_from_selector": _bool(),
+  "speed_profile": _choice("A", "B"),
+  "gap3_profile": _choice("auto", "rise", "flat"),
+  "hold_without_target": _bool(),
+  "camera_stale_s": _float(0.1, 1.0),
+  # the limits of the cruise frame: only narrower than the car's (the panda's) range
+  "accel_min": _float(CarControllerParams.ACCEL_MIN, -0.5),
+  "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),
+  "jerk_max": _float(1.0, 12.7),
+  "comfort_max": _float(0.0, 1.26),
+}
+
+
+def apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccParams:
+  """base with the keys of the JSON text that are valid; every other key is ignored with one error line."""
+  if isinstance(text, bytes):
+    text = text.decode("utf-8", errors="replace")
+  if text is None or not text.strip():
+    return base
+
+  def reject(constant):  # json accepts NaN / Infinity by default
+    raise ValueError(f"not allowed: {constant}")
+
+  try:
+    tune = json.loads(text, parse_constant=reject)
+    if not isinstance(tune, dict):
+      raise ValueError("not a JSON object")
+  except ValueError as e:
+    carlog.error({"event": "stock-like cruise tune ignored", "key": "<json>", "reason": str(e)})
+    return base
+  valid = {f.name for f in fields(base)}
+  changes = {}
+  for key, value in tune.items():
+    check = TUNABLE.get(key)
+    if check is None or key not in valid:
+      carlog.error({"event": "stock-like cruise tune ignored", "key": key,
+                    "reason": "not tunable" if key in valid else "unknown key"})
+      continue
+    try:
+      changes[key] = check(value)
+    except ValueError as e:
+      carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e)})
+  return replace(base, **changes) if changes else base

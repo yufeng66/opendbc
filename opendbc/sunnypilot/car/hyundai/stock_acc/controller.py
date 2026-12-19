@@ -51,16 +51,17 @@ Known behaviors, accepted (third review of 2026-12-18):
   - After a stall of the car process of 0.25 s or more, the selector's in-path and out-of-path wait times (T_IN, T_OUT) are
     met in the first radar cycle after it (they count CAN time).
 """
+import dataclasses
 import math
 
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData, CanLeadData, LeadData
 from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalState
-from opendbc.sunnypilot.car.hyundai.stock_acc import stock_like_acc_enabled
+from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_tuned
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, StockAccParams, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
 
@@ -296,8 +297,14 @@ class StockLikeAccCarController:
   def __init__(self, CP, CP_SP):
     self.stock_acc: StockLikeAcc | None = None
     if stock_like_acc_enabled(CP, CP_SP):
-      # one target selector and one law per card start (the law keeps the gap-level changes of the drive)
-      self.stock_acc = StockLikeAcc(CP, params=DEFAULT_PARAMS)
+      # controller 2 (the frozen copy) runs DEFAULT_PARAMS; controller 3 (the tuned one) runs TUNED_PARAMS with the live tuning
+      # (HyundaiStockAccTune). One target selector and one law per card start (the law keeps the gap-level changes of the drive)
+      tuned = stock_like_acc_tuned(CP, CP_SP)
+      params = apply_live_tune(TUNED_PARAMS, get_live_tune()) if tuned else DEFAULT_PARAMS
+      # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
+      carlog.info({"event": "stock-like cruise start", "controller": "tuned" if tuned else "copy",
+                   "params": dataclasses.asdict(params)})
+      self.stock_acc = StockLikeAcc(CP, params=params)
 
   @property
   def stock_acc_active(self) -> bool:
