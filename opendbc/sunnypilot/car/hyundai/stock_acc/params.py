@@ -91,6 +91,9 @@ class StockAccParams:
   # car camera object, slow or standing, in the lane); off = the copy's takes.
   fuse_keep_s: float = 1.5
   fuse_stand_confirm: bool = False
+  # bend_lead: a lead on a moving radar track that radard matched (radar = True, model probability 0.7 or more) is followed also where a bend
+  # puts it off the straight path (fusion.py BEND_LEAD_*); off = the straight window and the lateral limit of the copy
+  bend_lead: bool = False
 
   # --- tuning of the law (tuning.py); every field's DEFAULT_PARAMS value is off
   # item 2, gradual acceleration: accel_ju_scale multiplies the positive jerk limit while aReqValue >= 0; accel_snap (m/s^4) is the rate
@@ -175,6 +178,7 @@ TUNED_PARAMS = replace(
   fuse_far_take_m=200.0,
   fuse_keep_s=1.5,
   fuse_stand_confirm=True,
+  bend_lead=True,
   # item 2, gradual acceleration: lower positive jerk, an S-curve start, a cap on the request that falls with speed
   accel_ju_scale=0.75,
   accel_snap=1.2,
@@ -309,6 +313,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "fuse_far_sensors": _int(2, 3),
   "fuse_keep_s": _float(0.5, 3.0),
   "fuse_stand_confirm": _bool(),
+  "bend_lead": _bool(),
   # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and
   # leaves the law's ramp deeper than the output; braking changes come as their own features
   "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),

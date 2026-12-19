@@ -56,15 +56,19 @@ class Rig:
     self.out = self.acc.output
 
   def step(self, accel=0.0, v=None, lcs=LongCtrlState.pid, lead1=False, lead2=False, target=NO_TARGET, long_active=True, gas=False,
-           set_speed=25.0, lead1_ref="status", lead2_ref="status", dm=False):
+           set_speed=25.0, lead1_ref="status", lead2_ref="status", dm=False, raw1=False, raw2=False):
     acc = self.acc
     self.k += 1
     if v is not None:
       self.v = v
     acc.inputs.t_nanos = int(self.k * DT * 1e9) + 1_000_000_000
     acc.selector_target = target
-    acc.lead_ref = SimpleNamespace(status=lead1) if lead1_ref == "status" else lead1_ref
-    acc.lead_two_ref = SimpleNamespace(status=lead2) if lead2_ref == "status" else lead2_ref
+    # lead1 / lead2: a camera lead in view. With the fused selector it is a candidate that selector is building up (selector.pending), and the
+    # comma camera's raw status follows it; raw1 / raw2: the raw status alone (a lead that the selector refuses)
+    acc.lead_ref = SimpleNamespace(status=lead1 or raw1) if lead1_ref == "status" else lead1_ref
+    acc.lead_two_ref = SimpleNamespace(status=lead2 or raw2) if lead2_ref == "status" else lead2_ref
+    if hasattr(acc.selector, "pending"):
+      acc.selector.pending = bool(lead1 or lead2)
     CC = SimpleNamespace(enabled=True, longActive=long_active, driverMonitoringEscalation=dm,
                          actuators=SimpleNamespace(accel=accel, longControlState=lcs), cruiseControl=SimpleNamespace(override=False),
                          hudControl=SimpleNamespace(setSpeed=set_speed, leadDistanceBars=3))
@@ -181,8 +185,8 @@ class TestGate(unittest.TestCase):
     self.assertTrue(r.on)
 
   def test_lead_in_view_keeps_the_gate_off_at_any_depth(self):
-    cases = (("comma leadOne", dict(lead1=True)), ("comma leadTwo", dict(lead2=True)), ("controller 3's own target", dict(target=LEAD)),
-             ("unreadable leadOne", dict(lead1_ref=None)), ("no status in leadTwo", dict(lead2_ref={})))
+    cases = (("a camera lead being built up (leadOne)", dict(lead1=True)), ("a camera lead being built up (leadTwo)", dict(lead2=True)),
+             ("controller 3's own target", dict(target=LEAD)))
     for name, kw in cases:
       for a in (-0.31, -0.5, -1.0, -2.0, -3.5):
         with self.subTest(name=name, a=a):
@@ -190,6 +194,39 @@ class TestGate(unittest.TestCase):
           r.run(5, accel=a, **kw)
           self.assertFalse(r.on)
           self.assertEqual(r.acc.net_bound, math.inf)
+
+  def test_a_comma_lead_that_the_fused_selector_refuses_does_not_block_the_gate(self):
+    # round 7: the raw leadOne / leadTwo status alone (the selector has no target and no candidate) is no lead in view
+    for kw in (dict(raw1=True), dict(raw2=True), dict(raw1=True, raw2=True), dict(lead1_ref=None), dict(lead2_ref={})):
+      for a in (-0.31, -1.0, -3.5):
+        with self.subTest(kw=kw, a=a):
+          r = Rig(NET_GATE)
+          r.run(5, accel=a, **kw)
+          self.assertTrue(r.on)
+          self.assertEqual(r.acc.net_bound, a)
+
+  def test_without_the_fused_selector_the_raw_comma_status_blocks_as_before(self):
+    p = make_params(fuse_cameras=False)
+    cases = (("comma leadOne", dict(raw1=True)), ("comma leadTwo", dict(raw2=True)), ("controller 3's own target", dict(target=LEAD)),
+             ("unreadable leadOne", dict(lead1_ref=None)), ("no status in leadTwo", dict(lead2_ref={})))
+    for name, kw in cases:
+      for a in (-0.31, -1.0, -3.5):
+        with self.subTest(name=name, a=a):
+          r = Rig(p)
+          self.assertFalse(hasattr(r.acc.selector, "pending"))
+          r.run(5, accel=a, **kw)
+          self.assertFalse(r.on)
+          self.assertEqual(r.acc.net_bound, math.inf)
+
+  def test_a_failed_fused_selector_falls_back_to_the_raw_comma_status(self):
+    r = Rig(NET_GATE)
+    r.acc.selector.failed = True
+    r.run(5, accel=-1.0, raw1=True)
+    self.assertFalse(r.on)
+    r2 = Rig(NET_GATE)
+    r2.acc.selector.failed = True
+    r2.run(5, accel=-1.0)
+    self.assertTrue(r2.on)
 
   def test_a_vision_only_lead_that_appears_after_the_start_leaves_the_gate_on(self):
     # the latch: the lead of the comma camera (no controller 3 target) appears at the brake's depth, at the start nothing was in view
@@ -372,8 +409,10 @@ class TestInterface(unittest.TestCase):
     CC = SimpleNamespace(enabled=True, longActive=True, driverMonitoringEscalation=False,
                          actuators=SimpleNamespace(accel=-1.0, longControlState=LongCtrlState.pid), cruiseControl=SimpleNamespace(override=False),
                          hudControl=SimpleNamespace(setSpeed=25.0, leadDistanceBars=3))
-    for status, expect in ((True, False), (False, True)):
+    # round 7: the raw status reaches the controller but is no lead in view for the gate while the fused selector has no candidate
+    for status, pending, expect in ((True, False, True), (False, False, True), (True, True, False), (False, True, False)):
       acc.net_on = False
+      acc.selector.pending = pending
       cc.lead_one, cc.lead_two = SimpleNamespace(status=False), SimpleNamespace(status=status)
       cc.frame = 0
       cc.update_stock_acc(CC, fake_cs())
@@ -725,8 +764,9 @@ class TestScenes(unittest.TestCase):
     CC.hudControl.leadDistanceBars = 3
     CC_SP = structs.CarControlSP()
     CS = fake_cs()
-    for status, on in ((True, False), (False, True)):
+    for status, pending, on in ((True, False, True), (False, False, True), (True, True, False)):
       acc.net_on = False
+      acc.selector.pending = pending  # round 7: the raw status alone is no lead in view; a candidate of the fused selector is
       CC_SP.leadOne.status = status
       CC_SP.leadTwo.status = False
       cc.update_lead_data(CC_SP)
@@ -735,11 +775,13 @@ class TestScenes(unittest.TestCase):
       self.assertFalse(acc.faulted, acc.fault_reason)
       self.assertEqual(acc.net_on, on)
     CC_SP.leadOne.status = False
-    CC_SP.leadTwo.status = True  # leadTwo alone is a lead too
+    CC_SP.leadTwo.status = True
     acc.net_on = False
+    acc.selector.pending = True
     cc.update_lead_data(CC_SP)
     cc.update_stock_acc(CC, CS)
     self.assertFalse(acc.net_on)
+    acc.selector.pending = False
     # the planner's stopping state, as a real enum
     CC_SP.leadTwo.status = False
     cc.update_lead_data(CC_SP)

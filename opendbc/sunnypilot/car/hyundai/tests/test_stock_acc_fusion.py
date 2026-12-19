@@ -831,12 +831,29 @@ class TestFourthReview(unittest.TestCase):
     # the tolerance grows only where the path arc (the yaw rate) explains the offset; no bend (yaw 0) and the offset is not explained
     d_arc = StockTargetSelector().p['D_ARC']
     for d, y, dy, bend, expect in ((30.0, 3.0, 1.1, True, True), (20.0, 3.5, 1.2, True, True), (50.0, 3.5, 1.3, True, True), (30.0, 1.0, 1.1, True, False),
-                                   (30.0, 3.0, 1.9, True, False), (30.0, 3.0, 1.1, False, False), (50.0, 8.0, 1.3, False, False)):
+                                   (30.0, 3.0, 1.9, True, False), (30.0, 5.0, 1.1, False, False), (50.0, 8.0, 1.3, False, False)):
       with self.subTest(d=d, y=y, dy=dy, bend=bend):
         trk = rtrack(7, d, y=y, v=-5.0, motion=2, lane=0, q=60)
         yaw = math.degrees(2.0 * y / min(d, d_arc) ** 2 * 15.0) if bend else 0.0  # curvature of the arc through (d, y), at 15 m/s
         out = Run().run(40, tracks=[trk], cams=[cam_obj(d * 0.98, y=y - dy, v=-5.0)], v=15.0, yaw_deg=yaw)
         self.assertEqual(out[-1].present and out[-1].track_id == 7, expect)
+
+  def test_the_bend_tolerance_holds_while_the_yaw_rate_lags_behind_the_path(self):
+    # round 7: the yaw rate ramps over 1 s while the path ahead already curves (a bend entry): the track 3.5 m off the centre line at 30 m is
+    # inside W_OUT + W_D_OUT * d + BEND_PATH_MARGIN (2.0 m) at yaw 0, and a car-camera object 1.1 m from it is followed all through the ramp
+    d, y, dy = 30.0, 3.5, 1.1
+    yaw_full = math.degrees(2.0 * y / min(d, StockTargetSelector().p['D_ARC']) ** 2 * 15.0)
+    trk = rtrack(7, d, y=y, v=-5.0, motion=2, lane=0, q=60)
+    cams = [cam_obj(d * 0.98, y=y - dy, v=-5.0)]
+
+    def ramp(n):
+      r = Run()
+      return [r.step(tracks=[trk], cams=cams, v=15.0, yaw_deg=yaw_full * min(k * 0.05 / 1.0, 1.0)) for k in range(n)]
+    out = ramp(60)
+    self.assertTrue(all(o.present and o.track_id == 7 for o in out[10:]))
+    with mock.patch(FUSION + ".BEND_PATH_MARGIN", 1.0):  # the old margin: not followed while the yaw rate lags
+      out = ramp(60)
+      self.assertFalse(all(o.present and o.track_id == 7 for o in out[10:30]))
 
   def test_radard_vouches_only_for_a_track_at_its_own_lateral_place(self):
     # radard's lead is a parked car on the shoulder (y 1.9, matched to its own track A); a standing clutter track C in the lane is within
@@ -1188,6 +1205,174 @@ class TestSecondReview(unittest.TestCase):
     self.assertEqual((out[-1].track_id, out[-1].d_rel), (1, 60.0))
 
 
+class TestSeventhReview(unittest.TestCase):
+  """round 7: association first, a missing cycle bridged, three sensors wait the plain time, the wait kept down to 18.5 m/s, bend_lead"""
+
+  STAND = dict(v=-28.0, motion=1, lane=2, q=90)
+
+  def first_take(self, run, n=60, **kw):
+    out = run.run(n, **kw)
+    return next((i for i, o in enumerate(out) if o.present), None), out
+
+  def test_a_stopped_car_with_a_persistent_lateral_offset_of_the_vision_lead_is_taken(self):
+    # a vision-only lead (radar False) that is off the radar track by 0.9 ... 1.5 m for ever (the model's lateral error): taken, the wait of 0.6 s
+    for off, expect in ((0.0, True), (0.9, True), (1.1, True), (1.5, True), (1.7, True), (1.9, False), (2.2, False)):
+      stand = rtrack(11, 80.0, y=0.2, **self.STAND)
+      with self.subTest(off=off):
+        k, out = self.first_take(Run(), tracks=[stand], ld=lead(77.0, v=-28.0, y=0.2 + off, radar=False), v=28.0)
+        self.assertEqual(k is not None, expect)
+        if expect:
+          self.assertEqual(out[k].track_id, 11)
+          self.assertAlmostEqual((k + 1) * 0.05, 0.6, delta=0.06)
+
+  def test_the_lateral_gate_of_a_vision_lead_grows_with_the_distance(self):
+    # 1.5 m up to 50 m, 2.0 m from 100 m
+    for d, off, expect in ((40.0, 1.45, True), (40.0, 1.6, False), (75.0, 1.7, True), (75.0, 1.9, False), (100.0, 1.95, True), (100.0, 2.1, False)):
+      stand = rtrack(11, d + 3.0, y=0.0, **self.STAND)  # (the lead's own |y| is limited to FUSE_MAX_Y, 2 m, beside this)
+      with self.subTest(d=d, off=off):
+        k, _ = self.first_take(Run(), tracks=[stand], ld=lead(d, v=-28.0, y=off, radar=False), v=28.0)
+        self.assertEqual(k is not None, expect)
+
+  def test_a_radar_lead_takes_a_standing_track_only_within_1_m_inclusive(self):
+    for off, expect in ((0.0, True), (1.0, True), (1.05, False), (1.5, False)):
+      stand = rtrack(11, 80.0, y=0.2, **self.STAND)
+      with self.subTest(off=off):
+        k, _ = self.first_take(Run(), tracks=[stand], ld=lead(80.0, v=-28.0, y=0.2 + off, radar=True), v=28.0)
+        self.assertEqual(k is not None, expect)
+
+  def test_the_best_fitting_standing_track_is_picked_before_the_checks(self):
+    # the parked car at the lane edge has its own track A (y 1.9), the clutter C (y 0.1) is 1.8 m from the lead: A fits, and A fails the lane
+    # checks, so nothing is taken (C is not the next best). Without A, C is 1.8 m off: beyond the gate at this distance.
+    C = rtrack(3, 71.5, y=0.1, **self.STAND)
+    A = rtrack(5, 70.0, y=1.9, lane=0, v=-28.0, motion=1, q=90)
+    E = rtrack(6, 70.5, y=2.6, lane=0, v=-28.0, motion=1, q=90)
+    for radar in (False, True):
+      for tracks in ([C, A, E], [C, A], [C, E], [C]):
+        with self.subTest(radar=radar, n=len(tracks)):
+          k, _ = self.first_take(Run(), tracks=tracks, ld=lead(70.0, v=-27.5, y=1.9, radar=radar), v=28.0)
+          self.assertIsNone(k)
+    # the best fit that fails the checks is no reason to take the next one: A (y 1.3, not in the ego lane by the radar's flag) fits a lead at
+    # y 1.0 better than the in-lane clutter C2 (y 0.0, 1.0 m off, inside the gate)
+    A2 = rtrack(8, 70.0, y=1.3, lane=0, v=-28.0, motion=1, q=90)
+    C2 = rtrack(9, 71.0, y=0.0, **self.STAND)
+    k, _ = self.first_take(Run(), tracks=[A2, C2], ld=lead(70.0, v=-27.5, y=1.0, radar=False), v=28.0)
+    self.assertIsNone(k)
+    k, _ = self.first_take(Run(), tracks=[C2], ld=lead(70.0, v=-27.5, y=1.0, radar=False), v=28.0)
+    self.assertIsNotNone(k)  # (without A2 the clutter is the object)
+    # the real queue car of route 00000134 (t 8227): radard's own track (y equal to the lead's) is in the lane but of quality 34; a second track
+    # of the same car (q 87, 0.5 m beside it) is taken, as before: a low quality is passed over, only a track outside the lane ends the search
+    T1 = rtrack(6183, 70.0, y=-0.9, v=-16.0, motion=1, lane=2, q=34)
+    T2 = rtrack(6085, 72.0, y=-1.4, v=-16.0, motion=1, lane=2, q=87)
+    k, out = self.first_take(Run(), tracks=[T1, T2], ld=lead(70.0, v=-16.0, y=-0.9, radar=True), v=16.0)
+    self.assertIsNotNone(k)
+    self.assertEqual(out[-1].track_id, 6085)
+    k, _ = self.first_take(Run(), tracks=[T1], ld=lead(70.0, v=-16.0, y=-0.9, radar=True), v=16.0)
+    self.assertIsNone(k)  # the low quality track alone is no stopped car
+    # a good in-lane track nearer to the lead's place than the clutter wins
+    G = rtrack(7, 70.0, y=0.3, **self.STAND)
+    k, out = self.first_take(Run(), tracks=[C, G], ld=lead(70.0, v=-27.5, y=0.3, radar=True), v=28.0)
+    self.assertEqual(out[-1].track_id, 7)
+
+  def test_one_missing_cycle_is_bridged_a_flicker_is_not(self):
+    stand = rtrack(11, 80.0, y=0.2, **self.STAND)
+    ld = lead(77.0, v=-28.0, y=0.2, radar=False)
+
+    def run_pattern(period):
+      r, out = Run(), []
+      for k in range(80):
+        out.append(r.step(tracks=[stand], ld=None if period and k % period == 0 and k > 0 else ld, v=28.0))
+      return next((i for i, o in enumerate(out) if o.present), None)
+    self.assertIsNotNone(run_pattern(0))
+    for period in (24, 16, 12, 10, 9, 8):
+      with self.subTest(period=period):
+        k = run_pattern(period)
+        self.assertIsNotNone(k)
+        self.assertLessEqual((k + 1) * 0.05, 0.85)
+    for period in (7, 6, 4, 3, 2):
+      with self.subTest(period=period):
+        self.assertIsNone(run_pattern(period))
+    # two missing cycles in a row are no bridge
+    r, out = Run(), []
+    for k in range(80):
+      out.append(r.step(tracks=[stand], ld=None if k in (7, 8) else ld, v=28.0))
+    self.assertTrue(out[-1].present)  # it is taken later, from a new start: 0.6 s after cycle 8
+    self.assertFalse(any(o.present for o in out[:20]))
+
+  def test_three_sensors_on_a_standing_object_wait_the_plain_time_at_any_speed(self):
+    stand = rtrack(11, 80.0, y=0.2, **self.STAND)
+    cams = [cam_obj(76.0, y=0.2, v=-28.0, status=0x2d)]
+    k, _ = self.first_take(Run(), tracks=[stand], cams=cams, ld=lead(77.0, v=-28.0, y=0.2, radar=False), v=28.0)
+    self.assertAlmostEqual((k + 1) * 0.05, 0.3, delta=0.06)
+    # two sensors: 0.6 s
+    k, _ = self.first_take(Run(), tracks=[stand], ld=lead(77.0, v=-28.0, y=0.2, radar=False), v=28.0)
+    self.assertAlmostEqual((k + 1) * 0.05, 0.6, delta=0.06)
+    # the constant is the one knob: STAND_TAKE3_S = STAND_TAKE_S gives the 0.6 s back
+    with mock.patch(FUSION + ".STAND_TAKE3_S", 0.6):
+      k, _ = self.first_take(Run(), tracks=[stand], cams=cams, ld=lead(77.0, v=-28.0, y=0.2, radar=False), v=28.0)
+      self.assertAlmostEqual((k + 1) * 0.05, 0.6, delta=0.06)
+
+  def test_the_wait_of_a_standing_candidate_is_kept_down_to_18_5_m_s(self):
+    stand = rtrack(11, 100.0, y=0.2, v=-19.0, motion=1, lane=2, q=90)
+    ld = lead(97.0, v=-19.0, y=0.2, radar=False)
+    # started at 20.5 m/s, the speed falls below 20 (no cliff): still 0.6 s
+    r, out = Run(), []
+    for k in range(40):
+      out.append(r.step(tracks=[stand], ld=ld, v=20.5 if k < 3 else 19.0))
+    k = next(i for i, o in enumerate(out) if o.present)
+    self.assertAlmostEqual((k + 1) * 0.05, 0.6, delta=0.06)
+    # below 18.5 it is dropped: the plain wait
+    r, out = Run(), []
+    for k in range(40):
+      out.append(r.step(tracks=[rtrack(11, 100.0, y=0.2, v=-18.0, motion=1, lane=2, q=90)], ld=lead(97.0, v=-18.0, y=0.2, radar=False),
+                        v=20.5 if k < 2 else 18.0))
+    k = next(i for i, o in enumerate(out) if o.present)
+    self.assertAlmostEqual((k + 1) * 0.05, 0.3, delta=0.06)
+    # started at 19 m/s: the plain wait (the border is 20 on the way up)
+    k, _ = self.first_take(Run(), tracks=[stand], ld=ld, v=19.0)
+    self.assertAlmostEqual((k + 1) * 0.05, 0.3, delta=0.06)
+
+  def bend_scene(self, prob=0.9, radar=True, y=-14.7, d=70.0, v_rel=-10.0, motion=2, **params):
+    trk = rtrack(10051, d, y=y, v=v_rel, motion=motion, lane=0, q=80)
+    r = Run(dataclasses.replace(TUNED_PARAMS, **params))
+    return r.run(30, tracks=[trk], ld=lead(d, v=v_rel, y=y, prob=prob, radar=radar), v=24.0)
+
+  def test_a_sure_radar_lead_on_a_moving_track_in_a_bend_is_taken_off_the_straight_path(self):
+    self.assertTrue(TUNED_PARAMS.bend_lead and not DEFAULT_PARAMS.bend_lead)
+    out = self.bend_scene()
+    self.assertTrue(out[-1].present and out[-1].track_id == 10051)
+    k = next(i for i, o in enumerate(out) if o.present)
+    self.assertAlmostEqual((k + 1) * 0.05, 0.3, delta=0.06)
+    # not with the param off, a lead that is not sure, a vision-only lead, a standing track, or an offset a 150 m bend does not make
+    for name, kw in (("param off", dict(bend_lead=False)), ("prob 0.6", dict(prob=0.6)), ("vision only", dict(radar=False)),
+                     ("standing", dict(v_rel=-24.0, motion=1)), ("too far off", dict(y=-25.0)), ("near and off", dict(y=-8.0, d=30.0))):
+      with self.subTest(name):
+        out = self.bend_scene(**kw)
+        self.assertFalse(any(o.present for o in out))
+    # the limit is 1 m + d^2 / 300: at 60 m, 13 m
+    self.assertTrue(self.bend_scene(y=-12.9, d=60.0)[-1].present)
+    self.assertFalse(self.bend_scene(y=-13.5, d=60.0)[-1].present)
+
+  def test_a_bend_lead_without_a_radar_track_is_no_candidate(self):
+    # a sure radar lead far off the straight path whose track is not in the list (or not a match): the camera values never make a target
+    cams = [cam_obj(68.0, y=-12.0, v=-10.0)]
+    for tracks in ([], [rtrack(5, 69.0, y=-3.0, v=-10.0, motion=2, lane=0, q=80)]):
+      out = Run().run(40, tracks=tracks, cams=cams, ld=lead(70.0, v=-10.0, y=-12.0, prob=0.9, radar=True), v=24.0)
+      self.assertFalse(any(o.present for o in out))
+
+  def test_the_selector_reports_a_candidate_being_built_up(self):
+    r = Run()
+    stand = rtrack(11, 80.0, y=0.2, **self.STAND)
+    self.assertFalse(r.sel.pending)
+    r.step(tracks=[stand], ld=lead(77.0, v=-28.0, y=0.2, radar=False), v=28.0)
+    self.assertTrue(r.sel.pending)  # seen, not taken
+    # a comma lead that is refused (a vision-only lead with no second sensor) is no candidate
+    r = Run()
+    r.run(10, tracks=[], ld=lead(60.0, v=-5.0, y=0.0, radar=False), v=15.0)
+    self.assertFalse(r.sel.pending)
+    r.run(10, tracks=[], ld=None, v=15.0)
+    self.assertFalse(r.sel.pending)
+
+
 class TestParams(unittest.TestCase):
   def test_the_copy_has_the_fusion_off_and_the_tuned_set_has_it_on(self):
     self.assertFalse(DEFAULT_PARAMS.fuse_cameras)
@@ -1196,6 +1381,8 @@ class TestParams(unittest.TestCase):
     self.assertTrue(TUNED_PARAMS.fuse_cameras and TUNED_PARAMS.fuse_car_camera)
     self.assertEqual((TUNED_PARAMS.fuse_take_s, TUNED_PARAMS.fuse_far_take_m, TUNED_PARAMS.fuse_far_sensors), (0.3, 200.0, 2))
     self.assertEqual((TUNED_PARAMS.fuse_keep_s, TUNED_PARAMS.fuse_stand_confirm), (1.5, True))
+    self.assertEqual((TUNED_PARAMS.bend_lead, DEFAULT_PARAMS.bend_lead), (True, False))
+    self.assertFalse(apply_live_tune(TUNED_PARAMS, '{"bend_lead": false}').bend_lead)
     self.assertEqual((DEFAULT_PARAMS.fuse_keep_s, DEFAULT_PARAMS.fuse_stand_confirm), (1.5, False))  # the copy never reads them
 
   def test_live_tune_of_the_fusion(self):
@@ -1210,7 +1397,7 @@ class TestParams(unittest.TestCase):
                        ("fuse_far_take_m", 210.0),
                        ("fuse_keep_s", 0.1), ("fuse_keep_s", 5.0), ("fuse_stand_confirm", 1),
                        ("fuse_far_sensors", 1), ("fuse_far_sensors", 4), ("fuse_far_sensors", 2.5), ("fuse_far_sensors", True),
-                       ("fuse_cameras", 1), ("fuse_car_camera", "yes")):
+                       ("fuse_cameras", 1), ("fuse_car_camera", "yes"), ("bend_lead", 1)):
       with self.subTest(key=key, value=value), self.assertLogs("carlog", "ERROR") as cm:
         out = apply_live_tune(TUNED_PARAMS, '{"%s": %s}' % (key, repr(value).replace("'", '"').lower() if isinstance(value, (bool, str)) else value))
         self.assertEqual(out, TUNED_PARAMS)
@@ -1218,7 +1405,8 @@ class TestParams(unittest.TestCase):
         self.assertEqual(cm.records[0].msg["key"], key)
 
   def test_every_new_field_is_tunable_and_its_defaults_pass_the_check(self):
-    for key in ("fuse_cameras", "fuse_car_camera", "fuse_take_s", "fuse_far_take_m", "fuse_far_sensors", "fuse_keep_s", "fuse_stand_confirm"):
+    for key in ("fuse_cameras", "fuse_car_camera", "fuse_take_s", "fuse_far_take_m", "fuse_far_sensors", "fuse_keep_s", "fuse_stand_confirm",
+                "bend_lead"):
       self.assertIn(key, TUNABLE)
       for params in (DEFAULT_PARAMS, TUNED_PARAMS):
         self.assertEqual(TUNABLE[key](getattr(params, key)), getattr(params, key))

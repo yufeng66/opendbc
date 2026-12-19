@@ -45,6 +45,15 @@ comma lead matched to it), two of the three sensors agree and it is followed, wh
   (Decided 12-19 after the third review: the reviewers' radar_clutter scenes, radard matched to a standing clutter track with a moving track
   beyond it, are followed too. The real F1 event, a vision-only flicker, is not.)
 The radard override (a lead with radar = True and modelProb 0 below 4 m/s) names a radar point: it is no camera sighting.
+Seventh review (12-19): a stopped car is never refused for good. `_match` tries the standing tracks at the lead's place best fit first: a track
+outside the ego lane ends the search (a parked car at the lane edge is the object, not the clutter in the lane), an in-lane track of low
+quality or beyond the lateral gate is passed over (a second track on the same car). The gate is VOUCH_DY (1.0 m, inclusive) for a lead with
+radar = True and PLACE_DY (1.5 m up to 50 m, 2.0 m from 100 m) for a vision-only lead, whose own lateral error is larger. The wait of a standing
+candidate at speed (STAND_TAKE_S, 0.6 s) bridges one missing cycle after STAND_MISS_GAP cycles with the candidate (a miss every 7 cycles or oftener
+still resets it), keeps down to STAND_FAST_V - STAND_FAST_HYST (no cliff at 20 m/s) and is STAND_TAKE3_S (0.3 s) where radar, comma camera and car
+camera all show the object. BEND_PATH_MARGIN is 2.0 m (the yaw rate lags a bend entry). bend_lead (StockAccParams): a lead on a MOVING radar
+track that radard matched (radar = True, modelProb 0.7 or more) may stand off the straight path by 1 m + d^2 / (2 * 150 m): the straight window
+and FUSE_MAX_Y do not apply to that pair. `pending` tells the controller that a candidate is being built up (item 6's gate).
 
 Rules (parameters in StockAccParams, constants below):
   - Persistence: a lead is taken after fuse_take_s of continuous presence (the radar selector's own wait times T_IN / T_OUT do
@@ -114,8 +123,18 @@ CLUTTER_SKIP_CONFIRMED = False  # True: a standing radar track nearer than a mov
 STAND_FAST_V = 20.0     # m/s, from this ego speed a standing candidate needs STAND_TAKE_S of consecutive sightings (a flicker of a vision lead on
 #                         a standing radar return is no obstacle: overpass, sign gantry)
 STAND_TAKE_S = 0.6
-BEND_PATH_MARGIN = 1.0  # m, the car stream's lateral tolerance grows only for a track within W_OUT + W_D_OUT * d + this of the path
-VOUCH_DY = 1.0          # m, radard's matched lead vouches for a standing radar track only within this lateral distance
+STAND_TAKE3_S = 0.3     # s, the wait of a standing candidate that all three sensors show (radar, comma camera, car camera): no extra wait
+STAND_FAST_HYST = 1.5   # m/s, once a standing candidate waits STAND_TAKE_S, it keeps that wait down to STAND_FAST_V - this (no cliff at the border)
+STAND_MISS_GAP = 8      # cycles: the wait of a standing candidate bridges a missing cycle only after this many cycles with it (a miss every 7: reset)
+BEND_PATH_MARGIN = 2.0  # m, the car stream's lateral tolerance grows only for a track within W_OUT + W_D_OUT * d + this of the path
+VOUCH_DY = 1.0          # m, radard's matched lead (radar = True) takes a standing radar track only within this lateral distance (inclusive)
+PLACE_DY = (1.5, 2.0, 50.0, 100.0)  # m: the same for a vision-only lead (its y is the model's own, off the radar's by 1 m or more in 10-45 % of
+#                         the cycles at 40-130 m): (dy at d <= d0, dy at d >= d1, d0, d1), linear between. Set from the measured |dy| of in-lane standing pairs
+#                         (review10 ydiff3: p90 1.06-1.8 m at 20-60 m, 2.3 m at 60-80 m) and capped below the 1.8 m of a parked car at the lane edge
+#                         (s_edge), which a bound of 1.5 m at 50 m and 2.0 m at 100 m still rejects up to 64 m
+BEND_LEAD_PROB = 0.7    # a lead on a moving radar track (radar = True) at this model probability or more may stand off the straight path (bend_lead)
+BEND_LEAD_R = 150.0     # m, ... by up to BEND_LEAD_Y0 + d^2 / (2 R): the offset a bend of this radius or wider makes at its distance
+BEND_LEAD_Y0 = 1.0      # m
 CONFIRM_MIN_S = 0.1     # s, a camera must confirm a standing radar track this long before it counts
 STAND_HARD_V = (3.0, 0.06)  # a camera's speed must be within max(a, b * d) of a standing radar track's speed to confirm it
 LOW_STATUS = 0x28       # the car camera's in-lane status at low ego speed (below about 7 m/s it never shows 0x2d): a confirmation only
@@ -199,7 +218,8 @@ class _Stream:
     self.sm: tuple[float, float] | None = None  # smoothed (d, v) of a camera-only lead
     self.trk_id: int | None = None   # the radar track the source matched in the last cycle
     self.trk_v: float | None = None  # its speed in that cycle (the held track must not jump)
-    self.standing = False  # the candidate being built up stands (at speed: a longer wait, and no gap tolerance before the take)
+    self.standing = False  # the candidate being built up stands (at speed: a longer wait, and one missing cycle at most per STAND_MISS_GAP cycles)
+    self.since_miss = 0   # cycles with the candidate since the last missing cycle (a bridge needs STAND_MISS_GAP of them)
 
   def absent(self, dt: float) -> None:
     self.gap += dt
@@ -225,6 +245,7 @@ class FusedTargetSelector(TargetSelector):
     self.t_last: float | None = None
     self.comma = _Stream()
     self.car = _Stream()
+    self.pending = False  # a camera lead is being built up (seen, not taken yet): the controller's gate on the planner's braking reads it
     self._lead_vals: tuple | None = None
     self._lead_changed_t = 0.0
     self._log_t = -1e9
@@ -251,9 +272,24 @@ class FusedTargetSelector(TargetSelector):
       self._lead_changed_t = t
     elif t - self._lead_changed_t > FUSE_STALE_S:
       return NO_COMMA_LEAD
-    if not (1.0 < lead.d_rel < 300.0) or abs(lead.y_rel) > FUSE_MAX_Y or abs(lead.v_rel) >= FUSE_MAX_VREL:
+    if not (1.0 < lead.d_rel < 300.0) or abs(lead.v_rel) >= FUSE_MAX_VREL:
+      return NO_COMMA_LEAD
+    if abs(lead.y_rel) > FUSE_MAX_Y and not self._bend_lead(lead, lead.d_rel, lead.y_rel):
       return NO_COMMA_LEAD
     return lead
+
+  def _bend_lead(self, lead: CommaLead, d: float, y: float) -> bool:
+    """bend_lead: radard's lead (radar = True, a sure one) may stand off the straight path by the offset of a bend of radius BEND_LEAD_R or wider"""
+    return (self.params.bend_lead and lead.radar and lead.model_prob >= BEND_LEAD_PROB
+            and abs(y) <= BEND_LEAD_Y0 + d * d / (2.0 * BEND_LEAD_R))
+
+  @staticmethod
+  def _place_dy(lead: CommaLead) -> float:
+    """how far a standing radar track may lie off the camera lead's own lateral place"""
+    if lead.radar:
+      return VOUCH_DY
+    f = min(max((lead.d_rel - PLACE_DY[2]) / (PLACE_DY[3] - PLACE_DY[2]), 0.0), 1.0)
+    return PLACE_DY[0] + (PLACE_DY[1] - PLACE_DY[0]) * f
 
   def _path_off(self, trk: RadarTrack, curv: float) -> float:
     dc = min(trk.d_rel, self.p['D_ARC'])
@@ -273,32 +309,48 @@ class FusedTargetSelector(TargetSelector):
 
   def _match(self, lead: CommaLead, dd_rule, tracks, ego, curv, hold: int | None, hold_v: float | None = None):
     """the radar track at the comma lead's place (distance, lateral offset, speed) with the best score, or None. A standing track
-    only if the camera's own absolute speed looks standing; a moving track only inside the path's leave window. The track `hold`
-    (the last match) fits a window HOLD_WIDEN times wider and wins when it fits."""
+    only if the camera's own absolute speed looks standing; a moving track only inside the path's leave window (bend_lead: or, for a sure
+    radar lead, where a bend of radius BEND_LEAD_R or wider puts it). The track `hold` (the last match) fits a window HOLD_WIDEN times
+    wider and wins when it fits. A standing track: the best fitting ones are tried first (distance, lateral place, speed). A track outside
+    the ego lane that fits best ends the search (the lead is that car at the lane edge, not the clutter in the lane); an in-lane one of too
+    low a quality, or off the lead's own lateral place by more than _place_dy, is passed over."""
     d, y, v = lead.d_rel, lead.y_rel, lead.v_rel
     dd = max(dd_rule[0], dd_rule[1] * d)
     p = self.p
     cam_stands = abs(ego.v_ego + v) < STAND_CAM_V[0] + STAND_CAM_V[1] * d
+    gate = self._place_dy(lead)
     best, best_s = None, None
+    stands = []  # the standing tracks at the lead's place: (score, track, window factor)
     for trk in tracks:
       held = trk.track_id == hold and (hold_v is None or abs(trk.v_rel - hold_v) < HOLD_DV)  # the held track must not jump in speed
       w = HOLD_WIDEN if held else 1.0
       e_d = abs(trk.d_rel - d)
       e_y = abs(trk.y_rel - y)
       lim = max(dd * w, HOLD_TOL * max(d, trk.d_rel)) if held else dd
-      if e_d >= lim or e_y >= MATCH_DY * w or not self._track_ok(trk, ego, curv):
+      if e_d >= lim or e_y >= MATCH_DY * w:
         continue
       if ego.v_ego + trk.v_rel < ONCOMING_V:
         continue  # an oncoming track is no lead (another object), also the held one, every cycle
-      if self._stands(trk, ego) and (not cam_stands or abs(trk.v_rel - v) >= max(STAND_HARD_V[0], STAND_HARD_V[1] * d)):
-        continue  # a standing track only for a camera lead that stands too, at the track's own speed
-      if self._stands(trk, ego) and e_y >= VOUCH_DY:
-        continue  # ... and at the camera lead's own lateral place (a parked car at the lane edge is not the clutter in the lane)
-      if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel:
-        continue
       s = e_d / dd + e_y / MATCH_DY + 0.5 * min(abs(trk.v_rel - v), 20.0) / MATCH_DV - (100.0 if w > 1.0 else 0.0)
+      if self._stands(trk, ego):
+        if not cam_stands or abs(trk.v_rel - v) >= max(STAND_HARD_V[0], STAND_HARD_V[1] * d):
+          continue  # a standing track only for a camera lead that stands too, at the track's own speed
+        stands.append((s, trk, w))
+        continue
+      if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel and not self._bend_lead(lead, trk.d_rel, trk.y_rel):
+        continue
       if best_s is None or s < best_s:
         best, best_s = trk, s
+    # the standing tracks, the best fit first. One that lies outside the ego lane (the radar's flag, the path) is the object: the lead is
+    # not the clutter in the lane, and no other standing track is tried. One in the lane with too low a quality, or off the lead's own
+    # lateral place by more than the gate, is passed over (a second track on the same car)
+    for s, trk, w in sorted(stands, key=lambda x: x[0]):
+      if trk.lane_flag != LANE_FLAG_EGO or self._path_off(trk, curv) >= p['W_IN']:
+        break
+      if trk.track_quality >= p['Q_STAND'] and abs(trk.y_rel - y) <= gate * w + 1e-3:
+        if best_s is None or s < best_s:
+          best = trk
+        break
     return best
 
   @staticmethod
@@ -328,6 +380,8 @@ class FusedTargetSelector(TargetSelector):
       return None
     dd_rule = COMMA_RADAR_DD if lead.radar else COMMA_VISION_DD
     trk = self._match(lead, dd_rule, tracks, ego, curv, self.comma.trk_id, self.comma.trk_v)
+    if trk is None and abs(lead.y_rel) > FUSE_MAX_Y:
+      return None  # off the straight path (bend_lead): only on a moving radar track
     if trk is not None:
       d, v, y, tid, src = trk.d_rel, trk.v_rel, trk.y_rel, trk.track_id, TargetSource.RADAR
       car = any(self._car_agrees(o, d, y) for o in cams)
@@ -520,7 +574,10 @@ class FusedTargetSelector(TargetSelector):
       stream.keep_s = 0.0  # a camera confirmation again: the keep time starts over
     if cand is None:
       if stream.standing and not stream.taken:
-        stream.reset()  # a standing candidate at speed needs consecutive sightings: a flicker does not build up the wait
+        if stream.since_miss >= STAND_MISS_GAP and stream.t > 0.0:
+          stream.since_miss = 0  # one missing cycle in STAND_MISS_GAP is bridged: the wait stays, it does not count this cycle
+        else:
+          stream.reset()  # a standing candidate at speed needs nearly consecutive sightings: a flicker does not build up the wait
       stream.absent(dt)
       if stream.taken and stream.last is not None and stream.gap <= FUSE_GAP_S:
         lt = stream.last  # held through a short gap, moved by its own speed
@@ -538,7 +595,9 @@ class FusedTargetSelector(TargetSelector):
         stream.taken = False
       stream.t += min(dt, MAX_COUNT_DT)
       stream.gap = 0.0
-    stream.standing = (ego.v_ego >= STAND_FAST_V and cand.v is not None and abs(ego.v_ego + cand.v) < STAND_V
+    stream.since_miss += 1
+    fast_v = STAND_FAST_V - STAND_FAST_HYST if stream.standing else STAND_FAST_V  # the wait is not dropped at once below the border
+    stream.standing = (ego.v_ego >= fast_v and cand.v is not None and abs(ego.v_ego + cand.v) < STAND_V
                        and (cand.source != TargetSource.RADAR or any(k.track_id == cand.track_id and self._stands(k, ego) for k in tracks)))
     stream.trk_id = cand.track_id if cand.source == TargetSource.RADAR else None
     stream.trk_v = cand.v if cand.source == TargetSource.RADAR else None
@@ -554,7 +613,11 @@ class FusedTargetSelector(TargetSelector):
       d, v = sd, sv
     else:
       stream.sm = None
-    if stream.t < (max(p.fuse_take_s, STAND_TAKE_S) if stream.standing else p.fuse_take_s) - 1e-6:
+    # three sensors on a standing object (radar, comma camera and car camera): STAND_TAKE3_S at any speed
+    wait = p.fuse_take_s
+    if stream.standing:
+      wait = max(wait, STAND_TAKE3_S if cand.sensors >= 3 else STAND_TAKE_S)
+    if stream.t < wait - 1e-6:
       stream.last = None
       return None
     stream.taken = True
@@ -683,6 +746,7 @@ class FusedTargetSelector(TargetSelector):
     comma_t = self._stream_step(self.comma, lead_cand, t, dt, ego, tracks, curv)
     car_cand = self._car_candidate(cams, tracks, lead_cand, ego, curv, t) if cams else None
     car_t = self._stream_step(self.car, car_cand, t, dt, ego, tracks, curv)
+    self.pending = any(st.t > 0.0 and st.gap <= FUSE_GAP_S for st in (self.comma, self.car))
 
     pick = base
     pick_name = 'radar' if base.present else 'none'

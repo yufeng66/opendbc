@@ -24,7 +24,9 @@ camera's in-lane object as leads. The radar measures; a standing radar track is 
 
 The network's own command (item 6, controller 3 only, StockAccParams.net_mode; CarControl.actuators.accel is openpilot's planner request):
 mode 1, the brake-side gate. At every law step the gate turns on when the planner's request is below net_on_a and no lead is in view
-(CarControlSP.leadOne or leadTwo status, or this controller's own target), and turns off above net_off_a or when longitudinal control is
+(this controller's own target, or a camera lead that its selector is building up; with the fused selector the comma camera's raw
+leadOne / leadTwo status does not count: a lead that controller 3 refuses does not block the planner's braking. A selector without the
+fused part, or a failed one, falls back to the raw status), and turns off above net_off_a or when longitudinal control is
 not active; a lead that appears after it turned on does not end it (latch). While it is on, the request is one more upper bound on
 aReqRaw (the law's net_max, before item 4's soft-stop floor and before the ramp). So the mode only ever lowers the request, never raises it, and the hand-over
 follows the ramp's jerk limits. Mode 2 is the plain minimum. A planner request that is NaN or inf is no bound (logged once). With
@@ -303,7 +305,7 @@ class StockLikeAcc:
     if p.net_mode == 2:  # the plain minimum
       self.net_bound = a_net
       return a_net
-    lead = _lead_in_view(self.lead_ref) or _lead_in_view(self.lead_two_ref) or self.target.present
+    lead = self._lead_in_view_for_gate()
     on = self.net_on
     if not long_active or a_net > p.net_off_a:
       on = False
@@ -312,6 +314,17 @@ class StockLikeAcc:
     self._net_edge(t, on, a_net, ego.v_ego, lead)
     self.net_bound = a_net if on else math.inf
     return self.net_bound
+
+  def _lead_in_view_for_gate(self) -> bool:
+    """controller 3 has a target, or its fused selector a candidate that is not taken yet (a refused comma lead is none of them). Without the
+    fused part of the selector (the copy's selector, or the fusion failed): the comma camera's own leadOne / leadTwo status, as before"""
+    if self.target.present:
+      return True
+    sel = self.selector
+    pending = getattr(sel, 'pending', None)
+    if pending is None or getattr(sel, 'failed', False):
+      return _lead_in_view(self.lead_ref) or _lead_in_view(self.lead_two_ref)
+    return bool(pending)
 
   def _net_edge(self, t: float, on: bool, a_net: float, v: float, lead: bool = False) -> None:
     """Called at every law step with the gate's new state. A line names the gate's state when it differs from the last line's. A gate that
