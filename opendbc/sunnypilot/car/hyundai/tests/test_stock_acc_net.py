@@ -20,7 +20,7 @@ from opendbc.car import structs
 from opendbc.car.carlog import carlog
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import NET_LOG_MIN_S, StockLikeAcc
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, RadarFrame
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import RESTART_A, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import LIFT_JL_REPORT_MAX, RESTART_A, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
@@ -819,6 +819,8 @@ class TestJerkFields(unittest.TestCase):
           continue
         d = o.a_req_value - prev
         lim = o.jerk_lower * DT if d < 0 else (o.jerk_upper * DT if prev < -0.0101 else max(o.jerk_upper, 1.0) * DT)
+        if d < 0 and o.jerk_lower >= LIFT_JL_REPORT_MAX:
+          lim = params.jerk_max * DT  # a lift-off: the field is clamped to 5.0 (a value already sent on this car), the fall is level / accel_liftoff_s
         n += 1
         if abs(d) > lim + 0.0101:
           bad += 1

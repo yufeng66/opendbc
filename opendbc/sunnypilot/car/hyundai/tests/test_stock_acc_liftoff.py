@@ -13,7 +13,7 @@ a strong climb came later (review of aa595bd29). Rules proved here:
 import dataclasses
 import unittest
 
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import DT, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import DT, LIFT_JL_REPORT_MAX, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.tests import stock_acc_sim as sim
 
@@ -69,14 +69,38 @@ class TestLaw(unittest.TestCase):
     t_off = next(i for i, (_, a, _) in enumerate(off) if a <= 0.0) * DT
     self.assertAlmostEqual(t_on, 0.25, delta=0.04)  # the level / 0.25 s
     self.assertGreater(t_off, 1.2)  # the table's 1.0 m/s^3 from 1.5
-    for (_, _, out), (_, _, o_off) in zip(on[:10], off[:10], strict=True):
-      self.assertAlmostEqual(out["JerkLowerLimit"], 6.0, delta=0.11)  # 1.5 / 0.25: the reported limit is the rate
+    for (p, a, out), (_, _, o_off) in zip(on[:10], off[:10], strict=True):
+      self.assertAlmostEqual(p - a, 6.0 * DT, delta=0.005)  # 1.5 / 0.25: the request itself falls at the lift-off rate
+      self.assertEqual(out["JerkLowerLimit"], LIFT_JL_REPORT_MAX)  # the reported field is clamped to a value already sent on this car
       self.assertEqual(o_off["JerkLowerLimit"], 1.0)
     # below 0 the table's rate holds (raw -0.7: 1.0): the request there is the one without the lift-off, from its own crossing
     k = next(i for i, (_, a, _) in enumerate(on) if a < 0.0)
     for p, a, out in on[k + 1:k + 25]:
       self.assertEqual(out["JerkLowerLimit"], 1.0)
       self.assertAlmostEqual(p - a, 1.0 * DT, places=6)
+
+  def test_the_reported_field_never_exceeds_the_clamp_but_the_fall_is_the_rate(self):
+    """whatever the level and the time: during a lift-off JerkLowerLimit <= 5.0 (the highest value sent on this car in operation), and the
+    request falls at the lift-off rate (level / s, up to jerk_max) as before"""
+    self.assertEqual(LIFT_JL_REPORT_MAX, 5.0)
+    for s in (0.15, 0.25, 0.5, 1.0):
+      p = dataclasses.replace(TUNED_PARAMS, accel_liftoff_s=s)
+      m, rows = fall(p, 28.0, n=60)
+      level = rows[0][0]
+      rate = min(round(level / s, 1), p.jerk_max)
+      n = 0
+      for prev, a, out in rows:
+        if m.lift is False and prev <= 0.0:
+          break
+        if prev > rate * DT + 1e-9 and a > 0.0 and out["JerkLowerLimit"] > 1.0:
+          n += 1
+          self.assertLessEqual(out["JerkLowerLimit"], LIFT_JL_REPORT_MAX, s)
+          self.assertAlmostEqual(prev - a, max(rate, 1.0) * DT, delta=0.0051, msg=s)  # the unrounded fall step is the lift-off rate
+      self.assertGreater(n, 3, s)
+    # a rate below the clamp is reported as it is
+    p = dataclasses.replace(TUNED_PARAMS, accel_liftoff_s=0.6)  # 1.5 / 0.6 = 2.5
+    _, rows = fall(p, 28.0, n=5)
+    self.assertEqual(rows[0][2]["JerkLowerLimit"], 2.5)
 
   def test_it_does_not_overshoot_below_zero(self):
     _, on = fall(TUNED_PARAMS, 28.0)

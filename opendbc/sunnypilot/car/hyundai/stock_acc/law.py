@@ -65,6 +65,9 @@ from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 DT = 0.02                       # 50 Hz, the period of the ADRV's 0x420 frames
 LAUNCH_STAND_V = 0.5            # m/s: a climb that begins below this speed is a launch from a stop (accel_launch_v)
 LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends) when the target is this far below it
+# m/s^3: the highest JerkLowerLimit the field carries during a lift-off (openpilot's own long sends 5.0 on every frame; the car's cruise unit
+# sends up to 4.3 in a hard brake and 5.0 at rest; 10.0 only in its first start-up frames)
+LIFT_JL_REPORT_MAX = 5.0
 MPH = 0.44704
 
 # --- speed control (no target, or target farther than the speed control wants): measured in speed_law section of report.txt
@@ -574,6 +577,8 @@ class StockAccel:
     else:
       self.rel_peak = 0.0
     cbl = _interp(v, f['jk_v'], f['cbl_f']) if followed else 0.0
+    if self.lift:
+      jl = min(jl, max(LIFT_JL_REPORT_MAX, jl_tab))  # the REPORTED field stays within the values already sent on this car; the fall itself used the full rate
     out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
                ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(self.stopreq))
     return out
