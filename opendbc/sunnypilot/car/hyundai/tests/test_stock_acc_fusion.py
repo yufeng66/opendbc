@@ -698,6 +698,30 @@ class TestSecondReview(unittest.TestCase):
     self.assertTrue(all(t.present for t in out[first:]))
     self.assertEqual(out[-1].track_id, 11)
 
+  def test_the_veto_is_off_below_3_m_s_and_on_above(self):
+    # a standing track that the car camera shows only as not in the lane (0x23): the copy follows it; controller 3 follows it too at
+    # standstill and creeping, and drops it from 3 m/s
+    for v, expect in ((0.0, True), (1.5, True), (2.9, True), (3.0, False), (3.5, False), (12.0, False)):
+      with self.subTest(v=v):
+        trk = rtrack(7, 30.0, y=0.9, v=-v, motion=1, lane=2, q=90)
+        cams = [cam_obj(29.8, y=0.8, v=-v, status=0x23)]
+        ref = Run(fused=False).run(30, tracks=[trk], cams=cams, v=v)
+        out = Run().run(30, tracks=[trk], cams=cams, v=v)
+        self.assertTrue(ref[-1].present)
+        self.assertEqual(out[-1].present, expect)
+        if expect:
+          self.assertEqual((out[-1].track_id, out[-1].d_rel), (ref[-1].track_id, ref[-1].d_rel))
+
+  def test_a_kept_standing_track_follows_the_same_limit(self):
+    # a taken standing track after the camera lets go: held for the keep time below 3 m/s, for half a second from 3 m/s
+    for v, secs in ((2.0, 1.5 + 0.15), (6.0, 0.5 + 0.15)):
+      with self.subTest(v=v):
+        r = Run()
+        trk = rtrack(7, 30.0, y=0.2, v=-v, motion=1, lane=2, q=90)
+        r.run(20, tracks=[trk], ld=lead(30.5, v=-v, y=0.2), v=v)
+        out = r.run(60, tracks=[trk], v=v)
+        self.assertAlmostEqual(sum(1 for x in out if x.present) * 0.05, secs, delta=0.15)
+
   def test_the_low_speed_status_is_a_confirmation_only_not_a_source(self):
     self.assertFalse(any(t.present for t in Run().run(30, cams=[cam_obj(30.0, status=0x28)], v=3.0)))
     # a 0x28 object that shows a moving object does not confirm; above 10 m/s of ego speed 0x28 does not count

@@ -19,6 +19,8 @@ Values of the target: when the radar is one of the agreeing sensors, its distanc
 radar track: the nearer of the two distances (conservative; the car camera reads 15-30 % short beyond 70 m), and the comma camera's speed
 unless the car camera's speed (its speed field below CAR_FIELD_MAX_V, above it the slope of its own distance) closes faster by more
 than CAMS_V_PICK (then the one that closes faster).
+KNOWN LIMIT (accepted, 12-19): when the radar and the comma camera both claim a standing object (a standing clutter track in the lane and a
+comma lead matched to it), two of the three sensors agree and it is followed, whatever the car camera shows. No third condition.
 The radard override (a lead with radar = True and modelProb 0 below 4 m/s) names a radar point: it is no camera sighting.
 
 Rules (parameters in StockAccParams, constants below):
@@ -35,7 +37,7 @@ Rules (parameters in StockAccParams, constants below):
     that is nearer than a moving lead is clutter and not taken (a standing track in the lane in front of a moving car).
   - The radar measures: when a radar track is at the lead's place, its distance and speed are the target's; the camera's values are
     the exception, for a lead without a radar track. A moving radar track in the path is followed on the radar alone. A standing
-    radar track (never seen moving; the radar measures standing objects badly) is followed only while a camera confirms an object
+    radar track (never seen moving; the radar measures standing objects badly) is followed above VETO_MIN_V (3 m/s) only while a camera confirms an object
     in the way at its place (position, a camera speed of slow or standing, in the lane): at any ego speed. With fuse_stand_confirm
     this holds also for the radar selector's own takes of a standing track (at most 15 m/s, V_STAND): without a camera
     confirmation in the last CONFIRM_HOLD_S the selector's target is dropped.
@@ -78,6 +80,7 @@ STAND_V = 3.0           # m/s, the radar track's absolute speed below this: stan
 STAND_CAM_V = (4.0, 0.08)  # the comma camera's absolute speed below a + b * d looks standing: only then may its lead match a standing track
 CAR_FIELD_MAX_V = 20.0  # m/s, below this ego speed the car camera's speed field is used to see an object as standing (it wraps beyond -23 m/s)
 CONFIRM_HOLD_S = 0.5    # s, a camera confirmation of a standing radar track holds this long
+VETO_MIN_V = 3.0        # m/s, below this ego speed the stand-confirm veto is off (a false target at standstill only keeps the car still)
 CONFIRM_MIN_S = 0.1     # s, a camera must confirm a standing radar track this long before it counts
 STAND_HARD_V = (3.0, 0.06)  # a camera's speed must be within max(a, b * d) of a standing radar track's speed to confirm it
 LOW_STATUS = 0x28       # the car camera's in-lane status at low ego speed (below about 7 m/s it never shows 0x2d): a confirmation only
@@ -363,7 +366,7 @@ class FusedTargetSelector(TargetSelector):
       if trk.track_id == last.track_id:
         if trk.d_rel > self.params.fuse_far_take_m or not self._track_ok(trk, ego, curv):
           return None
-        if self.params.fuse_stand_confirm and self._stands(trk, ego) and stream.keep_s >= CONFIRM_HOLD_S:
+        if self.params.fuse_stand_confirm and ego.v_ego >= VETO_MIN_V and self._stands(trk, ego) and stream.keep_s >= CONFIRM_HOLD_S:
           return None  # a standing track is followed only while a camera confirms it (a short hold for a flicker)
         if self._path_off(trk, curv) > p['W_OUT'] + p['W_D_OUT'] * trk.d_rel:
           return None
@@ -544,7 +547,7 @@ class FusedTargetSelector(TargetSelector):
     self._record(t, cams)
     vetoed = False
     self.base_stands = False  # the radar selector's target is a standing radar track (for the replay tools)
-    if self.params.fuse_stand_confirm and base.present:
+    if self.params.fuse_stand_confirm and base.present and ego.v_ego >= VETO_MIN_V:
       vetoed = self._unconfirmed_standing(base, t, tracks, lead, cams, ego)
       if vetoed:
         base = NO_TARGET  # the radar selector's standing target without a camera that confirms it
