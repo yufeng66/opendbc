@@ -384,6 +384,133 @@ def cruise(enabled=True, main_on=True, gap=2, vset_mph=60.0):
   return Cruise(enabled=enabled, long_active=enabled, main_on=main_on, gap=gap, set_speed_mph=vset_mph)
 
 
+class TestHardBrakeV5(unittest.TestCase):
+  """Law version 5 (StockAccParams.hard_brake_v5, user decision 12-19): when the car brakes hard, the distance control adds
+  HARD_GAIN * (ego acceleration - HARD_AXF0), weighted by the control's own request (0 above HARD_GATE_LO, 1 below HARD_GATE_HI). It must
+  act in hard braking, do nothing in following, approach and speed control, and be off exactly when the parameter is off."""
+
+  @staticmethod
+  def both(d, rel, v, gap, al, axf):
+    ref = gap_policy(v, gap)
+    return distance_law(d, rel, v, ref, al, axf), distance_law(d, rel, v, ref, al, axf, hard=True)
+
+  def test_constants(self):
+    self.assertEqual((L.HARD_AXF0, L.HARD_GAIN, L.HARD_GATE_LO, L.HARD_GATE_HI), (-1.5, 0.5, -0.5, -1.5))
+    self.assertFalse(StockAccParams().hard_brake_v5)  # the field's own default is off (the rule for every feature)
+    from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS
+    self.assertTrue(DEFAULT_PARAMS.hard_brake_v5)  # the copy runs law version 5
+    self.assertTrue(TUNED_PARAMS.hard_brake_v5)  # and the tuned set inherits it
+    self.assertIn("hard_brake_v5", TUNABLE)
+
+  def test_acts_in_hard_braking(self):
+    # a lead 3 m/s slower and braking at 2.5 m/s^2, 14 m ahead at 18 m/s, the car already decelerating
+    for gap in (1, 2, 3):
+      for axf in (-1.6, -2.0, -3.0, -4.5):
+        off, on = self.both(14.0, -3.0, 18.0, gap, -2.5, axf)
+        self.assertLess(off, -1.5)  # the control already brakes hard: full weight
+        self.assertAlmostEqual(on - off, L.HARD_GAIN * (axf - L.HARD_AXF0), places=9, msg=(gap, axf))
+    off, on = self.both(14.0, -3.0, 18.0, 1, -2.5, -3.0)
+    self.assertAlmostEqual(on, off - 0.75, places=9)  # the size: -0.75 m/s^2 at an ego deceleration of 3 m/s^2
+    # the weight follows the control's own request: half way between -0.5 and -1.5
+    off, on = self.both(30.0, -1.0, 20.0, 3, -0.2, -2.0)
+    w = (L.HARD_GATE_LO - off) / (L.HARD_GATE_LO - L.HARD_GATE_HI)
+    self.assertTrue(0.0 < w < 1.0, w)
+    self.assertAlmostEqual(on - off, -w * L.HARD_GAIN * (L.HARD_AXF0 - -2.0), places=9)
+
+  def test_does_nothing_outside_hard_braking(self):
+    # following at the reference distance, level 2, no closing, no acceleration
+    off, on = self.both(gap_policy(25.0, 2), 0.0, 25.0, 2, 0.0, 0.0)
+    self.assertEqual(on, off)
+    # approach: closing fast on a far lead, the car brakes but not hard (ego deceleration above -1.5)
+    for axf in (0.0, -0.5, -1.0, -1.5):
+      off, on = self.both(30.0, -5.0, 20.0, 3, 0.0, axf)
+      self.assertLess(off, -1.0)  # (a firm request, but the car's own deceleration is not hard)
+      self.assertEqual(on, off, axf)
+    # the car decelerates hard (the driver, a hill) while the control asks for no braking: the lead pulls away
+    off, on = self.both(60.0, 2.0, 20.0, 3, 0.0, -3.0)
+    self.assertGreater(off, -0.5)
+    self.assertEqual(on, off)
+    # the gate: a request above -0.5 is untouched whatever the car does
+    for axf in (-1.6, -3.0, -6.0):
+      off, on = self.both(45.0, 0.0, 20.0, 3, 0.0, axf)
+      self.assertGreater(off, L.HARD_GATE_LO)
+      self.assertEqual(on, off)
+    # speed control (no target): the whole law is the same frame by frame, also with the car decelerating hard
+    a, b = StockAccel(hard_brake=False), StockAccel(hard_brake=True)
+    for k in range(100):
+      kw = dict(engaged=True, v=20.0, vclu_mph=45.0, ax=-3.0 if k > 20 else 0.0, vset_mph=40.0, gap_level=2, target=False, d=0.0, rel=0.0)
+      self.assertEqual(a.update(**kw), b.update(**kw), k)
+
+  def test_off_is_version_4_exactly(self):
+    from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS
+    off_params = replace(DEFAULT_PARAMS, hard_brake_v5=False)
+    ref = StockAccel(hold_without_target=True)  # the reference model: the default arguments (hard_brake False)
+    law = StockLikeLaw(off_params)
+    self.assertFalse(law.model.hard_brake)
+    self.assertTrue(StockLikeLaw(DEFAULT_PARAMS).model.hard_brake)
+    self.assertFalse(StockLikeLaw(StockAccParams()).model.hard_brake)
+    on = StockLikeLaw(DEFAULT_PARAMS)
+    differ = 0
+    for i, (d, rel, axf) in enumerate(self.scripted()):
+      e = ego(v=18.0, ax=axf)
+      tgt = Target(True, TargetSource.RADAR, 3, d, rel)
+      o_ref = ref.update(engaged=True, v=18.0, vclu_mph=18.0 / MPH, ax=axf, vset_mph=60.0, gap_level=1, target=True, d=d, rel=rel)
+      o_off = law.update(i * 0.02, tgt, e, cruise(gap=1))
+      o_on = on.update(i * 0.02, tgt, e, cruise(gap=1))
+      self.assertEqual((o_off.a_req_raw, o_off.a_req_value, o_off.jerk_lower), (o_ref["aReqRaw"], o_ref["aReqValue"], o_ref["JerkLowerLimit"]), i)
+      differ += o_on.a_req_value != o_off.a_req_value
+      self.assertLessEqual(o_on.a_req_value, o_off.a_req_value + 1e-12, i)  # it only ever deepens the request
+    self.assertGreater(differ, 50)  # the scripted hard braking does show the term
+
+  @staticmethod
+  def scripted():
+    """open-loop inputs of a hard-braking episode: (distance, relative speed, ego acceleration) per 50 Hz frame; the car decelerates in step
+    with the closing"""
+    out = []
+    d = 20.0
+    for k in range(400):
+      t = k * 0.02
+      rel = -3.0 * min(t / 1.0, 1.0) if t < 4.0 else -3.0 * max(1.0 - (t - 4.0) / 1.5, 0.0)
+      axf = -3.0 * min(max((t - 0.5) / 1.0, 0.0), 1.0) if t < 5.0 else -3.0 * max(1.0 - (t - 5.0) / 1.0, 0.0)
+      d += rel * 0.02
+      out.append((d, rel, axf))
+    return out
+
+  def test_closed_loop_hard_braking_is_firmer_and_keeps_more_distance(self):
+    # a lead at 25 m/s brakes at `dec` m/s^2 down to 8 m/s; the car follows at the level's distance + 2 m (a first-order plant, tau 0.35 s)
+    def run(params, gap, dec):
+      law = StockLikeLaw(params)
+      v, a, x, gap0 = 25.0, 0.0, 0.0, gap_policy(25.0, gap) + 2.0
+
+      def lead_v(t):
+        return 25.0 if t < 1.0 else max(25.0 - dec * (t - 1.0), 8.0)
+      xl, t = gap0 + 1.0, 0.0
+      lo, gmin = 0.0, 1e9
+      for _ in range(750):
+        d = xl - x - 1.0
+        out = law.update(t, Target(True, TargetSource.RADAR, 3, d, lead_v(t) - v), ego(v=v, ax=a), cruise(gap=gap, vset_mph=90.0))
+        a += (out.a_req_value - a) * 0.02 / 0.35
+        v = max(v + a * 0.02, 0.0)
+        x += v * 0.02
+        xl += lead_v(t) * 0.02
+        t += 0.02
+        lo = min(lo, out.a_req_value)
+        gmin = min(gmin, d)
+      return lo, gmin
+    from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS
+    v4 = replace(DEFAULT_PARAMS, hard_brake_v5=False)
+    lo4, g4 = run(v4, 2, 2.5)
+    lo5, g5 = run(DEFAULT_PARAMS, 2, 2.5)
+    self.assertLess(lo5, lo4 - 0.2)  # a firmer peak (-3.29 against -2.79)
+    self.assertGreater(g5, g4 + 1.0)  # and a larger smallest distance (15.1 m against 10.0 m)
+    # level 1, a lead braking at 2 m/s^2: version 4 brakes late and hits the limit; version 5 starts earlier, peaks lower, and stays farther
+    lo4, g4 = run(v4, 1, 2.0)
+    lo5, g5 = run(DEFAULT_PARAMS, 1, 2.0)
+    self.assertEqual(lo4, -3.5)
+    self.assertGreater(lo5, -3.0)
+    self.assertGreater(g5, g4 + 1.0)
+
+
 class TestStockLikeLaw(unittest.TestCase):
   def test_inputs_reach_the_model(self):
     law = StockLikeLaw()

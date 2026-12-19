@@ -9,6 +9,19 @@ The stored inputs are data/stock_acc_freeze_inputs.npz. Do not regenerate the ex
 means the copy changed. Both files were made once from the code of opendbc 198c08d0c (the copy as it was installed on the car)
 by untracked/stockacc_build/c3/make_freeze_fixture.py in the superproject checkout, which also lists the sources of the windows.
 
+THE COPY IS NOW LAW VERSION 5 (user decision 12-19, "make the copy closer to the car's own cruise"; StockAccParams.hard_brake_v5, on in
+DEFAULT_PARAMS). Version 4 brakes as early as the car's cruise unit in hard braking, but its peak is weaker: for a lead braking at
+3 m/s^2 or more the car's request reaches -3.0 in 16 of 16 cases, version 4 in 7 of 16 (median peak -3.34 against -2.85). Version 5 adds
+to the distance control 0.5 m/s^2 per m/s^2 of the car's own filtered deceleration below -1.5, weighted by how hard the control already
+brakes (0 above -0.5, 1 below -1.5). Only the expected data of three windows was regenerated for it (with the maker above, from the
+tree of this change; the stored inputs are byte for byte the old ones, the digests below are unchanged): approach, lowspeed and stop,
+in the stored arrays scc_dat and states (a_req_raw, a_req_value, jerk_lower, reported_accel). All three are moments where the car's
+filtered acceleration is below -1.5 m/s^2 with the control asking for -0.5 or less (the term acts in 184, 34 and 56 of the law updates;
+the lowspeed window also carries the difference for 14 more updates through the jerk limit), and the other six windows are byte for byte
+the old ones. Differences, old to new aReqValue: approach -2.14 to -2.37 (up to 0.37 deeper), stop -2.05 to -2.22 (0.17), lowspeed -1.03
+to -1.08 (0.07). Rollback: hard_brake_v5=False in DEFAULT_PARAMS gives version 4 exactly and these windows return to the version-4 data
+(the data of version 4 is kept in untracked/stockacc_build/hardbrake_v5/freeze_backup). Proof and numbers: untracked/stockacc_build/hardbrake_v5/README.md.
+
 Windows (all with the mode on, a fresh car interface per window):
   approach    route 000001ea (drive with openpilot longitudinal and the mode on), 9 s: a car ahead appears, the car brakes from 19 to
               13 m/s for it (relative speed down to -8.6 m/s)
@@ -167,6 +180,12 @@ class TestFreezeStockCopy(unittest.TestCase):
       self.assertIn(k, fields)
       self.assertEqual(fields[k], v, k)
       self.assertEqual(type(fields[k]), type(v), k)
+
+  def test_the_copy_is_law_version_5(self):
+    # the one change since the freeze (user decision 12-19): see the module docstring
+    from opendbc.sunnypilot.car.hyundai.stock_acc import law
+    self.assertTrue(DEFAULT_PARAMS.hard_brake_v5)
+    self.assertEqual((law.HARD_AXF0, law.HARD_GAIN, law.HARD_GATE_LO, law.HARD_GATE_HI), (-1.5, 0.5, -0.5, -1.5))
 
   def test_law_tables_and_selector_parameters_are_the_pinned_ones(self):
     from opendbc.sunnypilot.car.hyundai.stock_acc import law

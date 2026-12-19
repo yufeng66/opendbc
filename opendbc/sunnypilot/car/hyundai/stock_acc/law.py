@@ -14,8 +14,17 @@ in the 50 Hz path):
     rounds as rint(x * 100) / 100, which differs from Python's round in rare ties. The port keeps track of that ("_np" flags) and
     rounds each value the way the reference does (on the study's 2.6 million frames no tie occurred).
 The parity test (tests/test_stock_like_acc_law.py, TestLawParity) checks every output field on recorded inputs.
-Not in the reference (each off = the reference): raw_max (the mode's upper bound before the ramp), hold_without_target, and
-in StockLikeLaw the stand-ins for an unset set speed and for a gap level outside 1-4.
+Not in the reference (each off = the reference): raw_max (the mode's upper bound before the ramp), hold_without_target, hard_brake
+(version 5, below) and in StockLikeLaw the stand-ins for an unset set speed and for a gap level outside 1-4.
+
+Version 5 (hard braking; StockAccParams.hard_brake_v5, user decision 12-19; off = version 4 exactly): in 124 hard-braking windows of the
+52 stock routes version 4 began to brake at the same moment as the car's own cruise unit but reached a weaker peak (lead deceleration of
+3 m/s^2 or more: -2.85 at the median, the unit -3.34; worst at gap level 1). The unit's request depends more strongly on its own
+deceleration while it brakes hard than the table's single coefficient (c_axf) says. Version 5 adds, to the distance control's request,
+HARD_GAIN * (ego acceleration - HARD_AXF0) while the filtered ego acceleration is below HARD_AXF0, weighted by how hard the distance
+control already brakes (0 above HARD_GATE_LO, 1 below HARD_GATE_HI). It fires only in hard braking (7.7 h of engaged-with-target stock
+data: the request differs by more than 0.05 m/s^2 in 0.5 % of the time, all of it inside the hard-braking windows). The fit and the
+checks are in untracked/stockacc_build/hardbrake_v5/README.md.
 
 The law, in short (the reference's own summary):
   1. Speed control: the cluster-speed error to the set speed, in steps of 0.5 mph, times a fixed gain per step
@@ -71,6 +80,12 @@ S_KIN = 4.0                     # m, standstill margin of that need
 # capped the request at -0.0001, i.e. no acceleration toward a far target. The unit has no such rule (rawinput.txt, table 1);
 # set NEED0 = 0.0 for the version-2 behavior.
 NEED0 = 0.3
+# --- hard braking (version 5, hard_brake): the ego-acceleration feedback of the distance control grows when the car brakes hard. Fitted on
+#     the routes of one half and checked on the other (hardbrake_v5/README.md).
+HARD_AXF0 = -1.5                # m/s^2: the term starts below this (filtered) ego acceleration
+HARD_GAIN = 0.5                 # extra request per m/s^2 below HARD_AXF0 (the table's own term is c_axf = 0.095 per m/s^2, all the time)
+HARD_GATE_LO = -0.5             # the term is weighted by the distance control's own request: 0 above this value ...
+HARD_GATE_HI = -1.5             # ... 1 below this one, linear in between
 # --- braking floor
 A_FLOOR_V = (0.0, 12.0, 20.0, 40.0)    # the unit's deepest aReqRaw in 9.5 h: -4.30 at 11.6 m/s; below -3.5 only 3.5 s in 12 runs, all at
 A_FLOOR = (-4.3, -4.3, -3.55, -3.55)    #   6-12 m/s. Above 12 m/s nothing below -3.5 was seen: the -3.55 there is NOT measured
@@ -194,7 +209,7 @@ def speed_law(vclu_mph, vset_mph, v, profile='A', fit=None):
   return _speed_law(vclu_mph, vset_mph, v, profile, fit or _FIT)[0]
 
 
-def _distance_law(d, rel, v, ref, al, axf, f):
+def _distance_law(d, rel, v, ref, al, axf, f, hard=False):
   x = (d - ref) / max(v, 5.0)
   kx, kr, kv = f['g_x'], f['g_r'], f['g_v']
   G = f['G']                               # nested lists [ix][ir][iv]
@@ -215,19 +230,25 @@ def _distance_law(d, rel, v, ref, al, axf, f):
     need = c * c / (2.0 * max(d - S_KIN, 0.5))
     if need > NEED0:
       a, a_np = _min(a, a_np, -K_KIN * (need - NEED0), False)
+  if hard and axf < HARD_AXF0:
+    # version 5: more request per m/s^2 of ego deceleration below HARD_AXF0, weighted by how hard the control already brakes
+    w = (HARD_GATE_LO - a) / (HARD_GATE_LO - HARD_GATE_HI)
+    if w > 0.0:
+      a += min(w, 1.0) * HARD_GAIN * (axf - HARD_AXF0)
   return a, a_np
 
 
-def distance_law(d, rel, v, ref, al, axf, fit=None):
-  """distance control: table G(x = gap error / max(v, 5), rel, v) + A(lead accel) + c * filtered ego accel, then the kinematic floor"""
-  return _distance_law(d, rel, v, ref, al, axf, fit or _FIT)[0]
+def distance_law(d, rel, v, ref, al, axf, fit=None, hard=False):
+  """distance control: table G(x = gap error / max(v, 5), rel, v) + A(lead accel) + c * filtered ego accel, then the kinematic floor, then
+  (hard = version 5) the hard-braking term"""
+  return _distance_law(d, rel, v, ref, al, axf, fit or _FIT, hard)[0]
 
 
 class StockAccel:
   """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
 
   def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True, input_mode='raw', hold_without_target=False,
-               gap_mix=None):
+               gap_mix=None, hard_brake=False):
     """create once per drive (ignition cycle): the level-3 profile depends on whether the gap level was changed in this drive.
     gap3_profile: 'auto' (that rule), or 'rise' / 'flat' to force one.
     input_mode: 'raw' (default): d / rel passed to update() are the raw radar track of the target (LONG_DIST, REL_SPEED of the
@@ -236,7 +257,9 @@ class StockAccel:
     hold_without_target (not in the reference; False = the reference): the stop hold also stays while there is no target; it
       ends on gas, or when a target is present and the law asks to move off (StockAccParams.hold_without_target).
     gap_mix (not in the reference; None = the reference): 4 rows of weights over the stock levels 1-4; the reference distance of
-      level i is the weighted sum of the stock levels' reference distances (StockAccParams.gap_mix)."""
+      level i is the weighted sum of the stock levels' reference distances (StockAccParams.gap_mix).
+    hard_brake (not in the reference; False = the reference): version 5, the hard-braking term of the distance control
+      (StockAccParams.hard_brake_v5)."""
     if input_mode not in ('raw', 'unit'):
       raise ValueError(f"unknown input mode {input_mode!r}")
     self.f = _prep(fit) if fit else _FIT
@@ -245,6 +268,7 @@ class StockAccel:
     self.speed_profile = speed_profile
     self.gap3_profile = gap3_profile
     self.gap_mix = gap_mix
+    self.hard_brake = hard_brake
     self.panda_floor = panda_floor
     self.gap_changed = False                  # the driver changed the gap level in this drive (kept over reset())
     self.prev_gap = 0
@@ -355,7 +379,7 @@ class StockAccel:
     else:
       ref = gap_policy_mix(v, gap_level, self.gap_mix[int(gap_level) - 1], p3, f)
     a_s, s_np = _speed_law(vclu_mph, vset_mph, v, self.speed_profile, f)
-    a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f) if target else (9.9, False)
+    a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f, self.hard_brake) if target else (9.9, False)
     followed = target and a_d < a_s
     raw, raw_np = _min(a_s, s_np, a_d, d_np)
     floor = _interp(v, A_FLOOR_V, A_FLOOR)
@@ -463,7 +487,8 @@ class StockLikeLaw(AccLaw):
   The study's driving of the model: while the main switch is off the model is not updated (reset once if it was engaged);
   the frame then carries MAIN_OFF_OUTPUT.
   StockAccParams.hold_without_target (on by default) keeps the stop hold while there is no target (StockAccel); off, the law
-  is the reference's."""
+  is the reference's. StockAccParams.hard_brake_v5 (on in the copy and the tuned set) adds the hard-braking term of version 5; off, the
+  law is version 4."""
 
   DEFAULT_GAP = 3  # the gap level used before any valid level arrived
 
@@ -474,7 +499,8 @@ class StockLikeLaw(AccLaw):
       raise ValueError(f"gap_mix is not 4 rows of 4 weights that sum to 1: {params.gap_mix!r}")
     self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
                             hold_without_target=params.hold_without_target,
-                            gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix)  # identity: the copy's own path
+                            gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix,  # identity: the copy's own path
+                            hard_brake=params.hard_brake_v5)
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 

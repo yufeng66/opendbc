@@ -3,7 +3,9 @@ Thresholds and limits of the stock-like cruise, in one place.
 
 Two parameter sets exist:
   DEFAULT_PARAMS  the copy of the car's own cruise (HyundaiStockLikeAcc = 1, controller 2). FROZEN: it is not touched again
-                  unless a major problem shows up (tests/test_stock_acc_freeze.py pins it and the bytes it sends).
+                  unless a major problem shows up (tests/test_stock_acc_freeze.py pins it and the bytes it sends). One change since the
+                  freeze (user decision 12-19): law version 5, hard braking as firm as the car's own unit (hard_brake_v5 below; the
+                  freeze test's expected data was made again for it, and only the hard-braking moments differ).
   TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 2, controller 3): the same classes with this set. All tuning goes here
                   and in the new parameters of StockAccParams.
 
@@ -67,6 +69,12 @@ class StockAccParams:
   # identity is the copy: every level is the stock level. Each row sums to 1.
   gap_mix: tuple[tuple[float, ...], ...] = IDENTITY_GAP_MIX
 
+  # hard braking (law.py version 5): the distance control's request grows with the car's own deceleration once it brakes hard (below
+  # -1.5 m/s^2, while the control already asks for -0.5 m/s^2 or more). In 124 hard-braking windows of the 52 stock routes version 4 peaked
+  # 0.5 m/s^2 weaker than the car's own cruise unit (lead deceleration of 3 m/s^2 or more); version 5 closes most of the gap and changes
+  # nothing outside hard braking. False = version 4 exactly. On in DEFAULT_PARAMS (the copy) and TUNED_PARAMS; a rollback is one line.
+  hard_brake_v5: bool = False
+
   # camera fusion (fusion.py): the target also follows a lead that the comma camera (CarControlSP.leadOne) or the car camera's in-lane
   # object shows. Off = the radar selector alone (the copy). Rule (12-19): a lead is followed only when two of the three sensors (radar,
   # comma camera, car camera) agree on it; a moving radar track in the path is followed on the radar alone.
@@ -91,9 +99,9 @@ class StockAccParams:
   comfort_max: float = 1.26  # m/s^2, ComfortBandUpper / ComfortBandLower field range (6 bits x 0.02)
 
 
-DEFAULT_PARAMS = StockAccParams()
+DEFAULT_PARAMS = StockAccParams(hard_brake_v5=True)  # law version 5 (user decision 12-19); hard_brake_v5=False = law version 4, the copy as frozen
 
-# the tuned controller's set; the tuning features and their values come here (see the RULE above)
+# the tuned controller's set (inherits hard_brake_v5 from the copy); the tuning features and their values come here (see the RULE above)
 TUNED_PARAMS = replace(
   DEFAULT_PARAMS,
   # following distance: level 1 = stock 1; level 2 = 2/3 stock 2 + 1/3 stock 1; level 3 = 1/2 stock 2 + 1/2 stock 3; level 4 = stock 4
@@ -176,6 +184,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "speed_profile": _choice("A", "B"),
   "gap3_profile": _choice("auto", "rise", "flat"),
   "hold_without_target": _bool(),
+  "hard_brake_v5": _bool(),
   "camera_stale_s": _float(0.2, 1.0),
   "gap_mix": _gap_mix(),
   "fuse_cameras": _bool(),
