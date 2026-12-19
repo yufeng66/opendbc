@@ -1,0 +1,164 @@
+"""
+Tests of controller 4 (HyundaiStockLikeAcc = 3): controller 3 with net_mode forced to 2, so that it sends the lower of its own request and
+the planner's request (CarControl.actuators.accel). In this mode the planner's request is the driving model's own request (the planner
+side is tested in openpilot/selfdrive/controls/tests/test_longitudinal_planner_model.py). Controllers 1-3 stay as they are.
+"""
+import dataclasses
+import unittest
+
+from opendbc.car import structs
+from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_model, stock_like_acc_tuned
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
+from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_net import LEAD, NET_OFF, Rig
+from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
+
+LongCtrlState = structs.CarControl.Actuators.LongControlState
+MODEL_PARAMS = dataclasses.replace(TUNED_PARAMS, net_mode=2)
+
+
+class TestSwitchAndFlags(unittest.TestCase):
+  def test_flag_bit_is_new_and_stays_out_of_the_safety_param(self):
+    bit = HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL.value
+    self.assertEqual(bit, 2 ** 28)
+    others = [f.value for f in HyundaiFlagsSP if f is not HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL]
+    self.assertFalse(any(v & bit for v in others))
+    self.assertLess(bit, 2 ** 32)  # CarParamsSP.flags is a UInt32
+
+  def test_flags_of_each_value(self):
+    for value, copy, tuned, model in (("0", False, False, False), ("1", True, False, False), ("2", True, True, False),
+                                      ("3", True, True, True), ("4", False, False, False), ("junk", False, False, False)):
+      with self.subTest(value=value):
+        ci = make_car(value)
+        self.assertEqual((stock_like_acc_enabled(ci.CP, ci.CP_SP), stock_like_acc_tuned(ci.CP, ci.CP_SP),
+                          stock_like_acc_model(ci.CP, ci.CP_SP)), (copy, tuned, model))
+        self.assertEqual(bool(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL), model)
+
+  def test_the_flag_alone_is_not_controller_4(self):
+    ci = make_car("1")
+    ci.CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL.value
+    self.assertFalse(stock_like_acc_model(ci.CP, ci.CP_SP))  # needs the tuned flag too
+    ci = make_car("0")
+    ci.CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL.value
+    self.assertFalse(stock_like_acc_model(ci.CP, ci.CP_SP))
+
+  def test_not_another_brand(self):
+    ci = make_car("3")
+    ci.CP.brand = "toyota"
+    self.assertFalse(stock_like_acc_model(ci.CP, ci.CP_SP))
+
+  def test_the_conditions_of_the_mode_apply(self):
+    for kw in (dict(alpha_long=False), dict(radar_tracks=RadarType.LEAD_ONLY), dict(radar_tracks=RadarType.OFF), dict(radar_frames=False)):
+      with self.subTest(**kw):
+        ci = make_car("3", **kw)
+        self.assertFalse(stock_like_acc_model(ci.CP, ci.CP_SP))
+        self.assertFalse(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL)
+        self.assertIsNone(ci.CC.stock_acc)
+
+  def test_modes_1_and_2_are_unchanged(self):
+    self.assertEqual(make_car("1").CC.stock_acc.params, DEFAULT_PARAMS)
+    self.assertEqual(make_car("2").CC.stock_acc.params, TUNED_PARAMS)
+    self.assertEqual(make_car("2").CC.stock_acc.params.net_mode, 1)
+    self.assertEqual(make_car("2", tune='{"net_mode": 0}').CC.stock_acc.params.net_mode, 0)  # the tune still acts in controller 3
+    self.assertEqual(make_car("2", tune='{"net_mode": 2}').CC.stock_acc.params.net_mode, 2)
+
+
+class TestParams(unittest.TestCase):
+  def test_params_are_controller_3_with_net_mode_2(self):
+    ci = make_car("3")
+    self.assertEqual(ci.CC.stock_acc.params, MODEL_PARAMS)
+    self.assertTrue(ci.CC.stock_acc.params.net_stop_hold)
+    self.assertEqual(ci.CC.stock_acc.params.net_stop_hold, TUNED_PARAMS.net_stop_hold)
+
+  def test_net_mode_is_2_whatever_the_tune_says(self):
+    for tune in ('{"net_mode": 0}', '{"net_mode": 1}', '{"net_mode": 2}', '{"net_mode": 5}', 'not json', '{"net_mode": 0, "net_stop_hold": false}'):
+      with self.subTest(tune=tune):
+        ci = make_car("3", tune=tune)
+        self.assertEqual(ci.CC.stock_acc.params.net_mode, 2)
+
+  def test_the_tune_acts_otherwise(self):
+    ci = make_car("3", tune='{"accel_max": 1.0, "net_mode": 0, "net_stop_hold": false}')
+    self.assertEqual(get_live_tune(), '{"accel_max": 1.0, "net_mode": 0, "net_stop_hold": false}')
+    p = ci.CC.stock_acc.params
+    self.assertEqual((p.accel_max, p.net_mode, p.net_stop_hold), (1.0, 2, False))  # net_stop_hold is the tune's own business
+    self.assertEqual(dataclasses.replace(p, accel_max=TUNED_PARAMS.accel_max, net_stop_hold=True), MODEL_PARAMS)
+
+  def test_no_tune_is_controller_3s_set_with_net_mode_2(self):
+    self.assertEqual(make_car("3", tune=None).CC.stock_acc.params, MODEL_PARAMS)
+    self.assertEqual(make_car("3", tune="").CC.stock_acc.params, MODEL_PARAMS)
+
+  def test_the_copy_and_the_off_mode_never_get_the_tune_after_mode_3(self):
+    make_car("3", tune='{"accel_max": 1.0}')
+    make_car("1", tune='{"accel_max": 1.0}')
+    self.assertIsNone(get_live_tune())
+
+  def test_one_log_line_when_the_tune_asks_for_another_net_mode(self):
+    with self.assertLogs("carlog", "INFO") as cm:
+      make_car("3", tune='{"net_mode": 1}')
+    forced = [r.msg for r in cm.records if isinstance(r.msg, dict) and "net_mode forced" in r.msg.get("event", "")]
+    self.assertEqual(len(forced), 1)
+    self.assertEqual(forced[0]["net_mode_in_tune"], 1)
+    starts = [r.msg for r in cm.records if isinstance(r.msg, dict) and r.msg.get("event") == "stock-like cruise start"]
+    self.assertEqual([s["controller"] for s in starts], ["tuned+model"])
+    self.assertEqual(starts[0]["params"]["net_mode"], 2)
+    # no line when the tune does not ask for another one
+    with self.assertLogs("carlog", "INFO") as cm:
+      make_car("3", tune='{"net_mode": 2}')
+    self.assertEqual([r for r in cm.records if isinstance(r.msg, dict) and "net_mode forced" in r.msg.get("event", "")], [])
+
+  def test_start_log_names_the_other_controllers_as_before(self):
+    with self.assertLogs("carlog", "INFO") as cm:
+      make_car("1")
+      make_car("2")
+    starts = [r.msg["controller"] for r in cm.records if isinstance(r.msg, dict) and r.msg.get("event") == "stock-like cruise start"]
+    self.assertEqual(starts, ["copy", "tuned"])
+
+
+class TestRequest(unittest.TestCase):
+  """Controller 4 sends the lower of controller 3's own request and the planner's (the model's) request."""
+
+  def test_the_lower_of_controller_3_and_the_planner(self):
+    r4 = Rig(make_car("3", tune='{"net_mode": 0}').CC.stock_acc.params)
+    self.assertEqual(r4.acc.params.net_mode, 2)
+    r3 = Rig(NET_OFF)  # controller 3's own request (item 6 off)
+    for v, setv, a in ((20.0, 30.0, 1.0), (20.0, 30.0, -1.0), (20.0, 30.0, 1.9), (20.0, 30.0, 0.0), (15.0, 15.0, 0.3), (25.0, 20.0, -0.3),
+                       (3.0, 30.0, -2.0)):
+      with self.subTest(a=a, v=v):
+        for _ in range(60):
+          out4 = r4.step(accel=a, v=v, set_speed=setv)
+          out3 = r3.step(accel=a, v=v, set_speed=setv)
+          self.assertEqual(r4.acc.net_bound, a)
+          self.assertEqual(out4.a_req_raw, min(out3.a_req_raw, a))
+
+  def test_the_plain_minimum_whatever_a_lead_does(self):
+    r4 = Rig(MODEL_PARAMS)
+    r3 = Rig(NET_OFF)
+    for a in (-0.2, -1.0, 0.5):
+      out4 = r4.step(accel=a, lead1=True, target=LEAD, v=20.0, set_speed=30.0)
+      out3 = r3.step(accel=a, lead1=True, target=LEAD, v=20.0, set_speed=30.0)
+      self.assertEqual(r4.acc.net_bound, a)  # no lead gate: a bound at any depth
+      self.assertLessEqual(out4.a_req_raw, out3.a_req_raw + 1e-9)
+
+  def test_a_model_request_above_controller_3s_changes_nothing(self):
+    r4 = Rig(MODEL_PARAMS)
+    r3 = Rig(NET_OFF)
+    for _ in range(80):
+      out4 = r4.step(accel=1.9, v=20.0, set_speed=30.0)
+      out3 = r3.step(accel=1.9, v=20.0, set_speed=30.0)
+      self.assertEqual(out4.a_req_raw, out3.a_req_raw)
+      self.assertEqual(out4.a_req_value, out3.a_req_value)
+
+  def test_the_stop_hold_follows_the_planner_stopping_state(self):
+    r4 = Rig(MODEL_PARAMS, v=0.1)
+    r4.run(10, accel=-0.5, lcs=LongCtrlState.stopping, v=0.1)
+    self.assertTrue(r4.acc.net_stop)
+    self.assertTrue(r4.out.stop_req)
+
+  def test_the_forced_slow_down_still_bounds_the_request(self):
+    r4 = Rig(MODEL_PARAMS)
+    r4.run(60, accel=-1.0, v=20.0, set_speed=30.0, dm=True)
+    self.assertLessEqual(r4.out.a_req_raw, -1.0 + 1e-9)
+
+
+if __name__ == "__main__":
+  unittest.main()

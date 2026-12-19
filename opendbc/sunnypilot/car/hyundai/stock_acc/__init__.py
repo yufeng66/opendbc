@@ -10,10 +10,10 @@ Keep this module light: the planner imports it to read the flag.
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
-PARAM_KEY = "HyundaiStockLikeAcc"  # INT: 0 openpilot's own cruise, 1 the frozen copy of the car's cruise, 2 the tuned controller
+PARAM_KEY = "HyundaiStockLikeAcc"  # INT: 0 openpilot's own cruise, 1 the frozen copy of the car's cruise, 2 the tuned controller, 3 tuned + model
 TUNE_PARAM_KEY = "HyundaiStockAccTune"  # STRING: JSON object with the live tuning of the tuned controller (params.py)
 
-MODE_OFF, MODE_COPY, MODE_TUNED = 0, 1, 2
+MODE_OFF, MODE_COPY, MODE_TUNED, MODE_MODEL = 0, 1, 2, 3
 
 
 def stock_like_acc_mode(value) -> int:
@@ -23,11 +23,11 @@ def stock_like_acc_mode(value) -> int:
     mode = int(value)
   except (TypeError, ValueError):
     return MODE_OFF
-  return mode if mode in (MODE_COPY, MODE_TUNED) else MODE_OFF
+  return mode if mode in (MODE_COPY, MODE_TUNED, MODE_MODEL) else MODE_OFF
 
 
 # The JSON text of the live tuning, handed from setup_interfaces to the car controller of the same process (CarParamsSP has no field
-# for it). Set only when the mode is MODE_TUNED; the copy never gets it.
+# for it). Set only when the mode is MODE_TUNED or MODE_MODEL; the copy never gets it.
 _live_tune: str | None = None
 
 
@@ -63,3 +63,9 @@ def stock_like_acc_enabled(CP, CP_SP) -> bool:
 def stock_like_acc_tuned(CP, CP_SP) -> bool:
   """True when the mode runs the tuned controller (controller 3) instead of the frozen copy (controller 2)."""
   return stock_like_acc_enabled(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_TUNED)
+
+
+def stock_like_acc_model(CP, CP_SP) -> bool:
+  """True when the mode runs controller 4: controller 3 with the driving model's own request as the network's value (the planner
+  outputs the model's candidate only, and the controller takes the plain minimum of its own request and that value)."""
+  return stock_like_acc_tuned(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL)

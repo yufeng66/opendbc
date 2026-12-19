@@ -8,6 +8,7 @@ Two parameter sets exist:
                   freeze test's expected data was made again for it, and only the hard-braking moments differ).
   TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 2, controller 3): the same classes with this set. All tuning goes here
                   and in the new parameters of StockAccParams.
+  Controller 4 (HyundaiStockLikeAcc = 3) runs TUNED_PARAMS and the live tuning with net_mode forced to 2 (controller.py).
 
 RULE for every tuning feature: it is a new field of StockAccParams whose DEFAULT_PARAMS value switches the feature off, so that the
 code path of the copy stays what it was (identity, None, 0, off). TUNED_PARAMS then turns it on. A feature that cannot be written

@@ -22,7 +22,7 @@ from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
-from opendbc.sunnypilot.car.hyundai.stock_acc import MODE_TUNED, PARAM_KEY as HYUNDAI_STOCK_LIKE_ACC_PARAM, \
+from opendbc.sunnypilot.car.hyundai.stock_acc import MODE_MODEL, MODE_TUNED, PARAM_KEY as HYUNDAI_STOCK_LIKE_ACC_PARAM, \
                                                       TUNE_PARAM_KEY as HYUNDAI_STOCK_ACC_TUNE_PARAM, set_live_tune, stock_like_acc_allowed, \
                                                       stock_like_acc_mode
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
@@ -163,15 +163,18 @@ def _initialize_radar(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
 
 def _initialize_hyundai_stock_like_acc(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   # after _initialize_radar: needs the radar mode. The param is ignored unless the car meets the conditions.
-  # 0 = off, 1 = the frozen copy of the car's cruise, 2 = the tuned controller (a "1" stored as a bool reads as 1).
+  # 0 = off, 1 = the frozen copy of the car's cruise, 2 = the tuned controller, 3 = the tuned controller with the driving model's own
+  # request as the network's value (a "1" stored as a bool reads as 1).
   if CP.brand == 'hyundai':
     mode = stock_like_acc_mode(params_dict.get(HYUNDAI_STOCK_LIKE_ACC_PARAM, 0))
     set_live_tune(None)
     if mode and stock_like_acc_allowed(CP, CP_SP):
       CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC.value
-      if mode == MODE_TUNED:
+      if mode in (MODE_TUNED, MODE_MODEL):
         CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC_TUNED.value
-        set_live_tune(params_dict.get(HYUNDAI_STOCK_ACC_TUNE_PARAM))  # only the tuned controller reads the live tuning
+        set_live_tune(params_dict.get(HYUNDAI_STOCK_ACC_TUNE_PARAM))  # only the tuned controllers read the live tuning
+      if mode == MODE_MODEL:
+        CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL.value
 
 
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

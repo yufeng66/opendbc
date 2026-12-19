@@ -32,6 +32,9 @@ aReqRaw (the law's net_max, before item 4's soft-stop floor and before the ramp)
 follows the ramp's jerk limits. Mode 2 is the plain minimum. A planner request that is NaN or inf is no bound (logged once). With
 net_stop_hold the planner's stopping state (longControlState) also sets the stop hold without a target (law.py). The copy (net_mode 0)
 never reads any of it, and never stores the second lead.
+Controller 4 (HyundaiStockLikeAcc = 3, flag STOCK_LIKE_ACC_MODEL) is controller 3 with net_mode forced to 2 (whatever the live tuning says); in
+that mode the planner's request is the driving model's own request only (longitudinal_planner.py), so the car runs the lower of
+controller 3's request and the model's. Nothing else differs.
 Never weaker than controller 3 without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
 on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
 set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; controller 3 alone would keep it
@@ -81,7 +84,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData, CanLeadData, LeadData
 from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalState
-from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_tuned
+from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_model, stock_like_acc_tuned
 from opendbc.sunnypilot.car.hyundai.stock_acc.fusion import FusedTargetSelector, read_comma_lead
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
@@ -415,6 +418,7 @@ class StockLikeAccCarController:
       # controller 2 (the frozen copy) runs DEFAULT_PARAMS; controller 3 (the tuned one) runs TUNED_PARAMS with the live tuning
       # (HyundaiStockAccTune). One target selector and one law per card start (the law keeps the gap-level changes of the drive)
       tuned = stock_like_acc_tuned(CP, CP_SP)
+      model = stock_like_acc_model(CP, CP_SP)
       params = DEFAULT_PARAMS
       if tuned:
         try:
@@ -422,8 +426,14 @@ class StockLikeAccCarController:
         except Exception:  # apply_live_tune does not raise; the car must start whatever happens
           carlog.exception("stock-like cruise: live tuning failed")
           params = TUNED_PARAMS
+      if model:
+        # controller 4: controller 3 with the plain minimum of its own request and the planner's request (which is the driving model's
+        # own request only in this mode, see longitudinal_planner.py); the tune cannot choose another net_mode
+        if params.net_mode != 2:
+          carlog.info({"event": "stock-like cruise model mode: net_mode forced to 2", "net_mode_in_tune": params.net_mode})
+          params = dataclasses.replace(params, net_mode=2)
       # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
-      carlog.info({"event": "stock-like cruise start", "controller": "tuned" if tuned else "copy",
+      carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "tuned" if tuned else "copy",
                    "params": dataclasses.asdict(params)})
       self.stock_acc = StockLikeAcc(CP, params=params)
 

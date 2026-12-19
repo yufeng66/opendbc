@@ -52,12 +52,12 @@ TUNING_OFF = {"accel_ju_scale": 1.0, "accel_snap": 0.0, "accel_cap": [], "ant_k"
 class TestSwitch(unittest.TestCase):
   def test_mode_of_a_param_value(self):
     for value, mode in (("0", 0), ("1", 1), ("2", 2), (0, 0), (1, 1), (2, 2), (False, 0), (True, 1), (b"1", 1), (b"2", 2), (None, 0),
-                        ("", 0), ("x", 0), ("3", 0), ("-1", 0), (3, 0), (1.0, 1), ("1.5", 0)):
+                        ("", 0), ("x", 0), ("3", 3), ("-1", 0), (3, 3), (1.0, 1), ("1.5", 0), ("4", 0), (4, 0), (b"3", 3), ("junk", 0), (3.0, 3)):
       with self.subTest(value=value):
         self.assertEqual(stock_like_acc_mode(value), mode)
 
   def test_flags(self):
-    for value, copy, tuned in (("0", False, False), ("1", True, False), ("2", True, True), ("7", False, False)):
+    for value, copy, tuned in (("0", False, False), ("1", True, False), ("2", True, True), ("3", True, True), ("7", False, False)):
       with self.subTest(value=value):
         ci = make_car(value)
         self.assertEqual(stock_like_acc_enabled(ci.CP, ci.CP_SP), copy)
@@ -65,10 +65,12 @@ class TestSwitch(unittest.TestCase):
         self.assertEqual(ci.CC.stock_acc is not None, copy)
         self.assertEqual(bool(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_TUNED), tuned)
         if copy:
-          self.assertEqual(ci.CC.stock_acc.params, TUNED_PARAMS if tuned else DEFAULT_PARAMS)
+          # controller 4 (value 3) is controller 3 with net_mode 2 (test_stock_acc_model.py)
+          expected = dataclasses.replace(TUNED_PARAMS, net_mode=2) if value == "3" else TUNED_PARAMS if tuned else DEFAULT_PARAMS
+          self.assertEqual(ci.CC.stock_acc.params, expected)
 
   def test_the_same_conditions_for_both_modes(self):
-    for mode in ("1", "2"):
+    for mode in ("1", "2", "3"):
       for kw in (dict(alpha_long=False), dict(radar_tracks=RadarType.LEAD_ONLY), dict(radar_tracks=RadarType.OFF), dict(radar_frames=False)):
         with self.subTest(mode=mode, **kw):
           ci = make_car(mode, **kw)
