@@ -68,6 +68,7 @@ LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends
 # m/s^3: the highest JerkLowerLimit the field carries during a lift-off (openpilot's own long sends 5.0 on every frame; the car's cruise unit
 # sends up to 4.3 in a hard brake and 5.0 at rest; 10.0 only in its first start-up frames)
 LIFT_JL_REPORT_MAX = 5.0
+LIFT_HYST = 0.1                 # m/s^2: a running lift-off holds while the need is below accel_liftoff_need - this (no flip-flop at the threshold)
 MPH = 0.44704
 
 # --- speed control (no target, or target farther than the speed control wants): measured in speed_law section of report.txt
@@ -302,6 +303,8 @@ class StockAccel:
     self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
     self.lift = False                         # tuning: the lift-off (accel_liftoff_s) is in force at this step
     self.lift_rate = 0.0                      # tuning: its fall rate, m/s^3
+    self.lift_n = 0                           # tuning: frames in a row that the lift-off's need has held (before it starts)
+    self.lift_need = math.inf                 # tuning: the law's own demand of the last step (min of its request, the net bound, the mode's bound)
     self.rising_prev = False                  # tuning: the last step was a rise of the request (raw above it)
     self.launch = False                       # tuning: this climb began at a standstill (accel_launch_v): exempt from accel_start_jerk
     self.ant_active = False                   # tuning: the anticipation is the lower request
@@ -469,6 +472,7 @@ class StockAccel:
       self.net_hold = False
       self.jr = 0.0
       self.lift = False
+      self.lift_n = 0
       self.rising_prev = False
       self.launch = False
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
@@ -504,14 +508,22 @@ class StockAccel:
     ju, jl = self._jerks(raw, v, followed)
     lift_was = self.lift
     self.lift = False
+    self.lift_need = math.inf
+    if tn is None:
+      self.lift_n = 0
     if tn is not None:
       if self.ant_active:
         ju, jl = self._jerks(raw_law, v, followed)  # the jerk tables of the law's own request: they differ at the sign of raw
       if self.ant_active and raw > -1.2 and raw_law >= self.areq:  # only while the law alone would not be falling: never slower than the law
         jl = min(jl, tn.ant_jerk)
-      jl_tab = jl  # the lower jerk limit before the lift-off
-      if tn.accel_liftoff_s > 0.0 and tn.accel_liftoff_need > 0.0 and self.areq > 0.0 and raw < self.areq and not gas and lift_need < -tn.accel_liftoff_need:
-        # accel_liftoff: a real need to brake while the request is still positive: the request falls to 0 within accel_liftoff_s, like a lift-off
+      jl_tab = jl  # the lower jerk limit before the lift-off (which can override item 3's ant_jerk: its need counts the law's, the net and the mode's bounds)
+      self.lift_need = lift_need
+      lift_ok = (tn.accel_liftoff_s > 0.0 and tn.accel_liftoff_need > 0.0 and self.areq > 0.0 and raw < self.areq and not gas
+                 and lift_need < -(tn.accel_liftoff_need - LIFT_HYST if lift_was else tn.accel_liftoff_need))  # a running lift-off holds to the lower level
+      self.lift_n = self.lift_n + 1 if lift_ok and not lift_was else 0
+      if lift_ok and (lift_was or self.lift_n >= tn.accel_liftoff_n):
+        # accel_liftoff: a real need to brake (it held for accel_liftoff_n frames) while the request is still positive: the request falls to 0
+        # within accel_liftoff_s, like a lift-off
         if not lift_was:
           self.lift_rate = round(min(self.areq / tn.accel_liftoff_s, tn.jerk_max), 1)  # set by the level where the lift-off starts, held until it ends
         jl = max(jl, self.lift_rate)
@@ -525,6 +537,7 @@ class StockAccel:
       self.areq = 0.0
       self.jr = 0.0
       self.lift = False
+      self.lift_n = 0
       self.rising_prev = False
       self.launch = False
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
@@ -740,6 +753,7 @@ class StockLikeLaw(AccLaw):
     m.areq = 0.0
     m.jr = 0.0
     m.lift = False
+    m.lift_n = 0
     m.rising_prev = False
     m.launch = False
     m.areq_np = False
@@ -751,6 +765,7 @@ class StockLikeLaw(AccLaw):
       m.areq = 0.0
       m.jr = 0.0
       m.lift = False
+      m.lift_n = 0
       m.rising_prev = False
       m.launch = False
       m.areq_np = False

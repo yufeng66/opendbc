@@ -118,14 +118,18 @@ class StockAccParams:
   # while rolling is not exempt. accel_launch_snap (m/s^4; 0 = accel_snap) is the S curve's rate of the launch (it fades with the bound).
   accel_launch_v: float = 0.0
   accel_launch_snap: float = 0.0
-  # lift-off: while the request is above 0 and the law's own request (item 3's anticipation not counted; the net bound and the mode's bound
-  # are) is below -accel_liftoff_need m/s^2, the request falls to 0 within accel_liftoff_s seconds, like a lift-off from the gas (the rate is
-  # level / accel_liftoff_s, set where it starts, at least the table's; the reported JerkLowerLimit is that rate); below 0 the tables' rate holds.
+  # lift-off: while the request is above 0 and falling and the law's own demand (its request, the net bound and the mode's bound; item 3's
+  # anticipation not counted) is below -accel_liftoff_need m/s^2 for accel_liftoff_n frames (20 ms each; 1 = at once), the request falls to 0
+  # within accel_liftoff_s seconds, like a lift-off from the gas (the rate is level / accel_liftoff_s, set where it starts, at least the
+  # table's; the reported JerkLowerLimit is that rate, at most 5.0); below 0 the tables' rate holds. A running lift-off holds while the demand
+  # is below -(need - 0.1) (LIFT_HYST in law.py), so a demand hovering at the threshold does not switch between the two rates.
   # Without it the table's 1.0 m/s^3 (raw between -1.5 and 0) takes about 0.1 s for each 0.1 m/s^2 of level, and the raised accel_cap makes
-  # that longer. Either 0 = off. The anticipation and the lift-off never act at once: the anticipation's gentle fall needs the law's own
-  # request not below the request, the lift-off needs it below -need.
+  # that longer. Either of s, need = 0 is off. The lift-off CAN override item 3's gentle fall: the anticipation alone never starts it (it is
+  # not in the demand), but when the planner's bound or the law's own request asks for real braking while the anticipation is active, the
+  # lift-off wins over ant_jerk (field 0.5 -> the lift-off rate, the request reaches 0 in accel_liftoff_s).
   accel_liftoff_s: float = 0.0
   accel_liftoff_need: float = 0.0
+  accel_liftoff_n: int = 1
   # item 3, early gentle braking (anticipation): ant_k > 0 on. Request = -ant_k x the constant deceleration that closes the gap to the
   # reference distance of the lead's speed, from need ant_start up; deepest ant_floor; the distance left counts at least ant_dmin;
   # ant_jerk: the lower jerk limit while this request is the lower one and above -1.2; ant_lead_accel_s: the lead's braking counts
@@ -213,10 +217,15 @@ TUNED_PARAMS = replace(
   accel_start_jerk=(0.22, 0.5, 0.22, 1.0),
   accel_launch_v=4.5,  # a launch from a stop is exempt below about 10 mph (user decision 12-19)
   accel_launch_snap=1.2,  # and uses the S curve of before (1.2): the standing start behind a lead is then as it was (10 mph at 6.8 s)
-  # lift-off (12-19, the user's decision after the review of the raised cap): when the law's own request is below -0.5 while the request is
-  # above 0, the request falls to 0 within 0.25 s (rate = level / 0.25, 6 m/s^3 from 1.5). Closed loop (28 braking scenes, 5-24 m/s): the request
-  # crosses 0 no later than before the raised cap (+0.02 s at most); in a year of drives' worth of replays it fires 3 times in 0.5 h of long
-  # control, every time before a real brake (untracked/stockacc_build/accel_start/fire_count.py)
+  # lift-off (12-19, the user's decision after the review of the raised cap): when the law's own demand is below -0.5 m/s^2 for 3 law frames
+  # (60 ms) while the request is above 0, the request falls to 0 within 0.25 s (rate = level / 0.25, 6 m/s^3 from 1.5; the field says 5.0 at most).
+  # Closed loop (28 braking scenes, 8-24 m/s): the request crosses 0 no later than before the raised cap (+0.02 s at most, in 1 scene); the 3 frames
+  # cost 0.4 m of minimum gap on average against a lift-off at once (worst scene 0.7 m). Replay of 2.5 h of law frames (1.8 h with long control;
+  # untracked/stockacc_build/accel_start/dip_an.py): a demand below -0.5 with a positive request began 13 times with controller 3's net bound and
+  # 13 times in the law's own request; a brake (request below -0.3 within 3 s) followed in 11 and 9. The rest: one 1-frame dip (filtered), dips of
+  # 20 and 30 frames (0.4 and 0.6 s) with no brake after them, and two long demands where the request stayed above -0.3. No dip of 2 to 19 frames
+  # was recorded; the shortest brake lasted 30 frames.
+  accel_liftoff_n=3,
   accel_liftoff_s=0.25,
   accel_liftoff_need=0.5,
   # item 3, early gentle braking
@@ -379,6 +388,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "accel_launch_snap": _any_of(_float(0.0, 0.0), _float(0.3, 3.0)),  # m/s^4, 0 = accel_snap
   "accel_liftoff_s": _any_of(_float(0.0, 0.0), _float(0.15, 1.5)),  # s, 0 = no lift-off
   "accel_liftoff_need": _any_of(_float(0.0, 0.0), _float(0.05, 1.5)),  # m/s^2: the law's own request below minus this starts it, 0 = off
+  "accel_liftoff_n": _int(1, 10),  # law frames (20 ms) that the need must hold before the lift-off starts; 1 = at once
   "ant_k": _float(0.0, 1.5),  # 0 = off
   "ant_start": _float(0.05, 0.4),
   "ant_floor": _float(-1.5, -0.3),  # never below the law's own braking: the anticipation is only the minimum of the two
