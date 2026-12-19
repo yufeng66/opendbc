@@ -4,6 +4,7 @@ controller. The frozen copy (controller 2) must ignore CarControlSP.leadOne enti
 """
 import dataclasses
 import json
+import math
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -15,12 +16,13 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.fusion import FUSE_GAP_S, FUSE_STA
                                                            read_comma_lead
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, CamObject, Cruise, Ego, RadarFrame, RadarTrack
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
-from opendbc.sunnypilot.car.hyundai.stock_acc.target import CAM_INLANE, StockTargetSelector, TargetSource
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import CAM_INLANE, StockTargetSelector, Target, TargetSource
 from opendbc.sunnypilot.car.hyundai.tests import test_stock_acc_freeze as freeze
 from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
 
 T0 = 1_000_000_000_000
 MS = 1_000_000
+FUSION = "opendbc.sunnypilot.car.hyundai.stock_acc.fusion"
 
 
 def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True):
@@ -363,11 +365,27 @@ class TestReviewFixes(unittest.TestCase):
     self.assertTrue(all(t.present and t.track_id == 8 and t.v_rel == -2.0 for t in out[10:]), out[-1])
     self.assertFalse(any(t.track_id == 657 for t in out))
 
-  def test_a_standing_candidate_nearer_than_a_moving_lead_is_not_taken(self):
-    # the camera lead claims a speed that looks standing and matches the clutter: the pick still keeps the moving lead
-    r = Run()
-    out = r.run(40, tracks=[self.real(), self.CLUTTER()], ld=lead(66.0, v=-27.5), v=28.0)
+  def test_a_standing_candidate_nearer_than_a_moving_lead_is_not_taken_when_the_skip_is_on(self):
+    # the camera lead claims a speed that looks standing and matches the clutter: with CLUTTER_SKIP_CONFIRMED the pick keeps the moving lead
+    with mock.patch(FUSION + ".CLUTTER_SKIP_CONFIRMED", True):
+      r = Run()
+      out = r.run(40, tracks=[self.real(), self.CLUTTER()], ld=lead(66.0, v=-27.5), v=28.0)
     self.assertTrue(all(t.present and t.track_id == 8 for t in out[10:]), out[-1])
+
+  def test_a_standing_radar_track_that_a_camera_confirmed_is_followed_in_front_of_a_moving_lead(self):
+    # radar + comma camera agree on the standing track (the user's rule: two of three sensors see it, then react): followed, whatever is beyond
+    out = Run().run(40, tracks=[self.real(), self.CLUTTER()], ld=lead(66.0, v=-27.5), v=28.0)
+    self.assertEqual((out[-1].track_id, out[-1].d_rel), (657, 67.0))
+    # the car camera instead of the comma camera
+    stand = rtrack(657, 40.0, y=0.1, v=-12.0, motion=1, lane=2, q=90)
+    out = Run().run(40, tracks=[self.real(), stand], cams=[cam_obj(40.0, y=0.1, v=-12.0)], v=12.0)
+    self.assertEqual(out[-1].track_id, 657)
+    # no camera shows it: the veto drops it, the moving lead stays
+    out = Run().run(40, tracks=[self.real(), self.CLUTTER()], v=28.0)
+    self.assertEqual(out[-1].track_id, 8)
+    # two cameras on a standing object that no radar track shows (no radar measure of it): still skipped as clutter in front of the lead
+    out = Run().run(40, tracks=[self.real()], ld=lead(40.0, v=-27.5), cams=[cam_obj(40.0, y=0.0, v=-27.5)], v=28.0)
+    self.assertEqual(out[-1].track_id, 8)
 
   def test_a_taken_stream_does_not_hop_to_another_object_without_a_new_wait(self):
     r = Run()
@@ -693,6 +711,134 @@ class TestTwoOfThree(unittest.TestCase):
     self.assertFalse(any(t.present for t in Run().run(30, tracks=[rtrack(3, 30.0, y=0.2, v=-2.0, motion=1, lane=2, q=90)], ld=ld, v=2.0)))
 
 
+class TestFourthReview(unittest.TestCase):
+  """the findings of the fourth review: the floor must agree with the veto, the lateral tolerance in a bend, the vouch needs the place,
+  the keep path gates, the same-object test knows speeds"""
+
+  @staticmethod
+  def S(v=10.0):
+    return rtrack(3, 30.0, y=0.2, v=-v, motion=1, lane=2, q=90)
+
+  @staticmethod
+  def M(v=10.0):
+    return rtrack(4, 50.0, y=0.1, v=-v + 8.0, motion=2, lane=2, q=90)
+
+  def test_one_confirming_frame_does_not_let_the_floor_hand_back_the_vetoed_track(self):
+    for n in (12, 16, 20):
+      with self.subTest(n=n):
+        r, out = Run(), []
+        for k in range(200):
+          cams = [cam_obj(30.0, y=0.2, v=-10.0, status=CAM_INLANE if k % n == 0 else 0x23)]  # one in-lane frame every n cycles
+          out.append(r.step(tracks=[self.S(), self.M()], cams=cams, v=10.0))
+        self.assertTrue(all(o.present and o.track_id == 4 for o in out[10:]))  # the moving lead all the time, never the standing track
+    # control: a confirmation every second cycle is a confirmation: the standing track is followed
+    r, out = Run(), []
+    for k in range(100):
+      out.append(r.step(tracks=[self.S(), self.M()], cams=[cam_obj(30.0, y=0.2, v=-10.0, status=CAM_INLANE if k % 2 == 0 else 0x23)], v=10.0))
+    self.assertEqual(out[-1].track_id, 3)
+
+  def test_the_floor_skips_the_vetoed_track_and_the_unconfirmed_standing_ones(self):
+    ego, cruise = Ego(v_ego=10.0), Cruise()
+    X = rtrack(6, 40.0, y=0.1, v=-10.0, motion=1, lane=2, q=90)  # another standing track in the lane, no camera shows it
+    conf = [cam_obj(30.0, y=0.2, v=-10.0)]  # shows S
+    sel = FusedTargetSelector(TUNED_PARAMS)
+    for k in range(40):  # S confirmed by a camera now: the floor follows it (the floor is the radar selector on the frame it is given)
+      radar = RadarFrame(t_nanos=T0 + k * 50 * MS, tracks=(self.S(), X, self.M()))
+      tgt = sel._floor_target(k * 0.05, radar, CamFrame(objects=tuple(conf)), ego, cruise, list(radar.tracks), CommaLead(), conf)
+    self.assertEqual(tgt.track_id, 3)
+    radar = RadarFrame(t_nanos=T0 + 40 * 50 * MS, tracks=(self.S(), X, self.M()))
+    tgt = sel._floor_target(2.0, radar, CamFrame(objects=tuple(conf)), ego, cruise, list(radar.tracks), CommaLead(), conf, vetoed_id=3)
+    self.assertNotEqual(tgt.track_id, 3)  # the veto dropped S: the floor agrees with it, in that very cycle
+    # closed over the whole selector: S vetoed, X unconfirmed too: the moving lead
+    cams = [cam_obj(30.0, y=0.2, v=-10.0, status=0x23), cam_obj(40.0, y=0.1, v=-10.0, status=0x23)]  # the radar selector takes either (not in lane)
+    ref = Run(fused=False).run(40, tracks=[self.S(), X], cams=cams, v=10.0)
+    self.assertEqual(ref[-1].track_id, 3)
+    ref = Run(fused=False).run(40, tracks=[X, self.M()], cams=cams, v=10.0)
+    self.assertEqual(ref[-1].track_id, 6)  # the copy would follow X
+    out = Run().run(40, tracks=[self.S(), X, self.M()], cams=cams, v=10.0)
+    self.assertEqual(out[-1].track_id, 4)
+
+  def test_the_kept_standing_track_follows_the_veto_state_not_the_raw_speed(self):
+    stand = rtrack(5, 40.0, y=0.1, v=-3.1, motion=1, lane=2, q=90)
+    for on, expect in ((False, True), (True, False)):
+      sel = FusedTargetSelector(TUNED_PARAMS)
+      sel.veto_on = on
+      sel.car.last = Target(True, TargetSource.RADAR, 5, 40.0, -3.1)
+      sel.car.trk_v = -3.1
+      sel.car.keep_s = 0.6  # past the hold of a confirmation flicker
+      self.assertEqual(sel._keep_candidate(sel.car, [stand], Ego(v_ego=3.1), 0.0) is not None, expect, on)
+
+  def test_the_car_stream_accepts_a_lead_in_a_bend_far_off_the_centre_line(self):
+    # radar lane flag 0 (the radar selector does not take it), the car camera's lane puts the object nearer the centre
+    for d, y, dy, expect in ((30.0, 3.0, 1.1, True), (20.0, 3.5, 1.2, True), (50.0, 3.5, 1.3, True), (30.0, 1.0, 1.1, False), (30.0, 3.0, 1.9, False)):
+      with self.subTest(d=d, y=y, dy=dy):
+        trk = rtrack(7, d, y=y, v=-5.0, motion=2, lane=0, q=60)
+        out = Run().run(40, tracks=[trk], cams=[cam_obj(d * 0.98, y=y - dy, v=-5.0)], v=15.0)
+        self.assertEqual(out[-1].present and out[-1].track_id == 7, expect)
+
+  def test_radard_vouches_only_for_a_track_at_its_own_lateral_place(self):
+    # radard's lead is a parked car on the shoulder (y 1.9, matched to its own track A); a standing clutter track C in the lane is within
+    # the distance window of it: it is not that car
+    C = rtrack(3, 71.5, y=0.1, v=-28.0, motion=1, lane=2, q=90)
+    A = rtrack(5, 70.0, y=2.6, v=-28.0, motion=1, lane=0, q=90)
+    M = rtrack(4, 100.0, y=0.2, v=-8.0, motion=2, lane=2, q=90)
+    with mock.patch(FUSION + ".CLUTTER_SKIP_CONFIRMED", True):
+      out = Run().run(60, tracks=[C, A, M], ld=lead(70.0, v=-27.5, y=1.9, radar=True), v=28.0)
+      self.assertEqual(out[-1].track_id, 4)
+      # the same lead at the clutter's own place vouches for it: a stopped car, followed
+      out = Run().run(60, tracks=[C, M], ld=lead(71.0, v=-27.5, y=0.3, radar=True), v=28.0)
+      self.assertEqual(out[-1].track_id, 3)
+
+  def test_a_much_slower_nearer_car_is_not_merged_into_a_farther_radar_lead(self):
+    # a radar lead at 100 m moving away (+5 m/s); two cameras see a car at 82 m closing at 10 m/s: within the 35 % window by distance
+    r, out = Run(), []
+    for k in range(14):
+      m = rtrack(4, 100.0 + 5.0 * 0.05 * k, y=0.1, v=5.0, motion=2, lane=2, q=90)
+      dc = 82.0 - 10.0 * 0.05 * k
+      out.append(r.step(tracks=[m], ld=lead(dc, v=-10.0, y=0.0, radar=False), cams=[cam_obj(dc * 0.95, 0.0, -10.0)], v=25.0))
+    self.assertEqual((out[-1].source, round(out[-1].v_rel)), (TargetSource.CAMERA, -10))
+    self.assertLess(out[-1].d_rel, 80.0)
+
+  def test_the_radar_selectors_nearer_lead_is_not_traded_for_a_farther_object(self):
+    # the streams hold track 10 (111 m, moving away); the radar selector follows track 11 (102 m, closing). Track 10 drops out of the radar frame
+    # for good: the comma camera's own lead (94 m) is nearer than track 11 and the same object as the car stream's held track 10 (111 m):
+    # that pick must not replace track 11, which is nearer than 10
+    r, out = Run(), []
+    for k in range(30):
+      t11 = rtrack(11, 106.0 - 0.18 * k, y=-0.3, v=-3.6, motion=2, lane=2, q=90)
+      t10 = rtrack(10, 111.0, y=1.9, v=2.9, motion=2, lane=2, q=90)
+      if k < 20:
+        out.append(r.step(tracks=[t11, t10], ld=lead(111.0, v=2.9, y=1.9, radar=True), cams=[cam_obj(93.0, 1.9, 2.9)], v=6.6))
+      else:
+        out.append(r.step(tracks=[t11], ld=lead(94.0, v=3.5, y=1.9, radar=False), cams=[cam_obj(93.0, 1.9, 2.9)], v=6.6))
+    self.assertTrue(all(o.present and o.d_rel <= 103.0 for o in out[20:25]), [(o.track_id, round(o.d_rel)) for o in out[20:25]])
+    self.assertEqual(out[20].track_id, 11)  # at the drop-out itself
+
+  def test_the_kept_track_passes_the_oncoming_gate_and_must_not_jump_in_speed(self):
+    ego = Ego(v_ego=20.0)
+    for v_now, v_before, expect in ((-3.0, -3.0, True), (-3.0, -9.0, False), (-35.0, -35.0, False)):
+      with self.subTest(v_now=v_now, v_before=v_before):
+        sel = FusedTargetSelector(TUNED_PARAMS)
+        sel.car.last = Target(True, TargetSource.RADAR, 5, 100.0, v_before)
+        sel.car.trk_v = v_before
+        cand = sel._keep_candidate(sel.car, [rtrack(5, 100.0, v=v_now, lane=2, q=90)], ego, 0.0)
+        self.assertEqual(cand is not None, expect)
+
+  def test_the_stored_speed_of_the_held_track_ends_a_hold_over_a_jump(self):
+    # radard's lead at 80 m is matched to track 8 (80 m); the track then reads 64 m and 6 m/s faster closing: another object under the same id
+    # (the held window reaches 16 m off the lead only for the same object)
+    r = Run()
+    trk = rtrack(8, 80.0, v=-3.0, motion=2, lane=0, q=30)
+    r.run(10, tracks=[trk], ld=lead(80.0, v=-3.0, radar=True))
+    jumped = rtrack(8, 64.0, v=-9.0, motion=2, lane=0, q=30)
+    out = r.run(2, tracks=[jumped], ld=lead(80.0, v=-3.0, radar=True))
+    self.assertFalse(any(o.present and abs(o.d_rel - 64.0) < 1.0 for o in out))
+    r = Run()
+    r.run(10, tracks=[trk], ld=lead(80.0, v=-3.0, radar=True))
+    out = r.run(4, tracks=[rtrack(8, 64.0, v=-3.0, motion=2, lane=0, q=30)], ld=lead(80.0, v=-3.0, radar=True))  # without the jump: still held
+    self.assertTrue(out[-1].present and out[-1].track_id == 8)
+
+
 class TestThirdReview(unittest.TestCase):
   """the findings of the third review: route 000001c6 seg 9-10 t 7179-7181 (an oncoming radar track matched to the comma lead), scenes h1-h5"""
 
@@ -753,24 +899,51 @@ class TestThirdReview(unittest.TestCase):
     # confirmed S: followed (the nearer one)
     out = Run().run(40, tracks=[S, M], cams=[cam_obj(30.0, y=0.2, v=-10.0)], v=10.0)
     self.assertEqual(out[-1].track_id, 3)
-    # below 3 m/s and with the veto off: no floor, the radar selector as it is
-    sel = Run(dataclasses.replace(TUNED_PARAMS, fuse_stand_confirm=False)).sel
-    sel2 = Run().sel
-    Run(dataclasses.replace(TUNED_PARAMS, fuse_stand_confirm=False)).run(5, tracks=[S, M], cams=cams, v=10.0)
-    self.assertFalse(sel.floor_on)
-    self.assertFalse(sel2.floor_on)
+    # with the veto off (fuse_stand_confirm = 0) the floor does not run; with it on, it runs warm at every speed, but is used only while vetoed
+    off = Run(dataclasses.replace(TUNED_PARAMS, fuse_stand_confirm=False))
+    off.run(5, tracks=[S, M], cams=cams, v=10.0)
+    self.assertFalse(off.sel.floor_on)
     r = Run()
-    r.run(5, tracks=[rtrack(3, 30.0, y=0.2, v=-2.0, motion=1, lane=2, q=90)], cams=[cam_obj(30.0, y=0.2, v=-2.0, status=0x23)], v=2.0)
-    self.assertFalse(r.sel.floor_on)
+    out = r.run(5, tracks=[rtrack(3, 30.0, y=0.2, v=-2.0, motion=1, lane=2, q=90), M], cams=[cam_obj(30.0, y=0.2, v=-2.0, status=0x23)], v=2.0)
+    self.assertTrue(r.sel.floor_on)  # warm at 2 m/s ...
+    self.assertEqual(out[-1].track_id, 3)  # ... but the veto is off: the radar selector's own target
+
+  def test_the_floor_is_warm_at_the_border_and_the_veto_does_not_flap(self):
+    S, M = TestFourthReview.S, TestFourthReview.M
+    # A: ego ramps 1 -> 8 m/s, S unconfirmed: from the crossing the moving lead follows at once, no empty cycle
+    r, ids = Run(), []
+    for k in range(160):
+      v = min(8.0, 1.0 + 0.045 * k)
+      ids.append(r.step(tracks=[S(v), M(v)], cams=[cam_obj(30.0, y=0.2, v=-v, status=0x23)], v=v))
+    first = next(k for k, o in enumerate(ids) if o.present and o.track_id == 4)
+    self.assertTrue(all(o.present for o in ids[10:]))  # never an empty cycle after the first target
+    self.assertTrue(all(o.track_id == 4 for o in ids[first:]))
+    self.assertGreaterEqual(1.0 + 0.045 * first, 3.3)  # not before the veto turns on (3.3 m/s)
+    # C: creeping 2.8-3.2 m/s: the veto never turns on, the radar selector's target does not flap
+    r, ids = Run(), []
+    for k in range(160):
+      v = 3.0 + 0.2 * math.sin(k * 0.5)
+      ids.append(r.step(tracks=[S(v), M(v)], cams=[cam_obj(30.0, y=0.2, v=-v, status=0x23)], v=v))
+    self.assertEqual({o.track_id for o in ids[10:]}, {3})
+    # a veto that is on stays on down to 2.7 m/s: ego 4 -> 3.0 -> 2.8 keeps M, then 2.6 gives S back
+    r = Run()
+    r.run(30, tracks=[S(4.0), M(4.0)], cams=[cam_obj(30.0, y=0.2, v=-4.0, status=0x23)], v=4.0)
+    out = r.run(10, tracks=[S(3.0), M(3.0)], cams=[cam_obj(30.0, y=0.2, v=-3.0, status=0x23)], v=3.0)
+    self.assertTrue(all(o.track_id == 4 for o in out))
+    out = r.run(10, tracks=[S(2.8), M(2.8)], cams=[cam_obj(30.0, y=0.2, v=-2.8, status=0x23)], v=2.8)
+    self.assertTrue(all(o.track_id == 4 for o in out))
+    out = r.run(10, tracks=[S(2.6), M(2.6)], cams=[cam_obj(30.0, y=0.2, v=-2.6, status=0x23)], v=2.6)
+    self.assertEqual(out[-1].track_id, 3)
 
   def test_a_stopped_car_that_radard_matched_is_not_clutter_in_front_of_a_moving_track(self):
     S = rtrack(3, 70.0, y=0.2, v=-28.0, motion=1, lane=2, q=90)
     M = rtrack(4, 100.0, y=1.2, v=-8.0, motion=2, lane=2, q=90)
-    out = Run().run(60, tracks=[S, M], ld=lead(70.5, v=-27.0, y=0.2, radar=True), v=28.0)
-    self.assertEqual((out[-1].track_id, out[-1].d_rel), (3, 70.0))
-    # a vision lead (radar = False) that claims a standing speed does not lift the clutter rule: the moving lead stays
-    out = Run().run(60, tracks=[S, M], ld=lead(70.5, v=-27.0, y=0.2, radar=False), v=28.0)
-    self.assertEqual(out[-1].track_id, 4)
+    with mock.patch(FUSION + ".CLUTTER_SKIP_CONFIRMED", True):
+      out = Run().run(60, tracks=[S, M], ld=lead(70.5, v=-27.0, y=0.2, radar=True), v=28.0)
+      self.assertEqual((out[-1].track_id, out[-1].d_rel), (3, 70.0))
+      # a vision lead (radar = False) that claims a standing speed does not lift the clutter rule: the moving lead stays
+      out = Run().run(60, tracks=[S, M], ld=lead(70.5, v=-27.0, y=0.2, radar=False), v=28.0)
+      self.assertEqual(out[-1].track_id, 4)
 
   def test_a_first_sighting_after_a_stall_counts_at_most_a_tenth_of_a_second(self):
     r = Run()
@@ -823,7 +996,7 @@ class TestSecondReview(unittest.TestCase):
   def test_the_veto_is_off_below_3_m_s_and_on_above(self):
     # a standing track that the car camera shows only as not in the lane (0x23): the copy follows it; controller 3 follows it too at
     # standstill and creeping, and drops it from 3 m/s
-    for v, expect in ((0.0, True), (1.5, True), (2.9, True), (3.0, False), (3.5, False), (12.0, False)):
+    for v, expect in ((0.0, True), (1.5, True), (2.9, True), (3.0, True), (3.25, True), (3.35, False), (3.5, False), (12.0, False)):  # on above 3.3 m/s
       with self.subTest(v=v):
         trk = rtrack(7, 30.0, y=0.9, v=-v, motion=1, lane=2, q=90)
         cams = [cam_obj(29.8, y=0.8, v=-v, status=0x23)]
