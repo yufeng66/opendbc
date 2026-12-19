@@ -53,7 +53,7 @@ def soft_stop_floor(p: StockAccParams, d: float, rel: float, v: float, v_stopreq
   w = min(max((v - v_stopreq) / max(p.stop_soft_v - v_stopreq, 0.1), 0.0), 1.0)
   cap = p.stop_end_a + (p.stop_hi_a - p.stop_end_a) * w
   vc = max(-rel, 0.0)
-  need = p.stop_plan * vc * vc / (2.0 * max(d - p.stop_d_floor, 0.3))
+  need = p.stop_plan * vc * vc / (2.0 * max(d - p.stop_d_floor - p.stop_lag_s * vc, 0.3))  # the room: the plant's lag eats stop_lag_s x vc
   return -max(cap, need)
 
 

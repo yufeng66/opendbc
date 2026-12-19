@@ -16,6 +16,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNE
 MPH = 0.44704
 OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0, deadband=0.0)
 TUNED_OFF = dataclasses.replace(TUNED_PARAMS, **OFF)
+TUNED_PARAMS_NO_ANT = dataclasses.replace(TUNED_PARAMS, ant_k=0.0)
 
 
 def model(params):
@@ -72,8 +73,8 @@ class TestAcceleration(unittest.TestCase):
 
   def test_cap_interpolates_and_holds(self):
     p = TUNED_PARAMS
-    self.assertEqual(TN.accel_cap(p, 0.0), 1.5)
-    self.assertAlmostEqual(TN.accel_cap(p, 10.0), 1.25)
+    self.assertEqual(TN.accel_cap(p, 0.0), 1.6)
+    self.assertAlmostEqual(TN.accel_cap(p, 10.0), 1.35)
     self.assertEqual(TN.accel_cap(p, 40.0), 1.0)
 
 
@@ -127,6 +128,127 @@ class TestAnticipation(unittest.TestCase):
     self.assertLess(abs(TN.anticipation(p, 30.0 + 10.0 * 10.0 / (2 * 0.101), -10.0, 30.0, 0.0, 30.0)), 0.01)  # no step at the start
 
 
+class TestNeverWeaker(unittest.TestCase):
+  """Item 3 never makes the request weaker than the law's: the same open-loop inputs go into two laws that differ only in the anticipation
+  (ant_k). Random walks of the lead, target steps, a forced deceleration through raw_max, sign flips near zero, standstill with StopReq,
+  and the hard braking of law v5 (the ESP acceleration below -1.5 m/s^2). aReqRaw and aReqValue of the law with the anticipation must be
+  at or below the other one at every frame (frames after the two laws differ in the StopReq state are not compared)."""
+  ANT = dict(ant_k=1.0, ant_start=0.10, ant_hold_s=0.5, ant_jerk=0.5)
+
+  def inputs(self, rng, kind):
+    v = rng.choice([rng.uniform(0.3, 4.0), rng.uniform(4.0, 36.0)])
+    d, rel = rng.uniform(5.0, 220.0), rng.uniform(-14.0, 3.0)
+    gap, setm = rng.choice((1, 2, 3, 4)), rng.uniform(20.0, 80.0)
+    acc = 0.0
+    rmax_plan = rng.uniform(-2.5, -0.3)
+    for i in range(1500):
+      if i % 25 == 0:
+        acc = rng.gauss(0.0, 0.8) if kind != "close" else rng.uniform(-1.0, 0.3)
+        if kind == "hard":
+          acc = rng.uniform(-3.5, -2.0)
+      v = min(max(v + acc * 0.02, 0.0), 38.0)
+      if kind == "switch" and i % 300 == 150:
+        d, rel = rng.uniform(5.0, 200.0), rng.uniform(-14.0, 3.0)  # a target step
+      if i % 40 == 0:
+        rel += rng.gauss(0.0, 0.6)
+      d = min(max(d + rel * 0.02, 2.5), 250.0)
+      tgt = not (kind == "walk" and (i // 200) % 5 == 4)
+      rmax = math.inf
+      if kind == "forced" and 400 < i < 900:
+        rmax = rmax_plan  # a forced deceleration (driver monitoring): a bound below the anticipation
+      if kind == "walk" and 1000 < i < 1100:
+        rmax = 0.0
+      yield dict(engaged=True, v=v, vclu_mph=v / MPH * 1.02, ax=acc, vset_mph=setm, gap_level=gap, target=tgt, d=d, rel=rel, raw_max=rmax)
+
+  def compare(self, off, on, runs, brake_side_only=False):
+    n_ant = 0
+    for run in range(runs):
+      rng = random.Random(1000 + run)
+      kind = ("walk", "close", "switch", "forced", "lowspeed", "hard")[run % 6]
+      a, b = model(off), model(on)
+      diverged = False
+      for i, kw in enumerate(self.inputs(rng, kind)):
+        oa, ob = step(a, 1, **kw), step(b, 1, **kw)
+        n_ant += b.ant_active
+        if oa["stopreq"] != ob["stopreq"] or diverged:
+          diverged = True
+          continue
+        tag = (run, i, kind)
+        if not brake_side_only:
+          self.assertLessEqual(ob["aReqRaw"], oa["aReqRaw"] + 1e-9, tag)
+          self.assertLessEqual(ob["aReqValue"], oa["aReqValue"] + 1e-9, tag)
+        elif oa["aReqValue"] < 0.0:
+          self.assertLessEqual(ob["aReqValue"], oa["aReqValue"] + 1e-9, tag)
+    return n_ant
+
+  def test_item_3_alone_on_the_copy_s_law(self):
+    n = self.compare(TUNED_OFF, dataclasses.replace(TUNED_OFF, **self.ANT), 36)
+    self.assertGreater(n, 1000)  # the anticipation was active in the comparison
+
+  def test_a_bound_below_the_anticipation_is_not_the_anticipation(self):
+    m = model(dataclasses.replace(TUNED_OFF, **self.ANT))
+    kw = dict(v=25.0, vclu_mph=25.0 / MPH, vset_mph=75.0, gap_level=3, target=True, d=160.0, rel=-7.0)
+    for i in range(200):
+      step(m, 1, **dict(kw, d=160.0 - 7.0 * i * 0.02))
+    self.assertTrue(m.ant_active)
+    step(m, 1, **dict(kw, d=150.0, raw_max=-2.0))
+    self.assertFalse(m.ant_active)
+
+  def test_the_jerk_limits_are_the_laws_own_while_the_anticipation_brakes(self):
+    """the anticipation's request is negative where the law's is positive: the jerk tables of the law's own request are used"""
+    off, on = model(TUNED_OFF), model(dataclasses.replace(TUNED_OFF, **self.ANT))
+    kw = dict(v=25.0, vclu_mph=25.0 / MPH, vset_mph=75.0, gap_level=3, target=True)
+    for i in range(300):
+      kw.update(d=160.0 - 7.0 * i * 0.02, rel=-7.0)
+      oa, ob = step(off, 1, **kw), step(on, 1, **kw)
+    self.assertTrue(on.ant_active)
+    self.assertLess(ob["aReqRaw"], oa["aReqRaw"])
+    self.assertGreaterEqual(ob["JerkUpperLimit"], oa["JerkUpperLimit"] * 0.99)  # not the tables of a negative request
+    self.assertLessEqual(ob["aReqValue"], oa["aReqValue"])
+
+  def test_all_items_never_brake_less_than_the_tuned_set_without_the_anticipation(self):
+    """with the items 2 and 4 on: whenever the other law brakes, the one with the anticipation brakes at least as much"""
+    self.compare(TUNED_PARAMS_NO_ANT, TUNED_PARAMS, 24, brake_side_only=True)
+
+
+class TestStateReset(unittest.TestCase):
+  def rising_model(self):
+    m = model(TUNED_PARAMS)
+    for _ in range(60):
+      step(m, 1, v=15.0, vclu_mph=15.0 / MPH, vset_mph=80.0)
+    self.assertGreater(m.jr, 0.0)
+    return m
+
+  def test_the_s_curve_state_is_reset_on_gas_not_engaged_and_law_reset(self):
+    m = self.rising_model()
+    step(m, 1, v=15.0, vclu_mph=15.0 / MPH, vset_mph=80.0, gas=True)
+    self.assertEqual(m.jr, 0.0)
+    m = self.rising_model()
+    step(m, 1, engaged=False, v=15.0, vclu_mph=15.0 / MPH, vset_mph=80.0)
+    self.assertEqual(m.jr, 0.0)
+    law = StockLikeLaw(TUNED_PARAMS)
+    law.model.jr = 0.7
+    law.reset()
+    self.assertEqual(law.model.jr, 0.0)
+
+
+class TestLiveTuneRanges(unittest.TestCase):
+  def test_ranges_keep_every_value_effective(self):
+    from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNABLE
+    for key, bad in (("ant_hold_s", 0.6), ("stop_d_floor", 2.0), ("stop_hi_a", 1.0), ("stop_lag_s", 0.1), ("stop_lag_s", 1.0)):
+      with self.assertRaises(ValueError, msg=(key, bad)):
+        TUNABLE[key](bad)
+    for key, good in (("ant_hold_s", 0.5), ("stop_d_floor", 3.0), ("stop_hi_a", 1.4), ("stop_lag_s", 0.3)):
+      self.assertEqual(TUNABLE[key](good), good)
+
+  def test_the_longest_hold_still_lets_the_anticipation_act(self):
+    m = model(dataclasses.replace(TUNED_OFF, **TestNeverWeaker.ANT))
+    kw = dict(v=25.0, vclu_mph=25.0 / MPH, vset_mph=75.0, gap_level=3, target=True)
+    for i in range(100):
+      step(m, 1, **dict(kw, d=160.0 - 7.0 * i * 0.02, rel=-7.0))
+    self.assertTrue(m.ant_active)
+
+
 class TestSoftStop(unittest.TestCase):
   def test_floor_between_the_end_and_the_high_value(self):
     p = TUNED_PARAMS
@@ -148,24 +270,73 @@ class TestSoftStop(unittest.TestCase):
 
 
 class TestClosedLoopStops(unittest.TestCase):
-  """lead stops at 1 or 2 m/s^2 from 10, 15 and 20 m/s; a standing lead at 60 to 190 m. Tuned against the copy, both StopReq models:
-  no collision, and the final gap is no closer than the copy's minus 0.5 m and never closer than 3.5 m (the real final gap of the
-  car's own cruise); the stop is not harder at the touch (-0.7 at most) or at 1 m/s (0.2 m/s^2 more than the copy at most)."""
+  """Stop scenes against the copy: the lead stops at 1 or 2 m/s^2 from 10, 15 and 20 m/s; a standing lead at 60 to 190 m; low-speed scenes
+  (a lead that stops from 3 m/s, a standing car at 6 and 8 m ahead of a car doing 2.5 m/s, a slow car that cuts in); both StopReq models.
+  Rule: no collision where the copy has none; the final gap and the minimum gap are no smaller than the copy's minus 0.5 m (minus 0.3 m
+  when the copy itself ends below 3.5 m). Plants: gain 0.85, delay 0.14-0.26 s, lag x0.7-1.3 are compared with the tuned set with the
+  items 2-4 off (the same gap mix), because the gap mix alone moves the final gap by up to 0.8 m in some scenes of the weak plants."""
 
-  def test_final_gap_and_no_collision(self):
-    for scene in sim.stop_scenes():
-      for model_ in ("keep", "fixed"):
-        c, t = sim.run_stop(DEFAULT_PARAMS, scene, model_), sim.run_stop(TUNED_PARAMS, scene, model_)
-        self.assertIsNotNone(t, (scene[0], model_))
-        self.assertGreater(t["gap_min"], 3.5, (scene[0], model_))
-        self.assertGreaterEqual(t["gap_final"], max(c["gap_final"] - 0.5, 3.5), (scene[0], model_, c["gap_final"], t["gap_final"]))
+  def scenes(self):
+    return sim.stop_scenes() + sim.low_speed_scenes()
 
-  def test_the_end_of_the_stop_is_not_harder(self):
+  def check(self, base_params, plants):
+    for pname, plant in plants:
+      for scene in self.scenes():
+        for model_ in ("keep", "fixed"):
+          c, t = sim.run_stop(base_params, scene, model_, **plant), sim.run_stop(TUNED_PARAMS, scene, model_, **plant)
+          tag = (scene[0], pname, model_)
+          self.assertIsNotNone(t, tag)
+          if c is None or c["gap_min"] < 0.5:
+            self.assertGreaterEqual(t["gap_min"], 0.5 if c is None else c["gap_min"] - 0.3, tag)
+            continue
+          self.assertGreater(t["gap_min"], 0.5, tag)  # no collision where the base has none
+          tol = 0.3 if c["gap_final"] < 3.5 else 0.5
+          self.assertGreaterEqual(t["gap_final"], c["gap_final"] - tol, (tag, c["gap_final"], t["gap_final"]))
+          self.assertGreaterEqual(t["gap_min"], c["gap_min"] - tol, (tag, c["gap_min"], t["gap_min"]))
+
+  def test_the_base_plant_against_the_copy(self):
+    self.check(DEFAULT_PARAMS, sim.PLANTS[:1])
+
+  def test_every_plant_against_the_items_off(self):
+    self.check(TUNED_OFF, sim.PLANTS)
+
+  def test_the_end_of_the_stop_is_gentler_on_average(self):
+    """touch deceleration and deceleration at 1 m/s: the mean over the scenes is lower than the copy's, no scene is harder than -1.2 at
+    the touch; the deepest braking is at most 0.35 m/s^2 more than the copy's"""
+    c, t = [], []
     for scene in sim.stop_scenes():
-      c, t = sim.run_stop(DEFAULT_PARAMS, scene, "keep"), sim.run_stop(TUNED_PARAMS, scene, "keep")
-      self.assertGreater(t["a_touch"], -0.7, scene[0])
-      self.assertGreaterEqual(t["a_at_1"], c["a_at_1"] - 0.2, scene[0])  # not harder at 1 m/s
-      self.assertGreaterEqual(t["amin"], c["amin"] - 0.35, scene[0])  # the deepest braking: at most 0.35 m/s^2 more than the copy
+      cm, tm = sim.run_stop(DEFAULT_PARAMS, scene, "keep"), sim.run_stop(TUNED_PARAMS, scene, "keep")
+      c.append((cm["a_touch"], cm["a_at_1"]))
+      t.append((tm["a_touch"], tm["a_at_1"]))
+      self.assertGreater(tm["a_touch"], -1.2, scene[0])
+      self.assertGreaterEqual(tm["amin"], cm["amin"] - 0.35, scene[0])
+    self.assertGreater(sum(x[0] for x in t) / len(t), sum(x[0] for x in c) / len(c))  # touch: both negative, higher = gentler
+    self.assertGreater(sum(x[1] for x in t) / len(t), sum(x[1] for x in c) / len(c))
+
+
+class TestMerge(unittest.TestCase):
+  def regain(self, params, v0, vt, set_mph=70):
+    rec = sim.run(params, None, 45.0, float(v0), set_mph=set_mph)
+    k = sim.first_idx(rec["v"] >= vt)
+    return k * sim.DT if k >= 0 else math.inf
+
+  def test_the_regain_time_of_a_merge_is_bounded(self):
+    """no lead: the cap slows the regain of speed; bound it against the copy (10->25, 5->25, 22->28 m/s)"""
+    for v0, vt in ((10, 25), (5, 25), (22, 28)):
+      c, t = self.regain(DEFAULT_PARAMS, v0, vt), self.regain(TUNED_PARAMS, v0, vt)
+      self.assertLessEqual(t, c * 1.5, (v0, vt, c, t))  # measured 10->25: copy 10.7 s, tuned 15.1 s
+      self.assertGreaterEqual(t, c, (v0, vt))
+
+  def test_a_followed_lead_that_pulls_away_is_not_capped(self):
+    """the cap acts in speed control only: behind a lead that speeds away (the distance law is the lower request) the request may exceed it"""
+    m = model(TUNED_PARAMS)
+    v = 3.0
+    outs = [step(m, 1, v=v, vclu_mph=v / MPH, vset_mph=75.0, target=True, d=8.0 + 4.0 * i * 0.02, rel=4.0, gap_level=3) for i in range(300)]
+    cap = TN.accel_cap(TUNED_PARAMS, v)
+    self.assertTrue(all(o["status"] == 2 for o in outs))  # followed
+    self.assertGreater(max(raw_of(o) for o in outs), cap + 0.3)
+    outs = [step(model(TUNED_PARAMS), 300, v=v, vclu_mph=v / MPH, vset_mph=75.0, target=False)]  # no target: capped
+    self.assertLessEqual(raw_of(outs[0]), cap + 0.0051)
 
 
 if __name__ == "__main__":

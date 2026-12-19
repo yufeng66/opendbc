@@ -411,8 +411,9 @@ class StockAccel:
     raw, raw_np = _min(raw, raw_np, _interp(v, f['amax_v'], f['amax']), False)
     self.ant_active = False
     soft_stop = False  # item 4's floor is in force: the car comes to a stop behind a standing target
+    a_ant = math.inf
     if tn is not None:
-      cap = TN.accel_cap(tn, v)
+      cap = TN.accel_cap(tn, v) if not followed else math.inf  # the cap acts in speed control only: no target, or the speed law is the lower
       if cap < raw:
         raw, raw_np = cap, False
       if tn.deadband > 0.0:
@@ -435,12 +436,15 @@ class StockAccel:
         if raw < fl:
           raw, raw_np = fl, False
     raw, raw_np = _min(raw, raw_np, raw_max, False)  # the mode's bound (not in the reference)
+    if self.ant_active and raw < a_ant:
+      self.ant_active = False  # a bound or the soft stop below the anticipation: its request is not the anticipation's
 
     out = dict(status=(2 if followed else 1) if target else 0, ref=ref, a_speed=a_s, a_dist=a_d, al=al)
     if not engaged:
       self.areq = 0.0
       self.areq_np = False
       self.stopreq = False
+      self.jr = 0.0
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -461,9 +465,12 @@ class StockAccel:
     if self.stopreq:
       raw = 0.0
       raw_np = False
+      self.ant_active = False
 
     ju, jl = self._jerks(raw, v, followed)
     if tn is not None:
+      if self.ant_active:
+        ju, jl = self._jerks(raw_law, v, followed)  # the jerk tables of the law's own request: they differ at the sign of raw
       if self.ant_active and raw > -1.2 and raw_law >= self.areq:  # only while the law alone would not be falling: never slower than the law
         jl = min(jl, tn.ant_jerk)
       if raw > self.areq and self.areq >= 0.0:
@@ -472,6 +479,7 @@ class StockAccel:
         ju = min(ju, TN.release_rate(tn, -max(self.rel_peak, -self.areq), raw, target))
     if gas:
       self.areq = 0.0
+      self.jr = 0.0
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
     elif raw > self.areq:
       step = ju
@@ -601,6 +609,7 @@ class StockLikeLaw(AccLaw):
     # not engaged; this covers the frames where openpilot is engaged but its longitudinal control is not active)
     m = self.model
     m.areq = 0.0
+    m.jr = 0.0
     m.areq_np = False
     m.rel_peak = 0.0
     m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)

@@ -95,7 +95,8 @@ class StockAccParams:
   # --- tuning of the law (tuning.py); every field's DEFAULT_PARAMS value is off
   # item 2, gradual acceleration: accel_ju_scale multiplies the positive jerk limit while aReqValue >= 0; accel_snap (m/s^4) is the rate
   # at which the jerk of a rising request grows from 0 (and falls back near its target): an S curve; accel_cap: upper bound on the
-  # positive request at 0 / 5 / 15 / 30 m/s (linear between), () = none
+  # positive request at 0 / 5 / 15 / 30 m/s (linear between), () = none; it acts in speed control only (no target, or the speed law is the
+  # lower request), so a lead that pulls away is followed at the law's own rate
   accel_ju_scale: float = 1.0
   accel_snap: float = 0.0
   accel_cap: tuple[float, ...] = ()
@@ -112,13 +113,15 @@ class StockAccParams:
   ant_hold_s: float = 0.0
   # item 4, soft stop: stop_end_a > 0 on. While the car comes to a stop behind a standing target (target speed below stop_lead_v) below
   # stop_soft_v, the deepest braking falls linearly from stop_hi_a at stop_soft_v to stop_end_a at the StopReq speed (the release before the
-  # stop); it is lifted to stop_plan x the constant deceleration that stops at the stop_d_floor gap when that needs more (safety).
+  # stop); it is lifted to stop_plan x the constant deceleration that stops at the stop_d_floor gap when that needs more (safety); the room
+  # for that stop is the gap minus stop_d_floor minus stop_lag_s x the closing speed (the car's reaction time).
   # stop_ref_shift: reference distance added behind a standing lead (falls to 0 at the lead speed stop_shift_v), so the car brakes
   # earlier and stops as far back as before. stopreq_v: the speed at which StopReq is set
   stop_end_a: float = 0.0
   stop_hi_a: float = 1.4
   stop_soft_v: float = 3.0
-  stop_d_floor: float = 2.0
+  stop_d_floor: float = 3.0
+  stop_lag_s: float = 0.5
   stop_plan: float = 1.2
   stop_lead_v: float = 1.0
   stop_ref_shift: float = 0.0
@@ -161,7 +164,7 @@ TUNED_PARAMS = replace(
   # item 2, gradual acceleration: lower positive jerk, an S-curve start, a cap on the request that falls with speed
   accel_ju_scale=0.75,
   accel_snap=1.2,
-  accel_cap=(1.5, 1.4, 1.1, 1.0),
+  accel_cap=(1.6, 1.5, 1.2, 1.0),
   # item 3, early gentle braking
   ant_k=1.0,
   ant_start=0.10,
@@ -173,8 +176,10 @@ TUNED_PARAMS = replace(
   stop_end_a=0.30,
   stop_hi_a=1.8,
   stop_soft_v=3.0,
-  stop_d_floor=3.0,
-  stop_ref_shift=1.0,
+  stop_d_floor=3.5,
+  stop_lag_s=0.5,
+  stop_plan=1.8,
+  stop_ref_shift=3.0,
   stop_shift_v=3.0,
   # item 5, smoothness
   rel_jerk=0.5,
@@ -285,11 +290,12 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "ant_dmin": _float(5.0, 20.0),
   "ant_jerk": _float(0.3, 1.0),
   "ant_lead_accel_s": _float(0.0, 2.0),
-  "ant_hold_s": _float(0.0, 1.5),
+  "ant_hold_s": _float(0.0, 0.5),  # the target history of the law is 0.5 s long: more would never be reached
   "stop_end_a": _float(0.0, 0.8),  # 0 = off
-  "stop_hi_a": _float(0.8, 2.5),
+  "stop_hi_a": _float(1.4, 2.5),
   "stop_soft_v": _float(1.5, 4.0),
-  "stop_d_floor": _float(1.5, 4.0),
+  "stop_d_floor": _float(3.0, 4.0),
+  "stop_lag_s": _float(0.3, 0.8),
   "stop_plan": _float(1.0, 2.0),
   "stop_lead_v": _float(0.3, 2.0),
   "stop_ref_shift": _float(0.0, 4.0),

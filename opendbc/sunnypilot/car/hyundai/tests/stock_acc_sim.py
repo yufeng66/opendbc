@@ -27,13 +27,14 @@ def ref_gap(v, gap=3, params=TUNED_PARAMS):
   return gap_policy_mix(v, gap, params.gap_mix[gap - 1], 'flat')
 
 
-def run(params, lead, T, v0, x0=0.0, set_mph=75.0, gap=3, present=None, stop_model='keep', a0=0.0, vclu_gain=1.022, d_take=250.0):
+def run(params, lead, T, v0, x0=0.0, set_mph=75.0, gap=3, present=None, stop_model='keep', a0=0.0, vclu_gain=1.022, d_take=250.0,
+        gain=GAIN, delay=DELAY, tau=TAU):
   """present(t, d) -> bool, default: the lead exists and d <= d_take. Returns a dict of arrays, one value per 20 ms step."""
   law = StockLikeLaw(params)
   cr = Cruise(enabled=True, long_active=True, set_speed=set_mph * MPH, gap=gap, main_on=True, set_speed_mph=float(set_mph))
   n = int(T / DT)
   x, v, a = x0, v0, a0
-  buf = [a0 / GAIN] * DELAY
+  buf = [a0 / gain] * delay
   hold = None
   rec = {k: np.zeros(n) for k in ('t', 'x', 'v', 'a', 'areq', 'raw', 'stop', 'xl', 'vl')}
   tgt = NO_TARGET
@@ -56,13 +57,13 @@ def run(params, lead, T, v0, x0=0.0, set_mph=75.0, gap=3, present=None, stop_mod
     if o.stop_req:
       if hold is None:
         hold = max(min(a, -0.3), -1.2) if stop_model == 'keep' else -0.55
-      u = hold / GAIN if v > 0.0 else 0.0
+      u = hold / gain if v > 0.0 else 0.0
     else:
       hold = None
       u = o.a_req_value
     buf.append(u)
     uu = buf.pop(0)
-    a += (GAIN * uu - a) * DT / TAU
+    a += (gain * uu - a) * DT / tau
     v += a * DT
     if v <= 0.0:
       v = 0.0
@@ -121,6 +122,19 @@ def stop_scenes():
   return sc
 
 
-def run_stop(params, scene, stop_model):
+PLANTS = (('base', {}), ('gain 0.85', dict(gain=0.85)), ('gain 0.85, delay 0.26', dict(gain=0.85, delay=13)), ('delay 0.14', dict(delay=7)),
+          ('lag x1.3', dict(tau=0.39)), ('lag x0.7', dict(tau=0.21)))  # the plant variants of the review: delay 0.14-0.26 s, lag x0.7-1.3, gain 0.85-1.0
+
+
+def low_speed_scenes():
+  """(name, lead, v0, T, present): the lead stops from 3 m/s; a standing car appears at 6 and 8 m while the car does 2.5 m/s (cut-in or
+  late take); a slow car (1 m/s) cuts in 8 m ahead of a car doing 4 m/s"""
+  return [('lead 3->0 at 2', scene_stop(3, 2.0, t_brake=8.0), 3.0, 35.0, None),
+          ('standing 6 m at 2.5 m/s', (lambda t: (6.0 + 2.5, 0.0)), 2.5, 25.0, lambda t, d: t >= 1.0),
+          ('standing 8 m at 2.5 m/s', (lambda t: (8.0 + 2.5, 0.0)), 2.5, 25.0, lambda t, d: t >= 1.0),
+          ('cut-in 8 m ahead at 1 m/s, car 4 m/s', (lambda t: (8.0 + 4.0 + 1.0 * t, 1.0)), 4.0, 25.0, lambda t, d: t >= 1.0)]
+
+
+def run_stop(params, scene, stop_model, **plant):
   _, lead, v0, T, present = scene
-  return stop_metrics(run(params, lead, T, v0, set_mph=round(v0 * 1.3 / MPH), stop_model=stop_model, present=present, d_take=400.0))
+  return stop_metrics(run(params, lead, T, v0, set_mph=max(3, round(v0 * 1.3 / MPH)), stop_model=stop_model, present=present, d_take=400.0, **plant))
