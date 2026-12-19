@@ -29,6 +29,8 @@ most MAX_COUNT_DT toward a stream's persistence (a stall); a lead beyond 120 m i
 nearest one needs a usable speed check above CAR_FIELD_MAX_V.
 KNOWN LIMIT (accepted, 12-19): when the radar and the comma camera both claim a standing object (a standing clutter track in the lane and a
 comma lead matched to it), two of the three sensors agree and it is followed, whatever the car camera shows. No third condition.
+  (Decided 12-19 after the third review: the reviewers' radar_clutter scenes, radard matched to a standing clutter track with a moving track
+  beyond it, are followed too. The real F1 event, a vision-only flicker, is not.)
 The radard override (a lead with radar = True and modelProb 0 below 4 m/s) names a radar point: it is no camera sighting.
 
 Rules (parameters in StockAccParams, constants below):
@@ -91,7 +93,7 @@ CONFIRM_HOLD_S = 0.5    # s, a camera confirmation of a standing radar track hol
 ONCOMING_V = -2.0       # m/s, a radar track whose absolute speed is below this is oncoming: no lead
 HOLD_DV = 2.5           # m/s, the held radar track must not jump in speed from one cycle to the next by more than this
 MAX_COUNT_DT = 0.1      # s, one cycle counts at most this long toward a stream's persistence (a stall of the car process is no evidence)
-KEEP_FAR_S = 0.5        # s, a lead beyond the radar selector's reach (D_TAKE) is kept at most this long after its cameras let go
+KEEP_FAR_S = 1.0        # s, a lead beyond the radar selector's reach (D_TAKE) is kept at most this long after its cameras let go
 VETO_MIN_V = 3.0        # m/s, below this ego speed the stand-confirm veto is off (a false target at standstill only keeps the car still)
 CONFIRM_MIN_S = 0.1     # s, a camera must confirm a standing radar track this long before it counts
 STAND_HARD_V = (3.0, 0.06)  # a camera's speed must be within max(a, b * d) of a standing radar track's speed to confirm it

@@ -223,7 +223,7 @@ class TestFarRule(unittest.TestCase):
     out = r.run(10, tracks=[trk], cams=[cam_obj(self.FAR * 0.85)])
     self.assertTrue(out[-1].present)
     self.assertEqual(TUNED_PARAMS.fuse_keep_s, 1.5)
-    out = r.run(9, tracks=[trk])  # the cameras let go, the radar track stays (beyond 120 m only KEEP_FAR_S, 0.5 s)
+    out = r.run(18, tracks=[trk])  # the cameras let go, the radar track stays (beyond 120 m only KEEP_FAR_S, 1.0 s)
     self.assertTrue(all(t.present and t.track_id == 5 for t in out))
     out = r.run(10, tracks=[trk])  # but not for good
     self.assertFalse(out[-1].present)
@@ -544,7 +544,7 @@ class TestReviewFixes(unittest.TestCase):
       r = Run(dataclasses.replace(TUNED_PARAMS, fuse_keep_s=keep))
       r.run(10, tracks=[far], cams=[cam_obj(135.0)])
       n = sum(1 for t in r.run(80, tracks=[far]) if t.present)
-      self.assertAlmostEqual(n * 0.05, min(keep, 0.5) + 0.15, delta=0.1)
+      self.assertAlmostEqual(n * 0.05, min(keep, 1.0) + 0.15, delta=0.1)
 
 
 class TestRadarMeasuresCamerasConfirm(unittest.TestCase):
