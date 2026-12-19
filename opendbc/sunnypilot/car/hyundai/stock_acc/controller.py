@@ -34,7 +34,7 @@ net_stop_hold the planner's stopping state (longControlState) also sets the stop
 never reads any of it, and never stores the second lead.
 Controller 4 (HyundaiStockLikeAcc = 3, flag STOCK_LIKE_ACC_MODEL) is controller 3 with net_mode forced to 2 (whatever the live tuning says); in
 that mode the planner's request is the driving model's own request only (longitudinal_planner.py), so the car runs the lower of
-controller 3's request and the model's. Nothing else differs.
+controller 3's request and the model's. In the car code nothing else differs; the planner side is in longitudinal_planner.py.
 Never weaker than controller 3 without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
 on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
 set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; controller 3 alone would keep it

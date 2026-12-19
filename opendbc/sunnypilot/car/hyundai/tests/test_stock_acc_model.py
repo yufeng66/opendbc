@@ -1,7 +1,7 @@
 """
 Tests of controller 4 (HyundaiStockLikeAcc = 3): controller 3 with net_mode forced to 2, so that it sends the lower of its own request and
 the planner's request (CarControl.actuators.accel). In this mode the planner's request is the driving model's own request (the planner
-side is tested in openpilot/selfdrive/controls/tests/test_longitudinal_planner_model.py). Controllers 1-3 stay as they are.
+side is tested in openpilot/selfdrive/controls/tests/test_longitudinal_planner_stock_acc.py). Controllers 1-3 stay as they are.
 """
 import dataclasses
 import unittest
