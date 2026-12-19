@@ -13,7 +13,11 @@ from opendbc.car import gen_empty_fingerprint
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.hyundai.values import CAR
 from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_mode, stock_like_acc_tuned
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, StockAccParams, apply_live_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, TUNABLE, TUNED_PARAMS, StockAccParams, \
+                                                           apply_live_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target, TargetSource
 from opendbc.sunnypilot.car.hyundai.tests import test_stock_acc_freeze as freeze
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
@@ -97,19 +101,93 @@ class TestSwitch(unittest.TestCase):
     self.assertEqual(starts[1]["params"]["accel_max"], 1.0)
 
 
-class TestTunedSet(unittest.TestCase):
-  def test_tuned_equals_the_copy_in_this_commit(self):
-    self.assertEqual(TUNED_PARAMS, DEFAULT_PARAMS)
+IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
 
-  def test_controller_3_sends_the_bytes_of_the_copy_while_its_set_is_the_copy_set(self):
-    # the freeze test's windows, with the tuned controller: same cruise frames, targets and state as the stored copy
+
+class TestTunedSet(unittest.TestCase):
+  def test_tuned_differs_from_the_copy_only_in_its_tuning_fields(self):
+    # every field that is tuned is listed here; all others are the copy's
+    tuned_fields = {"gap_mix"}
+    a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
+    self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
+    self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)
+
+  def test_controller_3_with_every_tuning_off_sends_the_bytes_of_the_copy(self):
+    # the freeze test's windows with the tuned controller, its tuning fields set to their off values by the live tuning: same
+    # cruise frames, targets and state as the stored copy
     data = np.load(freeze.INPUTS)
     expected = np.load(freeze.EXPECTED)
-    with mock.patch.object(freeze, "make_car", lambda: make_car("2")):
+    with mock.patch.object(freeze, "make_car", lambda: make_car("2", tune=json.dumps({"gap_mix": IDENTITY}))):
       for name in freeze.WINDOWS:
         out = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
         for key, arr in out.items():
           self.assertTrue(np.array_equal(arr, expected[f"{name}_{key}"], equal_nan=True), f"{name}.{key}")
+
+
+class TestGapMix(unittest.TestCase):
+  SPEEDS = (0.0, 3.0, 8.0, 12.0, 15.0, 20.0, 25.0, 30.0, 35.0)
+
+  def test_tuned_levels(self):
+    for v in self.SPEEDS:
+      for prof in ("flat", "rise"):
+        g = {lvl: gap_policy(v, lvl, prof) for lvl in (1, 2, 3, 4)}
+        mix = {lvl: gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], prof) for lvl in (1, 2, 3, 4)}
+        with self.subTest(v=v, profile=prof):
+          self.assertEqual(mix[1], g[1])
+          self.assertAlmostEqual(mix[2], 2 / 3 * g[2] + 1 / 3 * g[1], places=9)
+          self.assertAlmostEqual(mix[3], 0.5 * g[2] + 0.5 * g[3], places=9)
+          self.assertEqual(mix[4], g[4])
+
+  def test_identity_is_the_stock_distance(self):
+    for v in self.SPEEDS:
+      for lvl in (1, 2, 3, 4):
+        self.assertEqual(gap_policy_mix(v, lvl, IDENTITY_GAP_MIX[lvl - 1], "flat"), gap_policy(v, lvl, "flat"))
+
+  def test_the_law_sends_the_mixed_reference_distance(self):
+    for params, level in ((DEFAULT_PARAMS, 2), (TUNED_PARAMS, 1), (TUNED_PARAMS, 2), (TUNED_PARAMS, 3), (TUNED_PARAMS, 4)):
+      law = StockLikeLaw(params)
+      ego = Ego(v_wheels_rear=20.0, v_cluster_mph=44.7, a_long_esp=0.0)
+      cruise = Cruise(main_on=True, enabled=True, gap=level, set_speed_mph=60.0, set_speed_valid=True)
+      out = law.update(1.0, Target(True, TargetSource.RADAR, 0, 60.0, 0.0), ego, cruise)
+      want = gap_policy_mix(20.0, level, params.gap_mix[level - 1], "flat")
+      with self.subTest(level=level, tuned=params is TUNED_PARAMS):
+        self.assertAlmostEqual(out.ref_distance, want, places=9)
+
+  def test_a_gap_change_still_switches_level_3_to_the_rise_profile(self):
+    law = StockLikeLaw(TUNED_PARAMS)
+    ego = Ego(v_wheels_rear=28.0, v_cluster_mph=62.6, a_long_esp=0.0)
+    tgt = Target(True, TargetSource.RADAR, 0, 80.0, 0.0)
+    out_flat = law.update(1.0, tgt, ego, Cruise(main_on=True, enabled=True, gap=3, set_speed_mph=70.0, set_speed_valid=True))
+    law.update(1.02, tgt, ego, Cruise(main_on=True, enabled=True, gap=2, set_speed_mph=70.0, set_speed_valid=True))
+    out_rise = law.update(1.04, tgt, ego, Cruise(main_on=True, enabled=True, gap=3, set_speed_mph=70.0, set_speed_valid=True))
+    self.assertAlmostEqual(out_flat.ref_distance, 0.5 * gap_policy(28.0, 2, "flat") + 0.5 * gap_policy(28.0, 3, "flat"), places=9)
+    self.assertAlmostEqual(out_rise.ref_distance, 0.5 * gap_policy(28.0, 2, "rise") + 0.5 * gap_policy(28.0, 3, "rise"), places=9)
+    self.assertGreater(out_rise.ref_distance, out_flat.ref_distance)
+
+  def test_the_tuned_distance_is_shorter_at_levels_2_and_3_and_the_same_at_1_and_4(self):
+    for v in (5.0, 15.0, 30.0):
+      for lvl, shorter in ((1, False), (2, True), (3, True), (4, False)):
+        c, t = gap_policy(v, lvl, "flat"), gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], "flat")
+        self.assertTrue(t < c if shorter else t == c, (v, lvl, c, t))
+
+  def test_live_tune_of_the_mix(self):
+    out = apply_live_tune(TUNED_PARAMS, json.dumps({"gap_mix": IDENTITY}))
+    self.assertEqual(out.gap_mix, IDENTITY_GAP_MIX)
+    out = apply_live_tune(TUNED_PARAMS, '{"gap_mix": [[1,0,0,0],[0.5,0.5,0,0],[0,0,1,0],[0,0,0,1]]}')
+    self.assertEqual(out.gap_mix[1], (0.5, 0.5, 0.0, 0.0))
+    out = apply_live_tune(TUNED_PARAMS, '{"gap_mix": [[1,0,0,0],[0.667,0.333,0,0],[0,0,1,0],[0,0,0,1]]}')
+    self.assertAlmostEqual(sum(out.gap_mix[1]), 1.0, places=12)  # rows are normalized
+    for bad in ('[[1,0,0,0]]', '[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,2]]', '[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0.5,0]]',
+                '[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,-1]]', '[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,"1"]]', '[[1,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]',
+                '"x"', '[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,true]]', '[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,NaN]]'):
+      with self.subTest(bad=bad), self.assertLogs("carlog", "ERROR") as cm:
+        self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"gap_mix": %s}' % bad), TUNED_PARAMS)
+        self.assertEqual(len(cm.records), 1)
+
+  def test_a_wrong_mix_is_a_start_failure_not_a_crash(self):
+    bad = dataclasses.replace(DEFAULT_PARAMS, gap_mix=((1.0, 0.0, 0.0, 0.0),) * 3)
+    with self.assertRaises(ValueError):
+      StockLikeLaw(bad)
 
 
 class TestLiveTune(unittest.TestCase):
@@ -191,8 +269,15 @@ class TestLiveTune(unittest.TestCase):
     for key, check in TUNABLE.items():
       with self.subTest(key=key):
         self.assertIn(key, names)
-        self.assertEqual(check(getattr(DEFAULT_PARAMS, key)), getattr(DEFAULT_PARAMS, key))
-        self.assertEqual(check(getattr(TUNED_PARAMS, key)), getattr(TUNED_PARAMS, key))
+        for params in (DEFAULT_PARAMS, TUNED_PARAMS):
+          value = getattr(params, key)
+          if key == "gap_mix":
+            value = [list(row) for row in value]  # as the JSON gives it
+          checked = check(value)
+          self.assertEqual(checked, getattr(params, key) if key != "gap_mix" else tuple(tuple(r) for r in checked))
+          if key == "gap_mix":
+            for a, b in zip(checked, getattr(params, key), strict=True):
+              self.assertTrue(np.allclose(a, b, rtol=0, atol=1e-12))
     for key in ("radar_stale_s", "radar_fault_s", "input_recover_s", "radar_empty_fault_s", "radar_empty_cam_max_lat_m",
                 "radar_empty_cam_max_dist_m"):
       self.assertNotIn(key, TUNABLE)
@@ -210,12 +295,13 @@ class TestLiveTune(unittest.TestCase):
   def test_a_tune_changes_the_frames_of_the_tuned_controller_only(self):
     data = np.load(freeze.INPUTS)
     steps = freeze.window_steps(data, "follow")
-    tuned_text = '{"accel_max": 0.2}'
+    off = '"gap_mix": %s' % json.dumps(IDENTITY)  # the tuned controller's other tuning off: it is the copy but for the tune under test
+    tuned_text = '{"accel_max": 0.2, %s}' % off
     outs = {}
-    for mode, tune in (("1", tuned_text), ("2", tuned_text), ("2", None)):
+    for mode, tune in (("1", tuned_text), ("2", tuned_text), ("2", "{%s}" % off)):
       with mock.patch.object(freeze, "make_car", lambda m=mode, t=tune: make_car(m, tune=t)):
         outs[(mode, tune)] = freeze.run_window(steps)
-    copy, tuned, plain = outs[("1", tuned_text)], outs[("2", tuned_text)], outs[("2", None)]
+    copy, tuned, plain = outs[("1", tuned_text)], outs[("2", tuned_text)], outs[("2", "{%s}" % off)]
     col = freeze.STATE_COLS.index("a_req_value")
     self.assertTrue(np.array_equal(copy["states"], plain["states"]))
     self.assertEqual(copy["scc"], plain["scc"])

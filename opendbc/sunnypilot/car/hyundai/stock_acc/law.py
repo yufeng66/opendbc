@@ -45,7 +45,7 @@ from dataclasses import dataclass
 
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law_fit import FIT
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, StockAccParams
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target
 
 # ===================== PARAMETERS (the reference's block) =====================
@@ -174,6 +174,11 @@ def gap_policy(v, level, profile3='rise', fit=None):
   return s0 + GAP_SCALE.get(level, 1.0) * (ref - s0)
 
 
+def gap_policy_mix(v, level, weights, profile3='rise', fit=None):
+  """reference distance of a mixed gap level: the weights (over the stock levels 1-4) times gap_policy of each stock level"""
+  return sum(w * gap_policy(v, j + 1, profile3, fit) for j, w in enumerate(weights) if w)
+
+
 def _speed_law(vclu_mph, vset_mph, v, profile, f):
   e = vset_mph - vclu_mph
   if e > 0:
@@ -221,14 +226,17 @@ def distance_law(d, rel, v, ref, al, axf, fit=None):
 class StockAccel:
   """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
 
-  def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True, input_mode='raw', hold_without_target=False):
+  def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True, input_mode='raw', hold_without_target=False,
+               gap_mix=None):
     """create once per drive (ignition cycle): the level-3 profile depends on whether the gap level was changed in this drive.
     gap3_profile: 'auto' (that rule), or 'rise' / 'flat' to force one.
     input_mode: 'raw' (default): d / rel passed to update() are the raw radar track of the target (LONG_DIST, REL_SPEED of the
       latest radar cycle, held between cycles); the input stage turns them into the unit's reported values.
       'unit': d / rel are the unit's own reported values (0x421 ObjDist, 0x389 decoded) - version 2 behavior.
     hold_without_target (not in the reference; False = the reference): the stop hold also stays while there is no target; it
-      ends on gas, or when a target is present and the law asks to move off (StockAccParams.hold_without_target)."""
+      ends on gas, or when a target is present and the law asks to move off (StockAccParams.hold_without_target).
+    gap_mix (not in the reference; None = the reference): 4 rows of weights over the stock levels 1-4; the reference distance of
+      level i is the weighted sum of the stock levels' reference distances (StockAccParams.gap_mix)."""
     if input_mode not in ('raw', 'unit'):
       raise ValueError(f"unknown input mode {input_mode!r}")
     self.f = _prep(fit) if fit else _FIT
@@ -236,6 +244,7 @@ class StockAccel:
     self.hold_without_target = hold_without_target
     self.speed_profile = speed_profile
     self.gap3_profile = gap3_profile
+    self.gap_mix = gap_mix
     self.panda_floor = panda_floor
     self.gap_changed = False                  # the driver changed the gap level in this drive (kept over reset())
     self.prev_gap = 0
@@ -339,7 +348,12 @@ class StockAccel:
     if gap_level:
       self.prev_gap = gap_level
     p3 = self.gap3_profile if self.gap3_profile != 'auto' else ('rise' if self.gap_changed else 'flat')
-    ref = gap_policy(v, gap_level, p3, f) if target else NO_TARGET_REF
+    if not target:
+      ref = NO_TARGET_REF
+    elif self.gap_mix is None or not 1 <= gap_level <= 4:
+      ref = gap_policy(v, gap_level, p3, f)
+    else:
+      ref = gap_policy_mix(v, gap_level, self.gap_mix[int(gap_level) - 1], p3, f)
     a_s, s_np = _speed_law(vclu_mph, vset_mph, v, self.speed_profile, f)
     a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f) if target else (9.9, False)
     followed = target and a_d < a_s
@@ -456,8 +470,11 @@ class StockLikeLaw(AccLaw):
   def __init__(self, params: StockAccParams = DEFAULT_PARAMS, fit=None):
     if params.speed_profile not in ('A', 'B') or params.gap3_profile not in ('auto', 'rise', 'flat'):
       raise ValueError(f"unknown law profile: {params.speed_profile!r} / {params.gap3_profile!r}")
+    if len(params.gap_mix) != 4 or any(len(r) != 4 or min(r) < 0.0 or abs(sum(r) - 1.0) > 0.01 for r in params.gap_mix):
+      raise ValueError(f"gap_mix is not 4 rows of 4 weights that sum to 1: {params.gap_mix!r}")
     self.model = StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
-                            hold_without_target=params.hold_without_target)
+                            hold_without_target=params.hold_without_target,
+                            gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix)  # identity: the copy's own path
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 

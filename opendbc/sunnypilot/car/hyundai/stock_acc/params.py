@@ -22,6 +22,10 @@ from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import CarControllerParams
 
 
+# gap_mix of the copy: tuned level i uses stock level i alone (row i = the weights over the stock levels 1-4)
+IDENTITY_GAP_MIX = ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+
+
 @dataclass(frozen=True)
 class StockAccParams:
   # front radar: age of the last complete track cycle (0x210-0x21F), or of the last valid arrival of any one of its 16 frames
@@ -58,6 +62,11 @@ class StockAccParams:
   radar_empty_cam_max_lat_m: float = 1.5  # camera object counts as ahead within this lateral distance
   radar_empty_cam_max_dist_m: float = 80.0  # and up to this distance
 
+  # following distance (law.py gap_policy): per gap level of the driver (row 1-4) the weights over the car's own levels 1-4; the
+  # reference distance is the weighted sum of the stock levels' reference distances at the speed (and level 3's profile). The
+  # identity is the copy: every level is the stock level. Each row sums to 1.
+  gap_mix: tuple[tuple[float, ...], ...] = IDENTITY_GAP_MIX
+
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
   accel_max: float = CarControllerParams.ACCEL_MAX
@@ -68,7 +77,11 @@ class StockAccParams:
 DEFAULT_PARAMS = StockAccParams()
 
 # the tuned controller's set; the tuning features and their values come here (see the RULE above)
-TUNED_PARAMS = replace(DEFAULT_PARAMS)
+TUNED_PARAMS = replace(
+  DEFAULT_PARAMS,
+  # following distance: level 1 = stock 1; level 2 = 2/3 stock 2 + 1/3 stock 1; level 3 = 1/2 stock 2 + 1/2 stock 3; level 4 = stock 4
+  gap_mix=((1.0, 0.0, 0.0, 0.0), (1 / 3, 2 / 3, 0.0, 0.0), (0.0, 0.5, 0.5, 0.0), (0.0, 0.0, 0.0, 1.0)),
+)
 
 
 # *** live tuning (controller 3 only) ***
@@ -106,6 +119,21 @@ def _choice(*choices: str) -> Callable[[Any], str]:
   return check
 
 
+def _gap_mix() -> Callable[[Any], tuple[tuple[float, ...], ...]]:
+  def check(v):
+    if not isinstance(v, list) or len(v) != 4 or any(not isinstance(r, list) or len(r) != 4 for r in v):
+      raise ValueError("not 4 rows of 4 numbers")
+    rows = []
+    for row in v:
+      w = [_float(0.0, 1.0)(x) for x in row]
+      total = sum(w)
+      if abs(total - 1.0) > 0.01:
+        raise ValueError("a row does not sum to 1")
+      rows.append(tuple(x / total for x in w) if abs(total - 1.0) > 1e-9 else tuple(w))
+    return tuple(rows)
+  return check
+
+
 # field name -> function that returns the checked (and converted) value or raises ValueError with the reason
 TUNABLE: dict[str, Callable[[Any], Any]] = {
   "cluster_from_selector": _bool(),
@@ -113,6 +141,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "gap3_profile": _choice("auto", "rise", "flat"),
   "hold_without_target": _bool(),
   "camera_stale_s": _float(0.1, 1.0),
+  "gap_mix": _gap_mix(),
   # the limits of the cruise frame: only narrower than the car's (the panda's) range
   "accel_min": _float(CarControllerParams.ACCEL_MIN, -0.5),
   "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),
