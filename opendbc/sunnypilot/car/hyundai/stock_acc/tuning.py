@@ -26,6 +26,15 @@ def accel_cap(p: StockAccParams, v: float) -> float:
   return _lin(v, CAP_KNOTS_V, p.accel_cap)
 
 
+def start_jerk(p: StockAccParams, areq: float) -> float:
+  """Upper bound on the rise rate (m/s^3) of a request that is >= 0 and rising, by its level areq: j0 at or below a_lo, j1 at or above
+  a_hi, linear between (accel_start_jerk). inf = off."""
+  if not p.accel_start_jerk:
+    return math.inf
+  j0, a_lo, j1, a_hi = p.accel_start_jerk
+  return _lin(areq, (a_lo, a_hi), (j0, j1))
+
+
 def anticipation(p: StockAccParams, d: float, rel: float, v: float, al: float, ref_lead: float) -> float:
   """Item 3. Request that closes the gap to the reference distance of the lead's own speed with a constant deceleration:
   need = c^2 / (2 s), c the closing speed (plus the lead's braking over ant_lead_accel_s), s = max(d - ref_lead, ant_dmin).

@@ -14,7 +14,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
 
 MPH = 0.44704
-OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0, deadband=0.0)
+OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), accel_start_jerk=(), ant_k=0.0, stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0, deadband=0.0)
 TUNED_OFF = dataclasses.replace(TUNED_PARAMS, **OFF)
 TUNED_PARAMS_RAMP = TUNED_PARAMS
 ITEMS_235_OFF = dataclasses.replace(TUNED_PARAMS, accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, rel_jerk=0.0, deadband=0.0)
@@ -74,9 +74,9 @@ class TestAcceleration(unittest.TestCase):
 
   def test_cap_interpolates_and_holds(self):
     p = TUNED_PARAMS
-    self.assertEqual(TN.accel_cap(p, 0.0), 1.6)
-    self.assertAlmostEqual(TN.accel_cap(p, 10.0), 1.35)
-    self.assertEqual(TN.accel_cap(p, 40.0), 1.0)
+    self.assertEqual(TN.accel_cap(p, 0.0), 2.0)
+    self.assertAlmostEqual(TN.accel_cap(p, 10.0), 1.65)
+    self.assertEqual(TN.accel_cap(p, 40.0), 1.3)
 
 
 class TestAnticipation(unittest.TestCase):
@@ -338,7 +338,7 @@ class TestClosedLoopStops(unittest.TestCase):
             self.assertGreaterEqual(t["gap_min"], 0.5 if c is None else c["gap_min"] - 0.3, tag)
             continue
           self.assertGreater(t["gap_min"], 0.5, tag)  # no collision where the base has none
-          tol = 0.3 if c["gap_final"] < 3.5 else 0.5
+          tol = 0.3 if c["gap_final"] < 3.5 else 0.6  # 0.5 before accel_start_jerk (the slower climb ends 'standing 60 m, ego 10' 0.505 m closer)
           self.assertGreaterEqual(t["gap_final"], c["gap_final"] - tol, (tag, c["gap_final"], t["gap_final"]))
           self.assertGreaterEqual(t["gap_min"], c["gap_min"] - tol, (tag, c["gap_min"], t["gap_min"]))
 
@@ -375,7 +375,7 @@ class TestBasePlantGaps(unittest.TestCase):
         c, t = sim.run_stop(DEFAULT_PARAMS, sc, model_), sim.run_stop(TUNED_PARAMS, sc, model_)
         self.assertIsNotNone(c, name)
         self.assertIsNotNone(t, name)
-        tol = 0.3 if c["gap_final"] < 3.5 else 0.5
+        tol = 0.3 if c["gap_final"] < 3.5 else 0.6  # 0.5 before accel_start_jerk (the slower climb ends 'standing 60 m, ego 10' 0.505 m closer)
         self.assertGreaterEqual(t["gap_final"], c["gap_final"] - tol, (name, model_, c["gap_final"], t["gap_final"]))
         self.assertLessEqual(t["gap_final"], c["gap_final"] + 1.5, (name, model_, c["gap_final"], t["gap_final"]))
 
@@ -390,7 +390,7 @@ class TestMerge(unittest.TestCase):
     """no lead: the cap slows the regain of speed; bound it against the copy (10->25, 5->25, 22->28 m/s)"""
     for v0, vt in ((10, 25), (5, 25), (22, 28)):
       c, t = self.regain(DEFAULT_PARAMS, v0, vt), self.regain(TUNED_PARAMS, v0, vt)
-      self.assertLessEqual(t, c * 1.5, (v0, vt, c, t))  # measured 10->25: copy 10.7 s, tuned 15.1 s
+      self.assertLessEqual(t, c * 1.8, (v0, vt, c, t))  # measured 10->25: copy 10.7 s, tuned 18 s (15.1 s before accel_start_jerk)
       self.assertGreaterEqual(t, c, (v0, vt))
 
   def test_a_followed_lead_that_pulls_away_is_not_capped(self):
@@ -400,7 +400,7 @@ class TestMerge(unittest.TestCase):
     outs = [step(m, 1, v=v, vclu_mph=v / MPH, vset_mph=75.0, target=True, d=8.0 + 4.0 * i * 0.02, rel=4.0, gap_level=3) for i in range(300)]
     cap = TN.accel_cap(TUNED_PARAMS, v)
     self.assertTrue(all(o["status"] == 2 for o in outs))  # followed
-    self.assertGreater(max(raw_of(o) for o in outs), cap + 0.3)
+    self.assertGreater(max(raw_of(o) for o in outs), cap + 0.15)  # cap 1.88 at 3 m/s (the distance law's request reaches 2.09)
     outs = [step(model(TUNED_PARAMS), 300, v=v, vclu_mph=v / MPH, vset_mph=75.0, target=False)]  # no target: capped
     self.assertLessEqual(raw_of(outs[0]), cap + 0.0051)
 

@@ -295,6 +295,7 @@ class StockAccel:
     self.engaged_prev = False
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
     self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
+    self.rel_rise = False                     # tuning: the last step was a rise of the request below 0 (a brake release): jr is carried from it
     self.ant_active = False                   # tuning: the anticipation is the lower request
     self.rel_peak = 0.0                       # tuning: the deepest request of the brake that is on (0 when the request is not negative)
 
@@ -458,6 +459,7 @@ class StockAccel:
       self.stopreq = False
       self.net_hold = False
       self.jr = 0.0
+      self.rel_rise = False
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -502,20 +504,27 @@ class StockAccel:
     if gas:
       self.areq = 0.0
       self.jr = 0.0
+      self.rel_rise = False
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
     elif raw > self.areq:
       step = ju
       if tn is not None and tn.accel_snap > 0.0:
         if self.areq < 0.0:
           self.jr = ju  # releasing the brake: the law's own rate; it carries over through 0 and falls to the S curve's limit
+          self.rel_rise = True
         else:
           self.jr = min(self.jr, ju_tab)  # the rate carried from a release or an earlier table value never exceeds the table's own value now
-          jlim = min(ju, math.sqrt(2.0 * tn.accel_snap * (raw - self.areq)))
+          sj = TN.start_jerk(tn, self.areq)  # accel_start_jerk: the bound by the level of the request (inf = off)
+          if self.rel_rise:
+            self.jr = min(self.jr, sj)  # the rate carried from a brake release is cut to the bound when the request crosses 0
+            self.rel_rise = False
+          jlim = min(ju, math.sqrt(2.0 * tn.accel_snap * (raw - self.areq)), sj)
           self.jr = min(self.jr + tn.accel_snap * DT, jlim) if self.jr <= jlim else max(jlim, self.jr - tn.accel_snap * DT)
         step = self.jr
       self.areq, self.areq_np = _min(raw, raw_np, self.areq + step * DT, self.areq_np)
     else:
       self.jr = 0.0
+      self.rel_rise = False
       self.areq, self.areq_np = _max(raw, raw_np, self.areq - jl * DT, self.areq_np)
     if self.stopreq:
       self.areq = 0.0
@@ -690,6 +699,7 @@ class StockLikeLaw(AccLaw):
     m = self.model
     m.areq = 0.0
     m.jr = 0.0
+    m.rel_rise = False
     m.areq_np = False
     m.rel_peak = 0.0
     m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
@@ -698,6 +708,7 @@ class StockLikeLaw(AccLaw):
     if m is not None:
       m.areq = 0.0
       m.jr = 0.0
+      m.rel_rise = False
       m.areq_np = False
       m.rel_peak = 0.0
       m.stopreq = False

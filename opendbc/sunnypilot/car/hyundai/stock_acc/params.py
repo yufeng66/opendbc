@@ -104,6 +104,12 @@ class StockAccParams:
   accel_ju_scale: float = 1.0
   accel_snap: float = 0.0
   accel_cap: tuple[float, ...] = ()
+  # accel_start_jerk = (j0, a_lo, j1, a_hi) m/s^3, m/s^2, m/s^3, m/s^2: an extra upper bound on the rise rate of a request that is >= 0 and
+  # rising (the S curve above; needs accel_snap > 0), by the level of the request: j0 at or below a_lo, j1 at or above a_hi, linear
+  # between. It keeps the first second of a climb gentle (the car's transmission downshifts when the request rises fast, not when it is high:
+  # untracked/stockacc_build/accel_start). It never touches the reported JerkUpperLimit field, falling requests or the release of a brake
+  # (item 5); only the rate carried over from a brake release is cut to the bound when the request crosses 0. () = off
+  accel_start_jerk: tuple[float, ...] = ()
   # item 3, early gentle braking (anticipation): ant_k > 0 on. Request = -ant_k x the constant deceleration that closes the gap to the
   # reference distance of the lead's speed, from need ant_start up; deepest ant_floor; the distance left counts at least ant_dmin;
   # ant_jerk: the lower jerk limit while this request is the lower one and above -1.2; ant_lead_accel_s: the lead's braking counts
@@ -183,8 +189,12 @@ TUNED_PARAMS = replace(
   # bend_lead stays off (eighth review: no bend direction); a live tune {"bend_lead": true} tries it
   # item 2, gradual acceleration: lower positive jerk, an S-curve start, a cap on the request that falls with speed
   accel_ju_scale=0.75,
-  accel_snap=1.2,
-  accel_cap=(1.6, 1.5, 1.2, 1.0),
+  accel_snap=0.6,
+  accel_cap=(2.0, 1.8, 1.5, 1.3),  # raised 12-19 (was 1.6 / 1.5 / 1.2 / 1.0): the climb is slow now, so it may go higher later
+  # rise rate at most 0.22 m/s^3 at every level up to 1.0 (a_lo, a_hi only matter when j1 differs from j0): the request gains about 0.2 m/s^2
+  # in the first second and 0.4 in the second. Estimated chance of an engine rev-up in a start: 59 % -> 21 % (6 s window; accel_start_jerk
+  # study in untracked/stockacc_build/accel_start). Faster, 23 %: [0.22, 0.5, 0.30, 1.2]
+  accel_start_jerk=(0.22, 0.5, 0.22, 1.0),
   # item 3, early gentle braking
   ant_k=1.0,
   ant_start=0.10,
@@ -299,6 +309,23 @@ def _cap_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
   return check
 
 
+def _start_jerk_tuple() -> Callable[[Any], tuple[float, ...]]:
+  """[] (off) or (j0, a_lo, j1, a_hi): the rise rate bound at a request of a_lo and below (m/s^3), the request level a_lo (m/s^2), the
+  bound at a_hi and above, the level a_hi (a_hi at least 0.1 above a_lo)"""
+  def check(x: Any) -> tuple[float, ...]:
+    if isinstance(x, str) or not isinstance(x, (list, tuple)):
+      raise ValueError("want a list of 4 numbers or []")
+    if len(x) == 0:
+      return ()
+    if len(x) != 4:
+      raise ValueError("want 4 numbers (j0, a_lo, j1, a_hi) or []")
+    j0, a_lo, j1, a_hi = (_float(lo, hi)(v) for v, (lo, hi) in zip(x, ((0.1, 1.5), (0.0, 1.5), (0.1, 1.5), (0.1, 2.0)), strict=True))
+    if a_hi < a_lo + 0.1 - 1e-9:
+      raise ValueError("a_hi is below a_lo + 0.1")
+    return (j0, a_lo, j1, a_hi)
+  return check
+
+
 # field name -> function that returns the checked (and converted) value or raises ValueError with the reason
 TUNABLE: dict[str, Callable[[Any], Any]] = {
   "cluster_from_selector": _bool(),
@@ -323,6 +350,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "accel_ju_scale": _float(0.4, 1.0),
   "accel_snap": _float(0.0, 3.0),  # 0 = off
   "accel_cap": _cap_tuple(0.6, 2.0),
+  "accel_start_jerk": _start_jerk_tuple(),  # [] = off; [j0, a_lo, j1, a_hi]
   "ant_k": _float(0.0, 1.5),  # 0 = off
   "ant_start": _float(0.05, 0.4),
   "ant_floor": _float(-1.5, -0.3),  # never below the law's own braking: the anticipation is only the minimum of the two

@@ -43,7 +43,7 @@ def make_car(mode, tune=None, alpha_long=True, radar_tracks=RadarType.FULL_RADAR
 
 
 # the tuning of the law (items 2-4) at its off value, as a live tune: the tuned controller then sends the copy's bytes
-TUNING_OFF = {"accel_ju_scale": 1.0, "accel_snap": 0.0, "accel_cap": [], "ant_k": 0.0, "ant_start": 0.25, "ant_jerk": 0.7,
+TUNING_OFF = {"accel_ju_scale": 1.0, "accel_snap": 0.0, "accel_cap": [], "accel_start_jerk": [], "ant_k": 0.0, "ant_start": 0.25, "ant_jerk": 0.7,
               "ant_hold_s": 0.0, "stop_end_a": 0.0, "stop_hi_a": 1.4, "stop_soft_v": 3.0, "stop_d_floor": 3.0, "stop_lag_s": 0.5,
               "stop_plan": 1.2, "stop_ref_shift": 0.0, "stop_shift_v": 3.0, "rel_jerk": 0.0, "deadband": 0.0, "net_mode": 0,
               "net_stop_hold": False}
@@ -119,7 +119,7 @@ class TestTunedSet(unittest.TestCase):
   def test_tuned_differs_from_the_copy_only_in_its_tuning_fields(self):
     # every field that is tuned is listed here; all others are the copy's
     tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m", "fuse_stand_confirm",
-                    "accel_ju_scale", "accel_snap", "accel_cap", "ant_k", "ant_start", "ant_jerk", "ant_hold_s",
+                    "accel_ju_scale", "accel_snap", "accel_cap", "accel_start_jerk", "ant_k", "ant_start", "ant_jerk", "ant_hold_s",
                     "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time", "net_mode", "net_stop_hold"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
