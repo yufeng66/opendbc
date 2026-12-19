@@ -236,7 +236,7 @@ class TestStandingAndCarCamera(unittest.TestCase):
   def test_a_stopped_car_in_the_lane_is_taken_above_the_radar_selectors_speed_limit(self):
     # ego 25 m/s, the track stands (v_rel = -25) and the radar classes it stationary, in the ego lane with good quality
     stopped = rtrack(3, 100.0, y=0.3, v=-25.0, motion=1, lane=2, q=90)
-    out = Run().run(10, tracks=[stopped], ld=lead(100.0, v=-14.0))
+    out = Run().run(10, tracks=[stopped], ld=lead(100.0, v=-22.0))
     self.assertTrue(out[-1].present)
     self.assertEqual((out[-1].track_id, out[-1].v_rel), (3, -25.0))
     self.assertFalse(any(t.present for t in Run(fused=False).run(10, tracks=[stopped])))
@@ -584,6 +584,124 @@ class TestRadarMeasuresCamerasConfirm(unittest.TestCase):
   def test_the_copys_selector_is_not_vetoed(self):
     sel = FusedTargetSelector(DEFAULT_PARAMS)
     self.assertFalse(sel.params.fuse_stand_confirm)
+
+
+class TestSecondReview(unittest.TestCase):
+  """the findings of the second review (route 000001df seg 1-4: a stopped car 6.5 m ahead, status 0x28 of the car camera, comma lead
+  with probability 0; closed-loop scenes s1-s9 of review2)"""
+
+  def stopped(self, d=6.5, tid=11):
+    return rtrack(tid, d, y=0.2, v=0.0, motion=1, lane=2, q=90)  # never seen moving, the ego stands
+
+  def test_an_engage_at_standstill_behind_a_stopped_car_holds_the_target(self):
+    # the car camera marks its in-lane object 0x28 at low speed; radard's low-speed override sends probability 0
+    r, ref = Run(), Run(fused=False)
+    cams = [cam_obj(6.1, y=0.09, v=0.0, status=0x28)]
+    ld = lead(6.4, v=0.0, y=0.2, prob=0.0, radar=True)
+    out = [r.step(tracks=[self.stopped()], cams=cams, ld=ld, v=0.0) for _ in range(40)]
+    expect = [ref.step(tracks=[self.stopped()], cams=cams, v=0.0) for _ in range(40)]
+    self.assertTrue(expect[-1].present)
+    first, first_ref = (next(i for i, t in enumerate(x) if t.present) for x in (out, expect))
+    self.assertLessEqual(first - first_ref, 3)  # the camera must confirm for CONFIRM_MIN_S (0.1 s) first
+    self.assertTrue(all(t.present for t in out[first:]))
+    self.assertEqual(out[-1].track_id, 11)
+
+  def test_the_low_speed_status_is_a_confirmation_only_not_a_source(self):
+    self.assertFalse(any(t.present for t in Run().run(30, cams=[cam_obj(30.0, status=0x28)], v=3.0)))
+    # a 0x28 object that shows a moving object does not confirm; above 10 m/s of ego speed 0x28 does not count
+    for v, ov in ((0.0, 6.0), (11.0, -11.0)):
+      with self.subTest(v=v):
+        trk = rtrack(11, 30.0, y=0.2, v=-v, motion=1, lane=2, q=90)
+        cams = [cam_obj(29.7, y=0.1, v=ov if v == 0.0 else -v, status=0x28)]
+        base = Run(fused=False).run(20, tracks=[trk], cams=cams, v=v)
+        out = Run().run(20, tracks=[trk], cams=cams, v=v)
+        if v == 0.0:
+          self.assertFalse(base[-1].present)  # the radar selector needs the speed to match, too
+        else:
+          self.assertTrue(base[-1].present)
+          self.assertFalse(out[-1].present)
+
+  def test_a_track_the_radar_selector_saw_moving_is_never_vetoed(self):
+    # a car in front slows down and stops: the radar flips its class to stationary while it is the target; no camera confirms
+    r = Run()
+    moving = rtrack(4, 40.0, y=0.1, v=-10.0, motion=2, lane=2, q=90)
+    flipped = rtrack(4, 40.0, y=0.1, v=-10.0, motion=1, lane=2, q=90)
+    out = r.run(10, tracks=[moving], v=10.0)
+    out += r.run(60, tracks=[flipped], v=10.0)
+    self.assertTrue(all(t.present for t in out[8:]))
+    # the same track that was never seen moving is vetoed when no camera confirms (it needs the car camera of the radar selector)
+    out = Run().run(60, tracks=[flipped], cams=[cam_obj(40.0, y=0.1, v=-10.0, status=0x23)], v=10.0)
+    self.assertFalse(any(t.present for t in out))
+
+  def test_a_slow_truck_does_not_confirm_clutter_by_the_wide_gate(self):
+    # ego 28 m/s; a truck at 150 m, 12 m/s; a standing in-lane track at 120 m; the comma lead (vision) reads the truck 20 % short
+    for vt, dt in ((12.0, 150.0), (8.0, 150.0), (14.0, 180.0)):
+      with self.subTest(vt=vt):
+        r, picks = Run(), []
+        for k in range(60):
+          d = dt - (28.0 - vt) * 0.05 * k
+          tracks = [rtrack(21, d, y=-0.3, v=vt - 28.0, motion=2, lane=2, q=90), rtrack(657, d * 0.8, y=0.1, v=-28.0, motion=1, lane=2, q=90)]
+          picks.append(r.step(tracks=tracks, ld=lead(d * 0.8, v=vt - 28.0, y=-0.3), v=28.0).track_id)
+        self.assertNotIn(657, picks)
+
+  def test_the_car_camera_must_show_the_standing_tracks_own_speed(self):
+    sel = FusedTargetSelector(TUNED_PARAMS)
+    trk = rtrack(3, 60.0, y=0.2, v=-15.0, motion=1, lane=2, q=90)
+    ego = Ego(v_ego=15.0)
+    self.assertTrue(sel._car_stands(cam_obj(60.0, y=0.2, v=-14.0), ego, 0.0, trk))
+    self.assertFalse(sel._car_stands(cam_obj(60.0, y=0.2, v=-8.0), ego, 0.0, trk))  # 7 m/s apart: looks slow, but not that track's speed
+    out = Run().run(40, tracks=[rtrack(3, 60.0, y=0.2, v=-15.0, motion=1, lane=2, q=90)], ld=lead(60.0, v=-8.0, y=0.2), v=15.0)
+    self.assertFalse(any(t.track_id == 3 for t in out))
+
+  def test_a_comma_lead_must_show_the_standing_tracks_own_speed_to_confirm_it(self):
+    trk = rtrack(3, 40.0, y=0.2, v=-10.0, motion=1, lane=2, q=90)
+    cams = [cam_obj(40.0, y=0.2, v=-10.0, status=0x23)]  # lets the radar selector take it, not in the lane for the fusion
+    for v_lead, expect in ((-10.0, True), (-9.0, True), (-4.0, False)):  # -4: 6 m/s apart, looks slow (7.2 m/s gate) but not that track
+      out = Run().run(30, tracks=[trk], cams=cams, ld=lead(40.5, v=v_lead, y=0.2), v=10.0)
+      self.assertEqual(any(t.present and t.track_id == 3 for t in out), expect, v_lead)
+
+  def test_the_slope_does_not_mix_two_objects(self):
+    # the car camera's nearest object switches to another one with a step smaller than the old 25 % jump limit; closing at 4 m/s
+    for d_a, frac in ((40.0, -0.12), (40.0, 0.10), (70.0, -0.12), (100.0, -0.12), (100.0, 0.10)):
+      with self.subTest(d_a=d_a, frac=frac):
+        r, d, out = Run(), d_a, []
+        for k in range(80):
+          step = d_a * frac if k >= 40 else 0.0
+          out.append(r.step(cams=[cam_obj(d + step, y=0.1)], v=25.0))
+          d -= 0.2
+        for t in out[40:]:
+          if t.present:
+            self.assertAlmostEqual(t.v_rel, -4.0, delta=0.8)
+        self.assertTrue(out[-1].present)
+
+  def test_a_flip_of_the_comma_lead_between_radar_and_vision_does_not_restart_the_wait(self):
+    # beyond 120 m only the fused streams can follow; the lead flips every few cycles between radar-matched and vision-only (30 % short)
+    for dt, period, vc in ((140.0, 8, 2), (140.0, 4, 1), (170.0, 6, 3)):
+      with self.subTest(dt=dt, period=period):
+        r, out = Run(), []
+        for k in range(80):
+          d = dt - 0.15 * k
+          trk = rtrack(8, d, y=-0.5, v=-3.0, motion=2, lane=2, q=90)
+          vis = (k % period) < vc
+          ld = lead(d * 0.7, v=-1.0, y=0.0, radar=False) if vis else lead(d + 0.2, v=-3.0, y=-0.5, radar=True)
+          out.append(r.step(tracks=[trk], ld=ld, v=28.0))
+        self.assertTrue(all(t.present and t.track_id == 8 for t in out[12:]), ''.join('X' if t.present else '.' for t in out))
+
+  def test_a_flickering_confirmation_does_not_drop_a_followed_standing_track(self):
+    r, out = Run(), []
+    trk = rtrack(3, 40.0, y=0.2, v=-10.0, motion=1, lane=2, q=90)
+    for k in range(120):
+      prob = 0.9 if (k // 4) % 2 else 0.45  # the comma lead flickers every 0.2 s
+      out.append(r.step(tracks=[trk], cams=[cam_obj(40.0, y=0.2, v=-10.0, status=0x23)], ld=lead(40.5, v=-10.0, y=0.2, prob=prob), v=10.0))
+    first = next(i for i, t in enumerate(out) if t.present)
+    self.assertTrue(all(t.present for t in out[first:]), ''.join('X' if t.present else '.' for t in out))
+
+  def test_the_same_object_share_is_smaller_below_40_m(self):
+    # radar-selector target moving at 30 m; a vision lead 20 % nearer is another car (a cut-in); at 60 m the same share is the same car
+    out = Run().run(20, tracks=[rtrack(1, 30.0, v=-1.0)], ld=lead(24.0, v=-2.0))
+    self.assertAlmostEqual(out[-1].d_rel, 24.0, delta=1.0)
+    out = Run().run(20, tracks=[rtrack(1, 60.0, v=-1.0)], ld=lead(49.0, v=-2.0))
+    self.assertEqual((out[-1].track_id, out[-1].d_rel), (1, 60.0))
 
 
 class TestParams(unittest.TestCase):

@@ -507,6 +507,24 @@ class TestStockTargetSelector(unittest.TestCase):
     out = r.run(6, [rtrack(1, 30.0, motion=1)], v=25.0)
     self.assertTrue(out[-1].present)
 
+  def test_standing_objects_near_standstill(self):
+    # a never-moving stationary-class track in the lane is taken with the camera's confirmation also when the ego stands or creeps
+    # (engage at standstill behind a stopped car, the case of route 000001df seg 1-4); the values come from the unchanged selector
+    confirm = [cam_obj(30.0)]
+    for v in (0.0, 0.5, 1.5, 2.9, 3.0, 3.1):
+      with self.subTest(v=v):
+        out = SelectorRun().run(6, [rtrack(1, 30.0, motion=1, q=90)], v=v, cam=confirm)
+        self.assertTrue(out[-1].present)
+        self.assertEqual((out[-1].track_id, out[-1].d_rel), (1, 30.0))
+        self.assertFalse(SelectorRun().run(6, [rtrack(1, 30.0, motion=1, q=90)], v=v, cam=[])[-1].present)  # no camera: no take
+        self.assertFalse(SelectorRun().run(6, [rtrack(1, 30.0, motion=1, q=79)], v=v, cam=confirm)[-1].present)  # quality below Q_STAND
+        self.assertFalse(SelectorRun().run(6, [rtrack(1, 30.0, motion=3, q=90)], v=v, cam=confirm)[-1].present)  # stopped class
+    # the target stays while the ego slows down to a stop
+    r = SelectorRun()
+    r.run(6, [rtrack(1, 30.0, motion=1)], v=8.0, cam=confirm)
+    for v in (5.0, 3.0, 1.0, 0.0, 0.0):
+      self.assertTrue(r.step([rtrack(1, 30.0, motion=1)], v=v).present)
+
   def test_nearest_and_order(self):
     r = SelectorRun()
     out = r.run(5, [rtrack(1, 50.0), rtrack(2, 30.0)])
