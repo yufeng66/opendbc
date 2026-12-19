@@ -66,6 +66,7 @@ def stock_like_acc_tuned(CP, CP_SP) -> bool:
 
 
 def stock_like_acc_model(CP, CP_SP) -> bool:
-  """True when the mode runs controller 4: controller 3 with the driving model's own request as the network's value (the planner
-  outputs the model's candidate only, and the controller takes the plain minimum of its own request and that value)."""
+  """True when the mode runs controller 4: controller 3 with the planner's request as the network's value (the planner outputs its cruise
+  law alone, or, while its model gate is open, the lower of the cruise law and the driving model's request; the controller takes the plain
+  minimum of its own request and that value)."""
   return stock_like_acc_tuned(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL)
