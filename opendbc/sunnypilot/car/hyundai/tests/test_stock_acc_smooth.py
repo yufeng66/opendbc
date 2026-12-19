@@ -151,6 +151,8 @@ class TestSoftRelease(unittest.TestCase):
     self.assertEqual(TN.release_rate(p, -3.0, -0.6, False), 3.0)  # no target: free
     self.assertEqual(TN.release_rate(p, -0.6, -0.6, True), 0.5)
     self.assertEqual(TN.release_rate(p, -1.0, -0.6, True), 0.5)
+    q = dataclasses.replace(p, rel_jerk=0.1)
+    self.assertEqual(TN.release_rate(q, -0.01, 0.5, False), 0.1)  # never below 0.1: the release always ends
 
   def test_an_easing_brake_follows_the_law_slowly_and_ends_when_the_law_ends_it(self):
     # a lead at 25 m that eases its braking: raw rises from -1.5 to -0.5 (still braking). Rate with the lever <= max(rel_jerk, depth/2)

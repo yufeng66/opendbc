@@ -82,7 +82,7 @@ def release_rate(p: StockAccParams, areq: float, raw: float, target: bool) -> fl
   if p.rel_jerk <= 0.0 or areq >= 0.0:
     return math.inf
   t = max(p.rel_time, REL_TIME_FREE) if target and raw < REL_EASE_RAW else REL_TIME_FREE
-  return round(max(p.rel_jerk, -areq / t), 1)
+  return max(round(max(p.rel_jerk, -areq / t), 1), 0.1)  # never 0: the release always ends
 
 
 def dead_band(p: StockAccParams, raw: float, a_speed: float, a_dist: float, target: bool) -> float:

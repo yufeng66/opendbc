@@ -235,6 +235,18 @@ def _float(lo: float, hi: float) -> Callable[[Any], float]:
   return check
 
 
+def _any_of(*checks: Callable[[Any], float]) -> Callable[[Any], float]:
+  def check(v):
+    err = ValueError("no check")
+    for c in checks:
+      try:
+        return c(v)
+      except ValueError as e:
+        err = e
+    raise err
+  return check
+
+
 def _choice(*choices: str) -> Callable[[Any], str]:
   def check(v):
     if v not in choices or not isinstance(v, str):
@@ -318,9 +330,9 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "stop_lag_s": _float(0.3, 0.8),
   "stop_plan": _float(1.0, 2.0),
   "stop_lead_v": _float(0.3, 2.0),
-  "stop_ref_shift": _float(0.0, 4.0),
+  "stop_ref_shift": _float(0.0, 3.0),  # 4.0 removes the stop hold
   "stop_shift_v": _float(1.5, 10.0),
-  "rel_jerk": _float(0.0, 3.0),  # 0 = off
+  "rel_jerk": _any_of(_float(0.0, 0.0), _float(0.1, 3.0)),  # 0 = off, else 0.1 or more
   "rel_time": _float(1.0, 3.0),  # the easing of a brake that the law still asks for takes at least this long; never below 1 s
   "deadband": _float(0.0, 0.15),  # 0 = off; 0.15 is about two 0.5 mph steps of the speed control (positive requests only)
   "comfort_max": _float(0.0, 1.26),

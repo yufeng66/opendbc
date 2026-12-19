@@ -296,7 +296,6 @@ class StockAccel:
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
     self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
     self.ant_active = False                   # tuning: the anticipation is the lower request
-    self.ant_seen = False                     # tuning: the ramp is still below the law's request after an anticipation
     self.rel_peak = 0.0                       # tuning: the deepest request of the brake that is on (0 when the request is not negative)
 
   def _input_stage(self, target, d, rel):
@@ -459,7 +458,6 @@ class StockAccel:
       self.areq = 0.0
       self.areq_np = False  # the unit starts its ramp from 0 at engagement
       self.rel_peak = 0.0
-      self.ant_seen = False
     self.engaged_prev = True
 
     # stop and go
@@ -488,6 +486,7 @@ class StockAccel:
         ju, jl = self._jerks(raw_law, v, followed)  # the jerk tables of the law's own request: they differ at the sign of raw
       if self.ant_active and raw > -1.2 and raw_law >= self.areq:  # only while the law alone would not be falling: never slower than the law
         jl = min(jl, tn.ant_jerk)
+      ju_tab = ju  # the jerk table's value, before the scale and the release rate
       if raw > self.areq and self.areq >= 0.0:
         ju = round(ju * tn.accel_ju_scale, 2)
       if raw > self.areq and self.areq < 0.0 and not soft_stop:  # item 5: soft release (not in item 4's release before a stop)
@@ -502,6 +501,7 @@ class StockAccel:
         if self.areq < 0.0:
           self.jr = ju  # releasing the brake: the law's own rate; it carries over through 0 and falls to the S curve's limit
         else:
+          self.jr = min(self.jr, ju_tab)  # the rate carried from a release or an earlier table value never exceeds the table's own value now
           jlim = min(ju, math.sqrt(2.0 * tn.accel_snap * (raw - self.areq)))
           self.jr = min(self.jr + tn.accel_snap * DT, jlim) if self.jr <= jlim else max(jlim, self.jr - tn.accel_snap * DT)
         step = self.jr
@@ -514,15 +514,13 @@ class StockAccel:
       self.areq_np = False
     if self.areq < 0.0:
       pk = -self.areq
-      if tn is not None and (self.ant_active or self.ant_seen):
-        pk = min(pk, max(-raw_law, 0.0))  # the depth the anticipation adds is not counted: the release is never faster than the law's own
+      if tn is not None and self.ant_active:
+        pk = min(pk, max(-raw_law, 0.0))  # while the anticipation brakes, the peak grows only as far as the law's own request asks
       self.rel_peak = max(self.rel_peak, pk)
-      if tn is not None and (self.ant_active or self.ant_seen) and raw_law >= 0.0:
+      if tn is not None and self.ant_active and raw_law >= 0.0:
         self.rel_peak = 0.0  # the law alone would be off the brake: its own peak is over (the anticipation holds the request slightly below 0)
     else:
       self.rel_peak = 0.0
-    if tn is not None:
-      self.ant_seen = self.ant_active or (self.ant_seen and self.areq < raw_law)  # the ramp is still below the law's request after an anticipation
     cbl = _interp(v, f['jk_v'], f['cbl_f']) if followed else 0.0
     out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
                ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(self.stopreq))
@@ -675,7 +673,6 @@ class StockLikeLaw(AccLaw):
     m.jr = 0.0
     m.areq_np = False
     m.rel_peak = 0.0
-    m.ant_seen = False
     m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
     m.net_hold = False
     m = self.shadow
@@ -684,5 +681,4 @@ class StockLikeLaw(AccLaw):
       m.jr = 0.0
       m.areq_np = False
       m.rel_peak = 0.0
-      m.ant_seen = False
       m.stopreq = False

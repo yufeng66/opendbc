@@ -124,6 +124,8 @@ class TestTunedSet(unittest.TestCase):
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)
     self.assertEqual(DEFAULT_PARAMS.gap3_profile, "auto")
     self.assertEqual(TUNED_PARAMS.gap3_profile, "flat")
+    p = TUNED_PARAMS  # the soft stop is pinned: a shift of 3.0 stopped far back
+    self.assertEqual((p.stop_ref_shift, p.stop_d_floor, p.stop_lag_s, p.stop_plan), (1.0, 3.0, 0.65, 1.8))
 
   def test_controller_3_with_every_tuning_off_sends_the_bytes_of_the_copy(self):
     # the freeze test's windows with the tuned controller, its tuning fields set to their off values by the live tuning: same

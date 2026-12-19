@@ -16,7 +16,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNE
 MPH = 0.44704
 OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0, deadband=0.0)
 TUNED_OFF = dataclasses.replace(TUNED_PARAMS, **OFF)
-TUNED_PARAMS_NO_ANT = dataclasses.replace(TUNED_PARAMS, ant_k=0.0)
+TUNED_PARAMS_RAMP = TUNED_PARAMS
+ITEMS_235_OFF = dataclasses.replace(TUNED_PARAMS, accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, rel_jerk=0.0, deadband=0.0)
 
 
 def model(params):
@@ -178,7 +179,7 @@ class TestNeverWeaker(unittest.TestCase):
           self.assertLessEqual(ob["aReqRaw"], oa["aReqRaw"] + 1e-9, tag)
           self.assertLessEqual(ob["aReqValue"], oa["aReqValue"] + 1e-9, tag)
         elif oa["aReqValue"] < 0.0:
-          self.assertLessEqual(ob["aReqValue"], oa["aReqValue"] + 0.051, tag)  # 0.05: the release rate of item 5 depends on the history of the ramp
+          self.assertLessEqual(ob["aReqValue"], oa["aReqValue"] + 1e-9, tag)
     return n_ant
 
   def test_item_3_alone_on_the_copy_s_law(self):
@@ -206,9 +207,27 @@ class TestNeverWeaker(unittest.TestCase):
     self.assertGreaterEqual(ob["JerkUpperLimit"], oa["JerkUpperLimit"] * 0.99)  # not the tables of a negative request
     self.assertLessEqual(ob["aReqValue"], oa["aReqValue"])
 
-  def test_all_items_never_brake_less_than_the_tuned_set_without_the_anticipation(self):
-    """with the items 2 and 4 on: whenever the other law brakes, the one with the anticipation brakes at least as much"""
-    self.compare(TUNED_PARAMS_NO_ANT, TUNED_PARAMS, 90, brake_side_only=True)
+  def test_all_items_never_brake_less_than_the_law_with_the_items_2_3_5_off(self):
+    """the tuned set (items 2, 3, 4, 5 on) against the same set with items 2, 3 and 5 off (item 4 is in both): where the reference brakes, the
+    tuned request brakes at least as much, at every frame (no tolerance). The items 2 and 5 keep a state in the ramp, so a reference that
+    has them on too would differ by the history, not by the law."""
+    n = self.compare(ITEMS_235_OFF, TUNED_PARAMS, 90, brake_side_only=True)
+    self.assertGreater(n, 3000)
+
+  def test_the_anticipation_depth_is_not_counted_in_the_release_peak(self):
+    """while the anticipation brakes, the peak of the brake (item 5's release rate) grows only as far as the law's own request asks"""
+    on, ref = model(TUNED_PARAMS), model(ITEMS_235_OFF)
+    kw = dict(v=25.0, vclu_mph=25.0 / MPH, vset_mph=75.0, gap_level=3, target=True)
+    law_depth = depth = 0.0
+    for i in range(300):
+      kw.update(d=120.0 - 9.0 * i * 0.02, rel=-9.0)
+      a = step(on, 1, **kw)
+      o = step(ref, 1, **kw)
+      depth = max(depth, -a["aReqValue"])
+      law_depth = max(law_depth, -o["aReqRaw"])
+    self.assertTrue(on.ant_active)
+    self.assertGreater(depth, law_depth + 0.15)  # the anticipation brakes harder than the law's own request ever asked (1.10 against 0.85)
+    self.assertLessEqual(on.rel_peak, law_depth + 0.011)
 
 
 class TestStateReset(unittest.TestCase):
@@ -232,13 +251,42 @@ class TestStateReset(unittest.TestCase):
     self.assertEqual(law.model.jr, 0.0)
 
 
+class TestSCurveRate(unittest.TestCase):
+  def test_the_rise_never_exceeds_the_reported_upper_jerk_limit(self):
+    """the S curve's rate does not carry through zero or across a switch of the jerk table: above 0 the request never rises faster than the
+    JerkUpperLimit that the law reports in the same frame, before the scale of item 2 (the S curve may keep its rate while the limit falls)"""
+    gen = TestNeverWeaker()
+    n_rise = 0
+    for run in range(24):
+      rng = random.Random(7000 + run)
+      m = model(TUNED_PARAMS)
+      prev = 0.0
+      for kw in gen.inputs(rng, ("walk", "switch", "close", "lowspeed", "forced", "hard")[run % 6]):
+        out = step(m, 1, **kw)
+        areq, ju = out["aReqValue"], out["JerkUpperLimit"]
+        if prev >= 0.0 and areq > prev + 1e-9 and not out["stopreq"]:
+          n_rise += 1
+          self.assertLessEqual((areq - prev) / 0.02, ju / TUNED_PARAMS.accel_ju_scale + 0.51, (run, areq, prev, ju))  # 0.5: rounding of the request to 0.01
+        prev = areq
+    self.assertGreater(n_rise, 2000)
+
+  def test_a_release_through_zero_does_not_carry_its_rate_into_the_climb(self):
+    m = model(TUNED_PARAMS)
+    m.areq, m.jr = 0.0, 3.0  # a release that just reached 0 at 3 m/s^3, and the climb toward the set speed starts
+    out = step(m, 1, v=15.0, vclu_mph=15.0 / MPH, vset_mph=60.0, target=False, ax=0.0)
+    table = out["JerkUpperLimit"] / TUNED_PARAMS.accel_ju_scale
+    self.assertLessEqual(m.jr, table + 0.01)  # the jerk table's value; the S curve's limit is lower still
+
+
 class TestLiveTuneRanges(unittest.TestCase):
   def test_ranges_keep_every_value_effective(self):
     from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNABLE
-    for key, bad in (("ant_hold_s", 0.6), ("stop_d_floor", 2.0), ("stop_hi_a", 1.0), ("stop_lag_s", 0.1), ("stop_lag_s", 1.0)):
+    for key, bad in (("ant_hold_s", 0.6), ("stop_d_floor", 2.0), ("stop_hi_a", 1.0), ("stop_lag_s", 0.1), ("stop_lag_s", 1.0),
+                     ("stop_ref_shift", 3.5), ("rel_jerk", 0.05), ("rel_jerk", -0.1)):
       with self.assertRaises(ValueError, msg=(key, bad)):
         TUNABLE[key](bad)
-    for key, good in (("ant_hold_s", 0.5), ("stop_d_floor", 3.0), ("stop_hi_a", 1.4), ("stop_lag_s", 0.3)):
+    for key, good in (("ant_hold_s", 0.5), ("stop_d_floor", 3.0), ("stop_hi_a", 1.4), ("stop_lag_s", 0.3), ("stop_ref_shift", 3.0),
+                      ("rel_jerk", 0.0), ("rel_jerk", 0.1)):
       self.assertEqual(TUNABLE[key](good), good)
 
   def test_the_longest_hold_still_lets_the_anticipation_act(self):
@@ -312,6 +360,24 @@ class TestClosedLoopStops(unittest.TestCase):
       self.assertGreaterEqual(tm["amin"], cm["amin"] - 0.35, scene[0])
     self.assertGreater(sum(x[0] for x in t) / len(t), sum(x[0] for x in c) / len(c))  # touch: both negative, higher = gentler
     self.assertGreater(sum(x[1] for x in t) / len(t), sum(x[1] for x in c) / len(c))
+
+
+class TestBasePlantGaps(unittest.TestCase):
+  """the base plant against the copy, in three scenes: the final gap is no more than 0.5 m below the copy's (0.3 m when the copy ends below
+  3.5 m) and no more than 1.5 m above it; the soft stop does not stop far back (the gap and the restart)"""
+
+  def test_final_gap_within_the_band(self):
+    named = {sc[0]: sc for sc in sim.stop_scenes()}
+    scenes = [(n, named[n]) for n in ("standing 60 m, ego 10", "lead 15->0 at 2")]
+    scenes.append(("lead 3->0 at 4", ("lead 3->0 at 4", sim.scene_stop(3, 4.0, t_brake=8.0), 3.0, 35.0, None)))
+    for name, sc in scenes:
+      for model_ in ("keep", "fixed"):
+        c, t = sim.run_stop(DEFAULT_PARAMS, sc, model_), sim.run_stop(TUNED_PARAMS, sc, model_)
+        self.assertIsNotNone(c, name)
+        self.assertIsNotNone(t, name)
+        tol = 0.3 if c["gap_final"] < 3.5 else 0.5
+        self.assertGreaterEqual(t["gap_final"], c["gap_final"] - tol, (name, model_, c["gap_final"], t["gap_final"]))
+        self.assertLessEqual(t["gap_final"], c["gap_final"] + 1.5, (name, model_, c["gap_final"], t["gap_final"]))
 
 
 class TestMerge(unittest.TestCase):
