@@ -107,7 +107,7 @@ IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
 class TestTunedSet(unittest.TestCase):
   def test_tuned_differs_from_the_copy_only_in_its_tuning_fields(self):
     # every field that is tuned is listed here; all others are the copy's
-    tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m"}
+    tuned_fields = {"gap_mix", "gap3_profile", "fuse_cameras", "fuse_car_camera", "fuse_far_take_m", "fuse_stand_confirm"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)

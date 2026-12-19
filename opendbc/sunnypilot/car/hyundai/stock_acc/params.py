@@ -76,6 +76,11 @@ class StockAccParams:
   fuse_take_s: float = 0.3
   fuse_far_take_m: float = 120.0
   fuse_far_sensors: int = 2
+  # fuse_keep_s: how long a taken lead stays on its radar track after the cameras let go. fuse_stand_confirm: the radar selector's
+  # takes of a standing radar track (never seen moving) need a camera that confirms an object in the way at its place (comma lead or
+  # car camera object, slow or standing, in the lane); off = the copy's takes.
+  fuse_keep_s: float = 1.5
+  fuse_stand_confirm: bool = False
 
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
@@ -98,6 +103,8 @@ TUNED_PARAMS = replace(
   fuse_cameras=True,
   fuse_car_camera=True,
   fuse_far_take_m=200.0,
+  fuse_keep_s=1.5,
+  fuse_stand_confirm=True,
 )
 
 
@@ -172,8 +179,10 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "fuse_cameras": _bool(),
   "fuse_car_camera": _bool(),
   "fuse_take_s": _float(0.1, 1.0),
-  "fuse_far_take_m": _float(120.0, 220.0),
+  "fuse_far_take_m": _float(120.0, 204.0),  # the radar's range (LONG_DIST 204 m)
   "fuse_far_sensors": _int(2, 3),
+  "fuse_keep_s": _float(0.5, 3.0),
+  "fuse_stand_confirm": _bool(),
   # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and
   # leaves the law's ramp deeper than the output; braking changes come as their own features
   "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),

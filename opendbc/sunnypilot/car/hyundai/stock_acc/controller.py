@@ -19,7 +19,8 @@ the selector's held target. Every other field is today's.
 
 Camera fusion (controller 3 only, StockAccParams.fuse_cameras; fusion.py): the selector is a FusedTargetSelector, which also takes the
 comma camera's lead (CarControlSP.leadOne, a reference stored by the car controller step and read in the after-send step) and the car
-camera's in-lane object as leads. The copy never stores or reads the lead.
+camera's in-lane object as leads. The radar measures; a standing radar track is followed only while a camera confirms it
+(StockAccParams.fuse_stand_confirm). The copy never stores or reads the lead.
 
 Faults, two classes:
   - software fault: an exception anywhere in the mode (also while building it at card start), a NaN or inf. Latched until
