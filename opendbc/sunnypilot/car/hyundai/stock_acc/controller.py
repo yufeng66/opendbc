@@ -26,10 +26,16 @@ The network's own command (item 6, controller 3 only, StockAccParams.net_mode; C
 mode 1, the brake-side gate. At every law step the gate turns on when the planner's request is below net_on_a and no lead is in view
 (CarControlSP.leadOne or leadTwo status, or this controller's own target), and turns off above net_off_a or when longitudinal control is
 not active; a lead that appears after it turned on does not end it (latch). While it is on, the request is one more upper bound on
-aReqRaw (shaping.raw_upper_bound), before the law's ramp. So the mode only ever lowers the request, never raises it, and the hand-over
+aReqRaw (the law's net_max, before item 4's soft-stop floor and before the ramp). So the mode only ever lowers the request, never raises it, and the hand-over
 follows the ramp's jerk limits. Mode 2 is the plain minimum. A planner request that is NaN or inf is no bound (logged once). With
 net_stop_hold the planner's stopping state (longControlState) also sets the stop hold without a target (law.py). The copy (net_mode 0)
 never reads any of it, and never stores the second lead.
+Never weaker than controller 3 without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
+on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
+set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; controller 3 alone would keep it
+until gas. A target that is still there and keeps the request below 0.05 keeps the hold.
+Accepted behavior: when the driver lowers the set speed below the car's speed, openpilot's own cruise request is up to -0.5 m/s^2; with no
+lead in view that is below net_on_a and the gate takes it (as it takes any network slow-down without a lead).
 
 Faults, two classes:
   - software fault: an exception anywhere in the mode (also while building it at card start), a NaN or inf. Latched until
@@ -83,7 +89,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTarg
 
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
-NET_LOG_MIN_S = 1.0  # at most one gate edge line per this many seconds of CAN time (the lines in between are counted in the next one)
+NET_LOG_MIN_S = 1.0  # a gate that goes on is logged at most once per this many seconds of CAN time (a gate that goes off is always logged)
 
 
 def _lead_in_view(ref) -> bool:
@@ -127,8 +133,9 @@ class StockLikeAcc:
     self.net_bound = math.inf  # the bound the gate gave the latest law step
     self.net_stop = False  # the planner is in its stopping state (and net_stop_hold is on)
     self._net_nan_logged = False
-    self._net_log_t = -math.inf  # CAN time of the latest gate edge line
-    self._net_log_skipped = 0  # edges since then whose line was held back
+    self._net_log_t = -math.inf  # CAN time of the latest gate line
+    self._net_logged_on = False  # the gate state that the latest line named
+    self._net_edges = 0  # gate changes since the latest line
     self.cruise = Cruise()  # cruise state of the latest car controller step
     # the step's inputs kept by update() for update_after_send(): (can packets, CarState, car state of the step, self.cruise as
     # it was when update() ran, i.e. before this step's car controller step; the selector reads that one)
@@ -261,15 +268,14 @@ class StockLikeAcc:
 
     if run_law:
       self.law_target = self.target  # no target while the radar is stale
-      bounds = dict(radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation), planner_accel=float(CC.actuators.accel))
+      raw_upper = raw_upper_bound(p, radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation),
+                                  planner_accel=float(CC.actuators.accel))
       if p.net_mode:
-        # item 6: the law also gets the bound without the network's part (its second model is controller 3 without the item) and the
-        # planner's stopping state
-        net_bound = self._net_gate(t, CC, ego)
-        out = self.law.update(t, self.law_target, ego, cruise, raw_upper_bound(p, **bounds, net_bound=net_bound), net_stop=self.net_stop,
-                              raw_upper_free=raw_upper_bound(p, **bounds))
+        # item 6: the law gets the planner's stopping state and the gate's bound (its second model is controller 3 without the item)
+        net_bound = max(self._net_gate(t, CC, ego), p.accel_min)
+        out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound)
       else:
-        out = self.law.update(t, self.law_target, ego, cruise, raw_upper_bound(p, **bounds))
+        out = self.law.update(t, self.law_target, ego, cruise, raw_upper)
       shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed))
       if reset_ramp:
         self.law.reset()
@@ -308,16 +314,23 @@ class StockLikeAcc:
     return self.net_bound
 
   def _net_edge(self, t: float, on: bool, a_net: float, v: float, lead: bool = False) -> None:
-    if on == self.net_on:
+    """Called at every law step with the gate's new state. A line names the gate's state when it differs from the last line's. A gate that
+    goes off is always logged at once; one that goes on is logged at most once per NET_LOG_MIN_S (a gate that flips in between is logged
+    at the first step after the limit, if it is still in another state than the last line says). So the log never stays on 'on' while the
+    gate is off, and never on 'off' for more than NET_LOG_MIN_S while it is on. 'edges' counts the gate's changes since the last line."""
+    if on != self.net_on:
+      self.net_on = on
+      self._net_edges += 1
+    if self.net_on == self._net_logged_on:
+      self._net_edges = 0  # flipped and flipped back inside the limit: the last line is right
       return
-    self.net_on = on
-    if t - self._net_log_t < NET_LOG_MIN_S:
-      self._net_log_skipped += 1
+    if self.net_on and t - self._net_log_t < NET_LOG_MIN_S:
       return
-    carlog.info({"event": "stock-like cruise net gate", "on": on, "a_net": a_net, "v": v, "lead_in_view": lead,
-                 "target": self.target.present, "net_stop": self.net_stop, "skipped": self._net_log_skipped})
+    carlog.info({"event": "stock-like cruise net gate", "on": self.net_on, "a_net": a_net, "v": v, "lead_in_view": lead,
+                 "target": self.target.present, "net_stop": self.net_stop, "edges": self._net_edges})
+    self._net_logged_on = self.net_on
     self._net_log_t = t
-    self._net_log_skipped = 0
+    self._net_edges = 0
 
   def _update_input_fault(self, t_nanos: int, radar: RadarFrame, cam: CamFrame, engaged: bool) -> None:
     p = self.params

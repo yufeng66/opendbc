@@ -7,8 +7,6 @@ value at the jerk limits and the law's ramp state is always what is sent (no ste
   - the car's limit accel_max (the law's own cap reaches 2.16 m/s^2 at low speed; the panda allows 2.0);
   - no positive request while the radar is stale (bound 0.0);
   - during a forced deceleration (CC.driverMonitoringEscalation): not above openpilot's own request (CC.actuators.accel);
-  - net_bound (item 6, the controller's gate on openpilot's request, math.inf = none): never above it. A bound is only ever added, so
-    the request is never above what it would be without the bound.
 A NaN or inf planner request while it is used raises NonFiniteOutput.
 
 shape_output(), the last step, hard and unconditional, in this order:
@@ -35,9 +33,8 @@ def _clip(value: float, lo: float, hi: float) -> float:
   return min(max(value, lo), hi)
 
 
-def raw_upper_bound(params: StockAccParams, *, radar_stale: bool, force_decel: bool, planner_accel: float,
-                    net_bound: float = math.inf) -> float:
-  """the upper bound on aReqRaw that the law's ramp sees. net_bound: finite or math.inf (the caller never passes NaN; NaN is no bound)"""
+def raw_upper_bound(params: StockAccParams, *, radar_stale: bool, force_decel: bool, planner_accel: float) -> float:
+  """the upper bound on aReqRaw that the law's ramp sees"""
   bound = params.accel_max
   if radar_stale:
     bound = min(bound, 0.0)
@@ -45,8 +42,6 @@ def raw_upper_bound(params: StockAccParams, *, radar_stale: bool, force_decel: b
     if not math.isfinite(planner_accel):
       raise NonFiniteOutput(f"planner request not finite: {planner_accel}")
     bound = min(bound, planner_accel)
-  if net_bound < bound:  # False for inf and NaN: no bound
-    bound = net_bound
   return max(bound, params.accel_min)
 
 

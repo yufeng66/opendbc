@@ -17,6 +17,7 @@ import unittest
 from types import SimpleNamespace
 
 from opendbc.car import structs
+from opendbc.car.carlog import carlog
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import NET_LOG_MIN_S, StockLikeAcc
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, RadarFrame
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import RESTART_A, StockLikeLaw
@@ -138,17 +139,13 @@ class TestParams(unittest.TestCase):
     self.assertEqual(ci.CC.stock_acc.params.net_mode, 0)
     self.assertEqual(make_car("2").CC.stock_acc.params, TUNED_PARAMS)
 
-  def test_raw_upper_bound(self):
+  def test_raw_upper_bound_has_no_network_part(self):
+    # the network's bound goes to the law (net_max, before item 4's floor), not into the shaping bound
     p = DEFAULT_PARAMS
-    kw = dict(radar_stale=False, force_decel=False, planner_accel=0.0)
+    kw = dict(radar_stale=False, force_decel=False, planner_accel=-1.0)
     self.assertEqual(raw_upper_bound(p, **kw), p.accel_max)
-    self.assertEqual(raw_upper_bound(p, **kw, net_bound=math.inf), p.accel_max)
-    self.assertEqual(raw_upper_bound(p, **kw, net_bound=-1.0), -1.0)
-    self.assertEqual(raw_upper_bound(p, **kw, net_bound=1.0), 1.0)
-    self.assertEqual(raw_upper_bound(p, **kw, net_bound=-9.0), p.accel_min)  # never below the car's limit
-    self.assertEqual(raw_upper_bound(p, **kw, net_bound=math.nan), p.accel_max)  # NaN is no bound
-    self.assertEqual(raw_upper_bound(p, radar_stale=True, force_decel=True, planner_accel=-0.5, net_bound=-0.2), -0.5)  # the lowest wins
-    self.assertEqual(raw_upper_bound(p, radar_stale=True, force_decel=True, planner_accel=-0.5, net_bound=-0.8), -0.8)
+    with self.assertRaises(TypeError):
+      raw_upper_bound(p, **kw, net_bound=-1.0)
 
 
 class TestGate(unittest.TestCase):
@@ -286,31 +283,56 @@ class TestGate(unittest.TestCase):
     out = r.step(accel=-0.7, dm=True, set_speed=30.0)
     self.assertLessEqual(out.a_req_raw, -0.7)
 
+  @staticmethod
+  def gate_lines(cm):
+    return [x.msg for x in cm.records if x.msg.get("event") == "stock-like cruise net gate"]
+
   def test_gate_edge_lines(self):
     r = Rig(NET_GATE)
     with self.assertLogs("carlog", "INFO") as cm:
       r.run(5, accel=0.0)
-      r.run(5, accel=-0.5, v=15.0)  # on
+      r.run(5, accel=-0.5, v=15.0)  # on: a line
       r.run(5, accel=-0.5, lead1=True)  # nothing changes: no line
-      r.run(int(NET_LOG_MIN_S / DT) + 5, accel=-0.05)  # off, after the rate limit
-      r.run(5, accel=-0.6, v=14.0)  # on
-    lines = [x.msg for x in cm.records if x.msg.get("event") == "stock-like cruise net gate"]
-    # the first edge (on) is logged; the off edge came 0.3 s later (within NET_LOG_MIN_S): held back; the last on edge is logged and counts it
-    self.assertEqual(lines[0]["on"], True)
-    self.assertEqual((lines[0]["a_net"], lines[0]["v"], lines[0]["lead_in_view"], lines[0]["target"], lines[0]["skipped"]), (-0.5, 15.0, False, False, 0))
-    self.assertEqual([(x['on'], x['skipped']) for x in lines], [(True, 0), (True, 1)])
-    r2 = Rig(NET_GATE)
+      r.run(5, accel=-0.05)  # off 0.3 s after the line: a line at once
+    lines = self.gate_lines(cm)
+    self.assertEqual([x["on"] for x in lines], [True, False])
+    self.assertEqual((lines[0]["a_net"], lines[0]["v"], lines[0]["lead_in_view"], lines[0]["target"], lines[0]["edges"]), (-0.5, 15.0, False, False, 1))
+    self.assertEqual(lines[1]["edges"], 1)
+
+  def test_every_off_edge_is_logged_and_the_log_ends_on_the_gate_state(self):
+    # on, off, on, off ... every 0.1 s: an off edge is always logged; an on edge at most once per NET_LOG_MIN_S and then at the first
+    # step after the limit if the gate is still on. The last line always names the gate's state (within NET_LOG_MIN_S for 'on')
+    for seed in range(20):
+      rng = random.Random(seed)
+      r = Rig(NET_GATE)
+      with self.assertLogs("carlog", "INFO") as cm:
+        carlog.info({"event": "start of the test"})  # (assertLogs wants one line)
+        for _ in range(60):
+          a = rng.choice((-0.6, 0.0))
+          r.run(rng.randint(1, 15), accel=a)
+          lines = self.gate_lines(cm)
+          if not r.on:
+            self.assertTrue(lines == [] or lines[-1]["on"] is False, (seed, "log says on while the gate is off"))
+        # wait out the limit with the final state
+        r.run(int(NET_LOG_MIN_S / DT) + 2, accel=-0.6 if r.on else 0.0)
+        lines = self.gate_lines(cm)
+        self.assertEqual(lines[-1]["on"], r.on, seed)
+        # no two lines in a row name the same state
+        for x, y in zip(lines, lines[1:], strict=False):
+          self.assertNotEqual(x["on"], y["on"])
+        self.assertTrue(all(x["edges"] >= 1 for x in lines))
+
+  def test_a_held_back_on_edge_is_logged_after_the_limit(self):
+    r = Rig(NET_GATE)
     with self.assertLogs("carlog", "INFO") as cm:
-      for _ in range(10):  # 20 edges in 0.4 s: one line
-        r2.step(accel=-0.5)
-        r2.step(accel=0.0)
-    lines = [x.msg for x in cm.records if x.msg.get("event") == "stock-like cruise net gate"]
-    self.assertEqual(len(lines), 1)
-    with self.assertLogs("carlog", "INFO") as cm:
-      r2.run(int(NET_LOG_MIN_S / DT) + 2, accel=0.0)
-      r2.step(accel=-0.5)
-    lines = [x.msg for x in cm.records if x.msg.get("event") == "stock-like cruise net gate"]
-    self.assertEqual((len(lines), lines[0]["on"], lines[0]["skipped"]), (1, True, 19))
+      r.run(2, accel=-0.5)  # on: line 1
+      r.run(2, accel=0.0)  # off: line 2
+      r.run(2, accel=-0.5)  # on again 0.08 s after line 1: held back
+      self.assertEqual([x["on"] for x in self.gate_lines(cm)], [True, False])
+      r.run(int(NET_LOG_MIN_S / DT) + 2, accel=-0.5)
+    lines = self.gate_lines(cm)
+    self.assertEqual([x["on"] for x in lines], [True, False, True])
+    self.assertEqual(lines[2]["edges"], 1)
 
   def test_no_edge_line_when_net_mode_is_off(self):
     r = Rig(NET_OFF)
@@ -557,6 +579,206 @@ class TestStopHold(unittest.TestCase):
     self.assertGreater(held_by_net, 100)
 
 
+class TestScenes(unittest.TestCase):
+  """scenes of the review of item 6"""
+
+  def red_light(self, params=NET_GATE, n=100):
+    """the planner stops the car at v 0.4 with no car ahead: the network's stop hold is on"""
+    r = Rig(params, v=0.4)
+    r.run(n, accel=-1.0, lcs=LongCtrlState.stopping, v=0.4)
+    r.run(n, accel=-2.0, lcs=LongCtrlState.stopping, v=0.0)
+    self.assertTrue(r.out.stop_req)
+    self.assertTrue(r.hold)
+    return r
+
+  def test_a_car_that_pulls_up_and_leaves_does_not_keep_the_stop_at_the_green_light(self):
+    # network hold at a red light; a car pulls up 3 m ahead (target hold of the second model too); it leaves; the light turns green
+    r = self.red_light()
+    near = Target(True, TargetSource.RADAR, 7, 3.0, 0.0)
+    r.run(100, accel=-2.0, lcs=LongCtrlState.stopping, v=0.0, target=near, lead1=True)
+    self.assertTrue(r.out.stop_req)
+    self.assertTrue(r.acc.law.shadow.stopreq)  # controller 3 alone holds for the car
+    r.run(100, accel=-2.0, lcs=LongCtrlState.stopping, v=0.0)  # the car left: the planner still stops
+    self.assertTrue(r.out.stop_req)
+    out = r.step(accel=0.5, lcs=LongCtrlState.pid, v=0.0)  # green: the planner starts
+    self.assertFalse(out.stop_req)
+    self.assertFalse(r.acc.law.shadow.stopreq)
+    self.assertGreater(out.a_req_raw, RESTART_A)
+    for _ in range(100):
+      out = r.step(accel=0.5, lcs=LongCtrlState.pid, v=0.0)
+      self.assertFalse(out.stop_req)
+    self.assertGreater(out.a_req_value, 0.3)  # and the car moves off
+
+  def test_without_the_release_of_the_second_model_the_stop_would_last(self):
+    # the same scene on controller 3 alone (the second model's behaviour): its target hold stays until gas
+    r = Rig(NET_OFF, v=0.0)
+    near = Target(True, TargetSource.RADAR, 7, 3.0, 0.0)
+    r.run(100, accel=-2.0, v=0.0, target=near, lead1=True)
+    self.assertTrue(r.out.stop_req)
+    r.run(200, accel=0.5, v=0.0)
+    self.assertTrue(r.out.stop_req)
+
+  def test_a_standing_car_that_is_still_there_is_not_released_toward(self):
+    r = self.red_light()
+    near = Target(True, TargetSource.RADAR, 7, 3.0, 0.0)
+    r.run(100, accel=-2.0, lcs=LongCtrlState.stopping, v=0.0, target=near, lead1=True)
+    for _ in range(200):
+      out = r.step(accel=0.5, lcs=LongCtrlState.pid, v=0.0, target=near, lead1=True)  # the planner starts, the car ahead stands
+      self.assertTrue(out.stop_req)
+      self.assertLessEqual(out.a_req_value, 0.0)
+    # it pulls away: released by the target rule
+    for k in range(200):
+      out = r.step(accel=0.5, lcs=LongCtrlState.pid, v=0.0, target=Target(True, TargetSource.RADAR, 7, 8.0 + 0.1 * k, 2.0), lead1=True)
+    self.assertFalse(out.stop_req)
+
+  def test_the_soft_stop_ease_is_kept_under_a_latched_bound(self):
+    # the gate is latched at -2.5 (no lead at its start); a standing car 7 m ahead appears; below the soft stop's speed the request is
+    # lifted to item 4's floor, as in controller 3 alone (not held at the network's -2.5 and then dropped to 0 by the hold)
+    from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
+    seen = eased = 0
+    for v in (2.8, 2.0, 1.4, 1.0):
+      for d in (4.0, 6.0, 9.0):
+        alone, item = Rig(NET_OFF, v=v), Rig(NET_GATE, v=v)
+        item.run(5, accel=-2.5, v=v)  # on, no lead
+        self.assertTrue(item.on)
+        tg = Target(True, TargetSource.RADAR, 3, d, -v)
+        for r in (alone, item):
+          r.step(accel=-2.5, v=v, target=tg, lead1=True)
+        fl = TN.soft_stop_floor(TUNED_PARAMS, d, -v, v, TUNED_PARAMS.stopreq_v)
+        if fl > -math.inf:
+          seen += 1
+          # (the law sees the target through its input stage, so its own floor differs a little from the one of the exact values)
+          self.assertGreaterEqual(item.out.a_req_raw, fl - 0.1, (v, d))
+          eased += item.out.a_req_raw > -2.0
+          self.assertLessEqual(item.out.a_req_raw, alone.out.a_req_raw + 1e-9)
+    self.assertGreater(seen, 3)
+    self.assertGreater(eased, 2)  # the network's -2.5 does not pin the request where the soft stop has eased it
+
+  def test_a_lower_set_speed_opens_the_gate(self):
+    # accepted behaviour: openpilot's cruise candidate brakes by -0.5 at most when the set speed is lowered below the speed; with no
+    # lead in view that is a brake below net_on_a and the gate takes it (as it takes any network slow-down without a lead)
+    r = Rig(NET_GATE, v=25.0)
+    r.run(10, accel=0.0, v=25.0, set_speed=25.0)
+    self.assertFalse(r.on)
+    r.run(10, accel=-0.5, v=25.0, set_speed=15.0)
+    self.assertTrue(r.on)
+    self.assertLessEqual(r.out.a_req_raw, -0.5)
+
+  def test_engaging_while_the_planner_is_already_stopping(self):
+    # openpilot engages at a stand (its LongControl goes off -> stopping): the hold is set at the first engaged step and ends at the start
+    r = Rig(NET_GATE, v=0.0)
+    r.run(10, accel=-0.2, lcs=LongCtrlState.stopping, v=0.0, long_active=False)
+    self.assertFalse(r.out.stop_req)
+    out = r.step(accel=-0.2, lcs=LongCtrlState.stopping, v=0.0)  # engaged, the planner holds the car: the gate turns on at -0.2? (no: > -0.3)
+    # the request is not below 0 (the gate is off, the law asks to move): no hold from the network
+    self.assertFalse(out.stop_req)
+    r = Rig(NET_GATE, v=0.0)
+    r.run(10, accel=-1.5, lcs=LongCtrlState.stopping, v=0.0, long_active=False)
+    out = r.step(accel=-1.5, lcs=LongCtrlState.stopping, v=0.0)
+    self.assertTrue(out.stop_req)
+    self.assertEqual((out.a_req_raw, out.a_req_value), (0.0, 0.0))
+    out = r.step(accel=0.4, lcs=LongCtrlState.pid, v=0.0)
+    self.assertFalse(out.stop_req)
+
+  def test_a_lead_that_cuts_out_while_the_planner_brakes_keeps_the_brake(self):
+    r = Rig(NET_GATE, v=20.0)
+    r.run(10, accel=-0.8, v=20.0)  # no lead: gate on
+    self.assertTrue(r.on)
+    r.run(30, accel=-0.8, v=20.0, lead1=True, target=LEAD)  # a lead (also followed by controller 3) shows up
+    self.assertTrue(r.on)
+    for _ in range(100):  # and cuts out: nothing in view, the planner still brakes
+      out = r.step(accel=-0.8, v=20.0)
+      self.assertTrue(r.on)
+      self.assertEqual(r.acc.net_bound, -0.8)
+    self.assertLess(out.a_req_value, -0.5)
+    # the same with a lead that stays: the brake of the network is not taken after the first start only through the latch
+    r2 = Rig(NET_GATE, v=20.0)
+    r2.run(100, accel=-0.8, v=20.0, lead1=True)
+    self.assertFalse(r2.on)
+
+  def test_the_end_of_a_stop_with_the_request_near_minus_0_1(self):
+    # v 0.3-0.5, the planner out of stopping and its request just below / above the gate's off threshold
+    r = self.red_light()
+    for a, holds in ((-0.12, True), (-0.101, True), (-0.10, True), (-0.099, False)):
+      r = self.red_light()
+      for _ in range(100):
+        out = r.step(accel=a, lcs=LongCtrlState.pid, v=0.4)
+      self.assertEqual(out.stop_req, holds, a)
+    # a stop that the gate never took (the request between the thresholds from the start): no network hold, the law moves on
+    r = Rig(NET_GATE, v=0.4)
+    r.run(100, accel=-0.12, lcs=LongCtrlState.stopping, v=0.4)
+    self.assertFalse(r.on)
+    self.assertFalse(r.out.stop_req)
+
+  def test_real_car_control_objects(self):
+    from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
+    ci = make_car("2")
+    cc = ci.CC
+    acc = cc.stock_acc
+    acc.inputs = SimpleNamespace(t_nanos=1_000_000_000, radar_frame=RadarFrame(t_nanos=1, age_s=0.0, cycles=1, frames_age_s=0.0),
+                                 camera_frame=CamFrame())
+    CC = structs.CarControl()
+    CC.enabled = CC.longActive = True
+    CC.actuators.accel = -1.0
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.hudControl.setSpeed = 25.0
+    CC.hudControl.leadDistanceBars = 3
+    CC_SP = structs.CarControlSP()
+    CS = fake_cs()
+    for status, on in ((True, False), (False, True)):
+      acc.net_on = False
+      CC_SP.leadOne.status = status
+      CC_SP.leadTwo.status = False
+      cc.update_lead_data(CC_SP)
+      cc.frame = 0
+      cc.update_stock_acc(CC, CS)
+      self.assertFalse(acc.faulted, acc.fault_reason)
+      self.assertEqual(acc.net_on, on)
+    CC_SP.leadOne.status = False
+    CC_SP.leadTwo.status = True  # leadTwo alone is a lead too
+    acc.net_on = False
+    cc.update_lead_data(CC_SP)
+    cc.update_stock_acc(CC, CS)
+    self.assertFalse(acc.net_on)
+    # the planner's stopping state, as a real enum
+    CC_SP.leadTwo.status = False
+    cc.update_lead_data(CC_SP)
+    CC.actuators.longControlState = LongCtrlState.stopping
+    CS = fake_cs(v=0.0)
+    cc.frame = 0
+    for _ in range(3):
+      cc.update_stock_acc(CC, CS)
+    self.assertTrue(acc.net_stop)
+    self.assertTrue(acc.output.stop_req)
+
+
+class TestJerkFields(unittest.TestCase):
+  def test_the_sent_step_is_inside_the_sent_jerk_fields_also_where_the_two_ramps_merge(self):
+    # every frame of random drives: a fall is at most JerkLowerLimit x dt, a rise at most JerkUpperLimit x dt (rises from 0 or above may be
+    # the S curve's own step, at most 1 m/s^3). Controller 3 alone is the reference: the item adds no violation of its own
+    def violations(params, seed):
+      steps = random_drive(random.Random(seed), 6000)
+      r = Rig(params, v=steps[0]["v"])
+      prev = 0.0
+      bad = n = 0
+      for kw in steps:
+        o = r.step(**kw)
+        if kw["gas"] or not kw["long_active"] or o.stop_req:
+          prev = o.a_req_value
+          continue
+        d = o.a_req_value - prev
+        lim = o.jerk_lower * DT if d < 0 else (o.jerk_upper * DT if prev < -0.0101 else max(o.jerk_upper, 1.0) * DT)
+        n += 1
+        if abs(d) > lim + 0.0101:
+          bad += 1
+        prev = o.a_req_value
+      return bad, n
+    for seed in range(8):
+      alone, n = violations(NET_OFF, seed)
+      item, _ = violations(make_params(net_stop_hold=False), seed)
+      self.assertLessEqual(item, alone, seed)
+
+
 def random_drive(rng, n):
   """a list of per-step inputs: speed (open loop), the planner's request and state, the comma leads, the controller's target, set speed"""
   steps = []
@@ -595,18 +817,38 @@ def random_drive(rng, n):
 
 class TestNeverWeaker(unittest.TestCase):
   def run_pair(self, params_with, seed, n=6000):
-    """Controller 3 without item 6 (NET_OFF) and with it, the same random inputs. At every step both outputs are compared, except while
-    a stop hold (StopReq, request 0) is on in either one: that is the car's hold at a stop (below 0.85 m/s), not a request."""
+    """Controller 3 without item 6 (NET_OFF) and with it, the same random inputs. At every step both outputs are compared:
+      - gas or no long control: both are 0;
+      - controller 3 alone holds (StopReq): the item holds too (a hold is kept, never dropped), except after the one named exception;
+      - the item holds and controller 3 alone does not: not compared (the car's hold at a stop, aReq 0, is not a request);
+      - else aReqRaw and aReqValue with the item are not above controller 3 alone's.
+    The named exception: on the step where the network's stop hold ends (the planner left stopping and the request is above 0.05) the
+    item also drops a target hold that it set while the network held (a car pulled up and left); controller 3 alone keeps that hold until
+    gas. Nothing is compared from there until controller 3 alone ends its hold."""
     rng = random.Random(seed)
     steps = random_drive(rng, n)
     a, b = Rig(NET_OFF, v=steps[0]["v"]), Rig(params_with, v=steps[0]["v"])
-    lowered = held = compared = 0
+    lowered = held = compared = exempt_steps = 0
+    exempt = False
     for i, kw in enumerate(steps):
+      was = b.hold
       oa, ob = a.step(**kw), b.step(**kw)
       if kw["gas"] or not kw["long_active"]:
         self.assertEqual((ob.a_req_raw, ob.a_req_value), (0.0, 0.0))
+        exempt = False
         continue
-      if oa.stop_req or ob.stop_req:
+      if was and not b.hold and oa.stop_req:
+        exempt = True
+      if not oa.stop_req:
+        exempt = False
+      if exempt:
+        exempt_steps += 1
+        continue
+      if oa.stop_req:
+        held += 1
+        self.assertTrue(ob.stop_req, (seed, i, kw, oa, ob))
+        continue
+      if ob.stop_req:
         held += 1
         continue
       compared += 1
