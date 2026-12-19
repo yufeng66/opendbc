@@ -108,7 +108,9 @@ class StockAccParams:
   # rising (the S curve above; needs accel_snap > 0), by the level of the request: j0 at or below a_lo, j1 at or above a_hi, linear
   # between. It keeps the first second of a climb gentle (the car's transmission downshifts when the request rises fast, not when it is high:
   # untracked/stockacc_build/accel_start). It never touches the reported JerkUpperLimit field, falling requests or the release of a brake
-  # (item 5); only the rate carried over from a brake release is cut to the bound when the request crosses 0. () = off
+  # (item 5). The bound holds at every step: the rate carried over from a brake release is cut to it when the request crosses 0, and a bound
+  # that falls with the level (j1 < j0) takes the rate down with it. () = off. accel_snap = 0 also turns this rule off (and the launch fields
+  # below): the bound acts through the S curve, which accel_snap = 0 does not use.
   accel_start_jerk: tuple[float, ...] = ()
   # launch from a stop: a climb of the request that begins at a standstill (v below 0.5 m/s) is exempt from accel_start_jerk while the car is
   # below accel_launch_v (m/s; 0 = no exemption); the bound fades back in over the next 1 m/s of speed (it limits only the rise rate, so the
@@ -116,6 +118,14 @@ class StockAccParams:
   # while rolling is not exempt. accel_launch_snap (m/s^4; 0 = accel_snap) is the S curve's rate of the launch (it fades with the bound).
   accel_launch_v: float = 0.0
   accel_launch_snap: float = 0.0
+  # lift-off: while the request is above 0 and the law's own request (item 3's anticipation not counted; the net bound and the mode's bound
+  # are) is below -accel_liftoff_need m/s^2, the request falls to 0 within accel_liftoff_s seconds, like a lift-off from the gas (the rate is
+  # level / accel_liftoff_s, set where it starts, at least the table's; the reported JerkLowerLimit is that rate); below 0 the tables' rate holds.
+  # Without it the table's 1.0 m/s^3 (raw between -1.5 and 0) takes about 0.1 s for each 0.1 m/s^2 of level, and the raised accel_cap makes
+  # that longer. Either 0 = off. The anticipation and the lift-off never act at once: the anticipation's gentle fall needs the law's own
+  # request not below the request, the lift-off needs it below -need.
+  accel_liftoff_s: float = 0.0
+  accel_liftoff_need: float = 0.0
   # item 3, early gentle braking (anticipation): ant_k > 0 on. Request = -ant_k x the constant deceleration that closes the gap to the
   # reference distance of the lead's speed, from need ant_start up; deepest ant_floor; the distance left counts at least ant_dmin;
   # ant_jerk: the lower jerk limit while this request is the lower one and above -1.2; ant_lead_accel_s: the lead's braking counts
@@ -203,6 +213,12 @@ TUNED_PARAMS = replace(
   accel_start_jerk=(0.22, 0.5, 0.22, 1.0),
   accel_launch_v=4.5,  # a launch from a stop is exempt below about 10 mph (user decision 12-19)
   accel_launch_snap=1.2,  # and uses the S curve of before (1.2): the standing start behind a lead is then as it was (10 mph at 6.8 s)
+  # lift-off (12-19, the user's decision after the review of the raised cap): when the law's own request is below -0.5 while the request is
+  # above 0, the request falls to 0 within 0.25 s (rate = level / 0.25, 6 m/s^3 from 1.5). Closed loop (28 braking scenes, 5-24 m/s): the request
+  # crosses 0 no later than before the raised cap (+0.02 s at most); in a year of drives' worth of replays it fires 3 times in 0.5 h of long
+  # control, every time before a real brake (untracked/stockacc_build/accel_start/fire_count.py)
+  accel_liftoff_s=0.25,
+  accel_liftoff_need=0.5,
   # item 3, early gentle braking
   ant_k=1.0,
   ant_start=0.10,
@@ -361,6 +377,8 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "accel_start_jerk": _start_jerk_tuple(),  # [] = off; [j0, a_lo, j1, a_hi]
   "accel_launch_v": _any_of(_float(0.0, 0.0), _float(1.0, 8.0)),  # m/s, 0 = no exemption of launches from a stop
   "accel_launch_snap": _any_of(_float(0.0, 0.0), _float(0.3, 3.0)),  # m/s^4, 0 = accel_snap
+  "accel_liftoff_s": _any_of(_float(0.0, 0.0), _float(0.15, 1.5)),  # s, 0 = no lift-off
+  "accel_liftoff_need": _any_of(_float(0.0, 0.0), _float(0.05, 1.5)),  # m/s^2: the law's own request below minus this starts it, 0 = off
   "ant_k": _float(0.0, 1.5),  # 0 = off
   "ant_start": _float(0.05, 0.4),
   "ant_floor": _float(-1.5, -0.3),  # never below the law's own braking: the anticipation is only the minimum of the two

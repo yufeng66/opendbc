@@ -297,7 +297,8 @@ class StockAccel:
     self.engaged_prev = False
     self.rbuf = []                            # input stage: the last INPUT_DELAY + 1 raw (d, rel) of the current target
     self.jr = 0.0                             # tuning: jerk of the rising ramp (S curve)
-    self.rel_rise = False                     # tuning: the last step was a rise of the request below 0 (a brake release): jr is carried from it
+    self.lift = False                         # tuning: the lift-off (accel_liftoff_s) is in force at this step
+    self.lift_rate = 0.0                      # tuning: its fall rate, m/s^3
     self.rising_prev = False                  # tuning: the last step was a rise of the request (raw above it)
     self.launch = False                       # tuning: this climb began at a standstill (accel_launch_v): exempt from accel_start_jerk
     self.ant_active = False                   # tuning: the anticipation is the lower request
@@ -445,6 +446,7 @@ class StockAccel:
         if a_ant < raw:
           raw, raw_np = a_ant, False
           self.ant_active = True
+      lift_need = min(raw_law, net_max, raw_max)  # the law's own demand (net bound and the mode's bound included), without the anticipation
       if net_max < raw:
         raw, raw_np = net_max, False
       if target and tn.stop_end_a > 0.0:
@@ -463,7 +465,7 @@ class StockAccel:
       self.stopreq = False
       self.net_hold = False
       self.jr = 0.0
-      self.rel_rise = False
+      self.lift = False
       self.rising_prev = False
       self.launch = False
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
@@ -497,11 +499,20 @@ class StockAccel:
       self.ant_active = False
 
     ju, jl = self._jerks(raw, v, followed)
+    lift_was = self.lift
+    self.lift = False
     if tn is not None:
       if self.ant_active:
         ju, jl = self._jerks(raw_law, v, followed)  # the jerk tables of the law's own request: they differ at the sign of raw
       if self.ant_active and raw > -1.2 and raw_law >= self.areq:  # only while the law alone would not be falling: never slower than the law
         jl = min(jl, tn.ant_jerk)
+      jl_tab = jl  # the lower jerk limit before the lift-off
+      if tn.accel_liftoff_s > 0.0 and tn.accel_liftoff_need > 0.0 and self.areq > 0.0 and raw < self.areq and not gas and lift_need < -tn.accel_liftoff_need:
+        # accel_liftoff: a real need to brake while the request is still positive: the request falls to 0 within accel_liftoff_s, like a lift-off
+        if not lift_was:
+          self.lift_rate = round(min(self.areq / tn.accel_liftoff_s, tn.jerk_max), 1)  # set by the level where the lift-off starts, held until it ends
+        jl = max(jl, self.lift_rate)
+        self.lift = True
       ju_tab = ju  # the jerk table's value, before the scale and the release rate
       if raw > self.areq and self.areq >= 0.0:
         ju = round(ju * tn.accel_ju_scale, 2)
@@ -510,7 +521,7 @@ class StockAccel:
     if gas:
       self.areq = 0.0
       self.jr = 0.0
-      self.rel_rise = False
+      self.lift = False
       self.rising_prev = False
       self.launch = False
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
@@ -520,8 +531,7 @@ class StockAccel:
         if tn.accel_launch_v > 0.0 and not self.rising_prev and v < LAUNCH_STAND_V:
           self.launch = True  # a climb that begins at a standstill: a launch from a stop
         if self.areq < 0.0:
-          self.jr = ju  # releasing the brake: the law's own rate; it carries over through 0 and falls to the S curve's limit
-          self.rel_rise = True
+          self.jr = ju  # releasing the brake: the law's own rate; it carries over through 0 and is cut to the bound there (below)
         else:
           self.jr = min(self.jr, ju_tab)  # the rate carried from a release or an earlier table value never exceeds the table's own value now
           sj = TN.start_jerk(tn, self.areq)  # accel_start_jerk: the bound by the level of the request (inf = off)
@@ -533,9 +543,8 @@ class StockAccel:
             if sj < math.inf:
               sj += w_ex * max(ju - sj, 0.0)  # the bound fades from the table's own limit (no extra bound) to accel_start_jerk
             snap += w_ex * (tn.accel_launch_snap - snap) if tn.accel_launch_snap > 0.0 else 0.0
-          if self.rel_rise:
-            self.jr = min(self.jr, sj)  # the rate carried from a brake release is cut to the bound when the request crosses 0
-            self.rel_rise = False
+          self.jr = min(self.jr, sj)  # the bound holds at every step: the rate carried from a brake release is cut to it at the crossing of 0, and a
+          # bound that falls with the level (accel_start_jerk with j1 < j0) takes the rate down with it
           jlim = min(ju, math.sqrt(2.0 * snap * (raw - self.areq)), sj)
           self.jr = min(self.jr + snap * DT, jlim) if self.jr <= jlim else max(jlim, self.jr - snap * DT)
         step = self.jr
@@ -543,11 +552,15 @@ class StockAccel:
       self.areq, self.areq_np = _min(raw, raw_np, self.areq + step * DT, self.areq_np)
     else:
       self.jr = 0.0
-      self.rel_rise = False
       self.rising_prev = False
       if raw < self.areq - LAUNCH_FALL:
         self.launch = False  # a falling request ends the launch's exemption (a later climb at speed gets the full rule)
-      self.areq, self.areq_np = _max(raw, raw_np, self.areq - jl * DT, self.areq_np)
+      lo, lo_np = _max(raw, raw_np, self.areq - jl * DT, self.areq_np)
+      if self.lift:  # the lift-off acts above 0 only: below 0 the table's rate (jl before the lift-off) holds
+        b, b_np = _max(raw, raw_np, self.areq - jl_tab * DT, self.areq_np)
+        if lo < min(b, 0.0):
+          lo, lo_np = min(b, 0.0), b_np
+      self.areq, self.areq_np = lo, lo_np
     if self.stopreq:
       self.areq = 0.0
       self.areq_np = False
@@ -721,7 +734,7 @@ class StockLikeLaw(AccLaw):
     m = self.model
     m.areq = 0.0
     m.jr = 0.0
-    m.rel_rise = False
+    m.lift = False
     m.rising_prev = False
     m.launch = False
     m.areq_np = False
@@ -732,7 +745,7 @@ class StockLikeLaw(AccLaw):
     if m is not None:
       m.areq = 0.0
       m.jr = 0.0
-      m.rel_rise = False
+      m.lift = False
       m.rising_prev = False
       m.launch = False
       m.areq_np = False

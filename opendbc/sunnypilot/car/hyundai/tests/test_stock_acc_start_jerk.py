@@ -1,9 +1,11 @@
 """
 Tests of accel_start_jerk (item 2, the start of a climb): a level-dependent bound on the rise rate of a request that is >= 0 and rising
-(stock_acc/tuning.py start_jerk, law.py S-curve branch), and the cut of the rate that a brake release carries across 0. Rules proved here:
-  - off by default (the copy and every tuned set with the field empty are unchanged); the tuned set has (0.25, 0.5, 0.35, 1.0)
+(stock_acc/tuning.py start_jerk, law.py S-curve branch), which holds at every step (so it also cuts the rate that a brake release carries
+across 0, and a bound that falls with the level). Rules proved here:
+  - off by default (the copy and every tuned set with the field empty are unchanged); the tuned set has (0.22, 0.5, 0.22, 1.0)
   - the bound is j0 at or below a_lo, j1 at or above a_hi, linear between
-  - above 0 the request never rises faster than the bound of its level (plus the S curve's own slack of one step of snap)
+  - above 0 the request never rises faster than the bound of its level (unrounded request, no slack), and it rises AT the bound while the
+    S curve is not the limit (a bound 1.5 times too high or too low fails); also for a live tune with j1 < j0 (fuzz)
   - the rate carried from a brake release is cut to the bound at the crossing of 0; the release below 0 (item 5), falling requests and the
     reported JerkUpperLimit are exactly what they are with the field off
   - the live tune parses 4 numbers or [], rejects everything else
@@ -55,24 +57,51 @@ class TestLaw(unittest.TestCase):
     for _ in range(n):
       prev = m.areq
       out = step(m, 1, **kw)
+      out["areq"] = m.areq  # the unrounded request (aReqValue is rounded to 0.01)
       rows.append((prev, out))
     return m, rows
 
   def test_the_rise_follows_the_bound_of_its_level(self):
     m, rows = self.climb(TUNED_PARAMS, 400)
-    slack = TUNED_PARAMS.accel_snap * DT  # the S curve may keep its rate for a step while the bound falls
-    n = 0
+    n, ratios = 0, []
     for prev, out in rows:
-      a = out["aReqValue"]
-      if a > prev + 1e-9 and prev >= 0.0:
+      a = out["areq"]
+      if a > prev + 1e-12 and prev >= 0.0:
         n += 1
-        self.assertLessEqual((a - prev) / DT, TN.start_jerk(TUNED_PARAMS, prev) + slack + 0.51, (prev, a))  # 0.5: rounding to 0.01
+        bound = TN.start_jerk(TUNED_PARAMS, prev)
+        self.assertLessEqual((a - prev) / DT, bound + 1e-9, (prev, a))  # no slack: the bound holds at every step
+        if a < out["aReqRaw"] - 0.05:  # the ramp is not near its target
+          ratios.append((a - prev) / DT / bound)
     self.assertGreater(n, 200)
+    # the rise is AT the bound once the S curve has reached it (a bound that is too high or too low would show in the ratio)
+    self.assertGreater(len(ratios), 100)
+    self.assertGreater(max(ratios), 0.999)
+    self.assertGreater(sorted(ratios)[len(ratios) // 2], 0.98)
     # the first second of a climb from 0 rises by about 0.25 m/s^2 or less; without the rule it rises by more than 0.4
     first_on = rows[49][1]["aReqValue"]
     _, rows_off = self.climb(dataclasses.replace(NO_START, accel_snap=1.2), 100)  # the S curve of the tuned set before accel_start_jerk
     self.assertLessEqual(first_on, 0.25)
     self.assertGreater(rows_off[49][1]["aReqValue"], first_on + 0.1)
+
+  def test_a_bound_that_falls_with_the_level_holds(self):
+    """live tunes with j1 < j0: the bound falls as the request rises, so the carried rate must fall with it (unconditional cut). A fuzz of
+    request targets (set speed jumps) and of tunes: at every step the rise is at most the bound of the level the step starts from"""
+    import random
+    for j in ((1.0, 0.2, 0.1, 0.6), (0.8, 0.3, 0.2, 1.0), (0.5, 0.0, 0.1, 0.5), (1.5, 0.1, 0.1, 2.0), (0.25, 0.5, 0.25, 1.0)):
+      p = dataclasses.replace(TUNED_PARAMS, accel_start_jerk=j)
+      for seed in range(8):
+        rnd = random.Random(seed * 7 + int(j[0] * 10))
+        m = model(p)
+        vset, n = 60.0, 0
+        for i in range(1500):
+          if i % 100 == 0:
+            vset = rnd.choice((25.0, 40.0, 55.0, 70.0, 90.0))
+          prev = m.areq
+          step(m, 1, vset_mph=vset, v=rnd.choice((8.0, 12.0, 15.0, 20.0)) if i % 250 == 0 else 15.0)
+          if m.areq > prev + 1e-12 and prev >= 0.0:
+            n += 1
+            self.assertLessEqual((m.areq - prev) / DT, TN.start_jerk(p, prev) + 1e-9, (j, seed, i, prev, m.areq))
+        self.assertGreater(n, 50, (j, seed))
 
   def test_the_reported_jerk_field_does_not_change(self):
     _, a = self.climb(TUNED_PARAMS, 200)
@@ -93,7 +122,7 @@ class TestLaw(unittest.TestCase):
       self.assertLessEqual(oa["aReqValue"], ob["aReqValue"] + 1e-9)
 
   def test_the_peak_is_still_reached(self):
-    m, rows = self.climb(TUNED_PARAMS, 1500, vset_mph=90.0)  # a long climb, the cap of 1.2 at 15 m/s
+    m, rows = self.climb(TUNED_PARAMS, 1500, vset_mph=90.0)  # a long climb, the cap of 1.5 at 15 m/s
     raw = rows[-1][1]["aReqRaw"]
     self.assertGreater(raw, 1.0)
     self.assertAlmostEqual(rows[-1][1]["aReqValue"], raw, delta=0.011)
@@ -147,18 +176,20 @@ class TestLaw(unittest.TestCase):
   def test_state_resets(self):
     m = model(TUNED_PARAMS)
     step(m, 1)  # engage
-    m.areq, m.rel_peak = -1.0, 1.0
-    step(m, 3)
-    self.assertTrue(m.rel_rise)
+    step(m, 100)
+    self.assertGreater(m.jr, 0.0)
     step(m, 1, gas=True)
-    self.assertFalse(m.rel_rise)
-    m.rel_rise = True
+    self.assertEqual(m.jr, 0.0)
+    step(m, 100)
+    self.assertGreater(m.jr, 0.0)
     step(m, 1, engaged=False)
-    self.assertFalse(m.rel_rise)
+    self.assertEqual(m.jr, 0.0)
     law = StockLikeLaw(TUNED_PARAMS)
-    law.model.rel_rise = True
+    step(law.model, 1)
+    step(law.model, 100)
+    self.assertGreater(law.model.jr, 0.0)
     law.reset()
-    self.assertFalse(law.model.rel_rise)
+    self.assertEqual(law.model.jr, 0.0)
 
 
 class TestLiveTune(unittest.TestCase):

@@ -14,7 +14,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
 
 MPH = 0.44704
-OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), accel_start_jerk=(), accel_launch_v=0.0, accel_launch_snap=0.0, ant_k=0.0,
+OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), accel_start_jerk=(), accel_launch_v=0.0, accel_launch_snap=0.0,
+           accel_liftoff_s=0.0, accel_liftoff_need=0.0, ant_k=0.0,
            stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0, deadband=0.0)
 TUNED_OFF = dataclasses.replace(TUNED_PARAMS, **OFF)
 TUNED_PARAMS_RAMP = TUNED_PARAMS
@@ -391,7 +392,7 @@ class TestMerge(unittest.TestCase):
     """no lead: the cap slows the regain of speed; bound it against the copy (10->25, 5->25, 22->28 m/s)"""
     for v0, vt in ((10, 25), (5, 25), (22, 28)):
       c, t = self.regain(DEFAULT_PARAMS, v0, vt), self.regain(TUNED_PARAMS, v0, vt)
-      self.assertLessEqual(t, c * 1.8, (v0, vt, c, t))  # measured 10->25: copy 10.7 s, tuned 18 s (15.1 s before accel_start_jerk)
+      self.assertLessEqual(t, c * 1.6, (v0, vt, c, t))  # measured ratios to the copy: 1.389 (10->25: copy 10.7 s, tuned 14.9 s), 1.379, 1.493
       self.assertGreaterEqual(t, c, (v0, vt))
 
   def test_a_followed_lead_that_pulls_away_is_not_capped(self):
