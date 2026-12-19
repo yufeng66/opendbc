@@ -92,7 +92,7 @@ TUNED_PARAMS = replace(
 # replace the fields of TUNED_PARAMS. A key that is not in TUNABLE, has the wrong type or lies outside its range is ignored (the
 # built-in value stays) with one error line that names the key. Nothing here can fault the car. The copy (controller 2) never reads it.
 # Not tunable: the radar and input fault timing (radar_stale_s, radar_fault_s, input_recover_s, radar_empty_*): they guard against a
-# silent radar and change only with the code.
+# silent radar and change only with the code; accel_min and jerk_max (below).
 
 def _bool() -> Callable[[Any], bool]:
   def check(v):
@@ -143,18 +143,26 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "speed_profile": _choice("A", "B"),
   "gap3_profile": _choice("auto", "rise", "flat"),
   "hold_without_target": _bool(),
-  "camera_stale_s": _float(0.1, 1.0),
+  "camera_stale_s": _float(0.2, 1.0),
   "gap_mix": _gap_mix(),
-  # the limits of the cruise frame: only narrower than the car's (the panda's) range
-  "accel_min": _float(CarControllerParams.ACCEL_MIN, -0.5),
+  # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and
+  # leaves the law's ramp deeper than the output; braking changes come as their own features
   "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),
-  "jerk_max": _float(1.0, 12.7),
   "comfort_max": _float(0.0, 1.26),
 }
 
 
 def apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccParams:
-  """base with the keys of the JSON text that are valid; every other key is ignored with one error line."""
+  """base with the keys of the JSON text that are valid; every other key is ignored with one error line. Never raises: any
+  failure (deep nesting, huge numbers, ...) gives base and one error line with key <json>."""
+  try:
+    return _apply_live_tune(base, text)
+  except Exception as e:  # RecursionError, OverflowError, MemoryError ...: the car must start
+    carlog.error({"event": "stock-like cruise tune ignored", "key": "<json>", "reason": f"{type(e).__name__}: {str(e)[:100]}"})
+    return base
+
+
+def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccParams:
   if isinstance(text, bytes):
     text = text.decode("utf-8", errors="replace")
   if text is None or not text.strip():
@@ -180,6 +188,6 @@ def apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccP
       continue
     try:
       changes[key] = check(value)
-    except ValueError as e:
-      carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e)})
+    except Exception as e:  # a huge int raises OverflowError in math.isfinite
+      carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e) if isinstance(e, ValueError) else type(e).__name__})
   return replace(base, **changes) if changes else base

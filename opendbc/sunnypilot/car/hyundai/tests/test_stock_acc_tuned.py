@@ -222,15 +222,15 @@ class TestLiveTune(unittest.TestCase):
         self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS)
 
   def test_valid_keys_replace_fields(self):
-    out = self.tune({"speed_profile": "B", "accel_max": 1.5, "accel_min": -2, "hold_without_target": False, "camera_stale_s": 0.5,
-                     "gap3_profile": "rise", "cluster_from_selector": False, "jerk_max": 8, "comfort_max": 1.0})
-    self.assertEqual((out.speed_profile, out.accel_max, out.accel_min, out.hold_without_target, out.camera_stale_s, out.gap3_profile,
-                      out.cluster_from_selector, out.jerk_max, out.comfort_max), ("B", 1.5, -2.0, False, 0.5, "rise", False, 8.0, 1.0))
-    self.assertIsInstance(out.accel_min, float)
+    out = self.tune({"speed_profile": "B", "accel_max": 1, "hold_without_target": False, "camera_stale_s": 0.5,
+                     "gap3_profile": "rise", "cluster_from_selector": False, "comfort_max": 1.0})
+    self.assertEqual((out.speed_profile, out.accel_max, out.hold_without_target, out.camera_stale_s, out.gap3_profile,
+                      out.cluster_from_selector, out.comfort_max), ("B", 1.0, False, 0.5, "rise", False, 1.0))
+    self.assertIsInstance(out.accel_max, float)
     self.assertEqual(self.tune(b'{"speed_profile": "B"}').speed_profile, "B")
     # the other fields stay
-    self.assertEqual(dataclasses.replace(out, speed_profile="A", accel_max=2.0, accel_min=-3.5, hold_without_target=True, camera_stale_s=0.3,
-                                         gap3_profile="flat", cluster_from_selector=True, jerk_max=12.7, comfort_max=1.26), TUNED_PARAMS)
+    self.assertEqual(dataclasses.replace(out, speed_profile="A", accel_max=2.0, hold_without_target=True, camera_stale_s=0.3,
+                                         gap3_profile="flat", cluster_from_selector=True, comfort_max=1.26), TUNED_PARAMS)
 
   def test_bad_keys_are_ignored_with_one_error_line_each(self):
     cases = {
@@ -246,9 +246,10 @@ class TestLiveTune(unittest.TestCase):
       "list for a choice": ({"speed_profile": ["A"]}, "speed_profile"),
       "unknown choice": ({"gap3_profile": "x"}, "gap3_profile"),
       "too high": ({"accel_max": 2.5}, "accel_max"),
-      "too low": ({"accel_min": -4.0}, "accel_min"),
-      "positive minimum": ({"accel_min": 0.5}, "accel_min"),
-      "jerk too high": ({"jerk_max": 13.0}, "jerk_max"),
+      "accel_min is not tunable": ({"accel_min": -2.0}, "accel_min"),
+      "jerk_max is not tunable": ({"jerk_max": 8.0}, "jerk_max"),
+      "camera_stale_s too low": ({"camera_stale_s": 0.1}, "camera_stale_s"),
+      "huge int": ({"accel_max": 10 ** 400}, "accel_max"),
       "stale limit": ({"camera_stale_s": 30.0}, "camera_stale_s"),
     }
     for name, (obj, key) in cases.items():
@@ -271,6 +272,30 @@ class TestLiveTune(unittest.TestCase):
         out, lines = self.errors(text)
         self.assertEqual(out, TUNED_PARAMS)
         self.assertEqual(len(lines), 1, lines)
+
+  def test_text_that_breaks_the_json_reader_or_the_checks_never_raises(self):
+    # 400-digit int: math.isfinite raises OverflowError; deep nesting: json raises RecursionError
+    for text in ('{"accel_max": %s}' % ("9" * 400), "[" * 50000, '{"a":' * 50000, '{"gap_mix": %s}' % ("[" * 50000)):
+      with self.subTest(text=text[:30]), self.assertLogs("carlog", "ERROR") as cm:
+        self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS)
+        self.assertEqual(len(cm.records), 1)
+
+  def test_a_bad_text_in_mode_2_starts_the_car_with_the_tuned_set(self):
+    for text in ('{"accel_max": %s}' % ("9" * 400), "[" * 50000):
+      with self.subTest(text=text[:30]), self.assertLogs("carlog", "ERROR"):
+        ci = make_car("2", tune=text)
+      self.assertEqual(ci.CC.stock_acc.params, TUNED_PARAMS)
+      data = np.load(freeze.INPUTS)
+      with mock.patch.object(freeze, "make_car", lambda t=text: make_car("2", tune=t)):
+        res = freeze.run_window(freeze.window_steps(data, "follow")[:300])
+      self.assertEqual(res["states"][:, freeze.STATE_COLS.index("faulted")].max(), 0.0)
+      self.assertGreater(len(res["scc"]), 100)
+
+  def test_a_failing_apply_live_tune_does_not_stop_the_start(self):
+    with mock.patch("opendbc.sunnypilot.car.hyundai.stock_acc.controller.apply_live_tune", side_effect=RuntimeError("x")), \
+         self.assertLogs("carlog", "ERROR"):
+      ci = make_car("2", tune="{}")
+    self.assertEqual(ci.CC.stock_acc.params, TUNED_PARAMS)
 
   def test_broken_text(self):
     for text in ("{", "not json", "[1, 2]", "3", '"x"', "null", b"\xff\xfe", '{"a": 1,}'):
@@ -295,7 +320,7 @@ class TestLiveTune(unittest.TestCase):
             for a, b in zip(checked, getattr(params, key), strict=True):
               self.assertTrue(np.allclose(a, b, rtol=0, atol=1e-12))
     for key in ("radar_stale_s", "radar_fault_s", "input_recover_s", "radar_empty_fault_s", "radar_empty_cam_max_lat_m",
-                "radar_empty_cam_max_dist_m"):
+                "radar_empty_cam_max_dist_m", "accel_min", "jerk_max"):
       self.assertNotIn(key, TUNABLE)
 
   def test_the_car_never_faults_on_a_bad_tune(self):

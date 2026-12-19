@@ -300,7 +300,13 @@ class StockLikeAccCarController:
       # controller 2 (the frozen copy) runs DEFAULT_PARAMS; controller 3 (the tuned one) runs TUNED_PARAMS with the live tuning
       # (HyundaiStockAccTune). One target selector and one law per card start (the law keeps the gap-level changes of the drive)
       tuned = stock_like_acc_tuned(CP, CP_SP)
-      params = apply_live_tune(TUNED_PARAMS, get_live_tune()) if tuned else DEFAULT_PARAMS
+      params = DEFAULT_PARAMS
+      if tuned:
+        try:
+          params = apply_live_tune(TUNED_PARAMS, get_live_tune())
+        except Exception:  # apply_live_tune does not raise; the car must start whatever happens
+          carlog.exception("stock-like cruise: live tuning failed")
+          params = TUNED_PARAMS
       # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
       carlog.info({"event": "stock-like cruise start", "controller": "tuned" if tuned else "copy",
                    "params": dataclasses.asdict(params)})

@@ -20,6 +20,8 @@ Windows (all with the mode on, a fresh car interface per window):
               1.5 s (the radar goes stale, the input fault rises and clears)
   stop        a stock-cruise drive (route 000001c0, openpilot did not drive there): the cruise state comes from the unit's own
               frames; the car stops behind a lead and holds (StopReq)
+  restart     the same stock-cruise drive (000001c0), 8 s: the hold ends and the car moves off behind the lead
+  gaspress    route 000001ea, 8 s: following with a gas press (override) and the return to the cruise
 The CAN stored is only the part the interface reads: the addresses its parsers and the mode use (checked at the making: the same
 output as with all CAN).
 """
@@ -42,7 +44,7 @@ PALISADE = CAR.HYUNDAI_PALISADE_2023
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 INPUTS = os.path.join(DATA, "stock_acc_freeze_inputs.npz")
 EXPECTED = os.path.join(DATA, "stock_acc_freeze_expected.npz")
-WINDOWS = ("approach", "follow", "gapchange", "notarget", "lowspeed", "lostradar", "stop")
+WINDOWS = ("approach", "follow", "gapchange", "notarget", "lowspeed", "lostradar", "stop", "restart", "gaspress")
 SCC_ADDRS = (0x420, 0x421, 0x389)
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 LONG_CTRL_STATES = ("off", "pid", "stopping", "starting")  # the index stored in the carControl table
@@ -205,6 +207,36 @@ class TestFreezeStockCopy(unittest.TestCase):
     self.assertGreater(np.max(self.expected["lostradar_states"][:, STATE_COLS.index("radar_stale")]), 0)
     self.assertGreater(np.max(self.expected["lostradar_states"][:, STATE_COLS.index("input_fault")]), 0)
     self.assertEqual(np.max(self.expected["notarget_states"][:, STATE_COLS.index("t_present")]), 0)
+    # restart: the hold (StopReq) is set and then released while the car speeds up; gaspress: the requests are 0 under the override
+    stop = self.expected["restart_states"][:, STATE_COLS.index("stop_req")]
+    self.assertTrue(stop.max() > 0 and stop[-1] == 0, "restart window: hold, then released")
+    self.assertGreater(self.expected["restart_states"][-1, STATE_COLS.index("a_req_value")], 0.5)
+    gas = self.expected["gaspress_states"]
+    self.assertGreater(np.sum(gas[:, STATE_COLS.index("a_req_value")] == 0.0), 20)
+    self.assertGreater(np.max(gas[:, STATE_COLS.index("a_req_value")]), 0.0)
+
+  def test_hold_entry_conditions(self):
+    # StopReq is set only below V_STOPREQ (0.85 m/s) and nearer than 8 m behind a target while the law asks to brake; pinned at both
+    # sides of each limit (a mutation of the 8 m to 9 m, or of the speed, must fail here)
+    from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
+    from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw
+    from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target, TargetSource
+
+    def hold(v, d):
+      law = StockLikeLaw(DEFAULT_PARAMS)
+      ego = Ego(v_wheels_rear=v, v_cluster_mph=v * 2.23694, a_long_esp=0.0)
+      cruise = Cruise(main_on=True, enabled=True, gap=3, set_speed_mph=0.0, set_speed_valid=True)  # set speed below the speed: raw < 0
+      out = None
+      for k in range(30):
+        out = law.update(1.0 + 0.02 * k, Target(True, TargetSource.RADAR, 0, d, 0.0), ego, cruise)
+      return out.stop_req
+    # (the law's input stage lowers the distance by 0.1 m: the limit sits at 8.1 m of the radar's distance)
+    self.assertTrue(hold(0.5, 7.9))
+    self.assertTrue(hold(0.5, 7.0))
+    self.assertFalse(hold(0.5, 8.3))
+    self.assertFalse(hold(0.5, 9.0))
+    self.assertTrue(hold(0.8, 5.0))
+    self.assertFalse(hold(0.9, 5.0))
 
 
 def _add_window_tests():
