@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 
 from opendbc.car import structs
-from opendbc.car.hyundai.hyundaican import TAU_GAP_SET_MAX, hyundai_checksum
+from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.hyundai.hyundaicanfd import RADAR_0x398_GAP_BASE, RADAR_0x398_GAP_DEFAULT, create_radar_aux_messages
 from opendbc.can import CANPacker
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
@@ -91,7 +91,7 @@ class TestCarController(unittest.TestCase):
     self.assertEqual({f[1][5] for f in gap}, {0x65})
     for f in gap:
       self.assertEqual(f[1][0], hyundai_checksum(f[1][1:8]))
-    self.assertEqual(scc12_tau_gap(sends), {TAU_GAP_SET_MAX})
+    self.assertEqual(scc12_tau_gap(sends), {3})  # the literal: the cap is part of what the car is sent
 
   def test_bars_1_to_3_send_what_they_always_sent(self):
     for bar in (1, 2, 3):
@@ -118,7 +118,7 @@ class TestCarController(unittest.TestCase):
     on_3 = run_frames(make_ci(stock_like=False), 3)
     on_4 = run_frames(make_ci(stock_like=False), 4)
     self.assertEqual({f[1][5] for f in radar_gap_frames(on_4)}, {0x5D})
-    self.assertEqual(scc12_tau_gap(on_4), {TAU_GAP_SET_MAX})
+    self.assertEqual(scc12_tau_gap(on_4), {3})  # the literal: the cap is part of what the car is sent
     for x, y in zip(on_3, on_4, strict=True):
       self.assertEqual(non_scc(x), non_scc(y))
 
