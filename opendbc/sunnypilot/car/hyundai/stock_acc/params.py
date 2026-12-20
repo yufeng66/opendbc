@@ -207,8 +207,10 @@ DEFAULT_PARAMS = StockAccParams(hard_brake_v5=True)  # law version 5 (user decis
 # the tuned controller's set (inherits hard_brake_v5 from the copy); the tuning features and their values come here (see the RULE above)
 TUNED_PARAMS = replace(
   DEFAULT_PARAMS,
-  # following distance: level 1 = stock 1; level 2 = 2/3 stock 2 + 1/3 stock 1; level 3 = 1/2 stock 2 + 1/2 stock 3; level 4 = stock 4
-  gap_mix=((1.0, 0.0, 0.0, 0.0), (1 / 3, 2 / 3, 0.0, 0.0), (0.0, 0.5, 0.5, 0.0), (0.0, 0.0, 0.0, 1.0)),
+  # following distance (user decision 12-20; 12-19 had 1/3 + 2/3, 1/2 + 1/2 and stock 4 alone for levels 2-4):
+  # level 1 = stock 1; level 2 = 44 % stock 1 + 56 % stock 2; level 3 = 36 % stock 2 + 64 % stock 3; level 4 = 50 % stock 3 + 50 % stock 4
+  # (time gaps at 25 / 45 / 65 mph, level 3 'flat': 1.48 / 1.37 / 1.35 s, 1.92 / 1.85 / 1.83 s, 2.37 / 2.49 / 2.47 s)
+  gap_mix=((1.0, 0.0, 0.0, 0.0), (0.44, 0.56, 0.0, 0.0), (0.0, 0.36, 0.64, 0.0), (0.0, 0.0, 0.5, 0.5)),
   # level 3 always uses stock level 3's "flat" profile (the level-3 distance of the drive's start), also after the driver changed the
   # gap level in the drive (the copy's 'auto' switches to the "rise" profile then)
   gap3_profile='flat',

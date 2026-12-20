@@ -12,7 +12,7 @@ from opendbc.car.hyundai.hyundaican import TAU_GAP_SET_MAX, hyundai_checksum
 from opendbc.car.hyundai.hyundaicanfd import RADAR_0x398_GAP_BASE, RADAR_0x398_GAP_DEFAULT, create_radar_aux_messages
 from opendbc.can import CANPacker
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target, TargetSource
 from opendbc.sunnypilot.car.hyundai.tests.test_stock_like_acc import MS, Sequence, decode_scc, make_ci, non_scc
@@ -150,7 +150,8 @@ class TestLawAtBar4(unittest.TestCase):
         out = None
         for i in range(30):
           out = law.update(i * 0.02, tgt, ego(v), cruise(4))
-        want = gap_policy(v, 4)  # TUNED_PARAMS: gap_mix row 4 is the stock level 4 alone
+        # tuned: gap_mix row 4 = 50 % stock 3 + 50 % stock 4 (12-20)
+        want = gap_policy(v, 4) if params is DEFAULT_PARAMS else gap_policy_mix(v, 4, TUNED_PARAMS.gap_mix[3], "flat")
         self.assertAlmostEqual(out.ref_distance, want, delta=0.06, msg=(params is DEFAULT_PARAMS, v))
         law3 = StockLikeLaw(params)
         for i in range(30):

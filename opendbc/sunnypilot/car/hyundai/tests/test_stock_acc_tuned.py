@@ -189,9 +189,27 @@ class TestGapMix(unittest.TestCase):
         mix = {lvl: gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], prof) for lvl in (1, 2, 3, 4)}
         with self.subTest(v=v, profile=prof):
           self.assertEqual(mix[1], g[1])
-          self.assertAlmostEqual(mix[2], 2 / 3 * g[2] + 1 / 3 * g[1], places=9)
-          self.assertAlmostEqual(mix[3], 0.5 * g[2] + 0.5 * g[3], places=9)
-          self.assertEqual(mix[4], g[4])
+          self.assertAlmostEqual(mix[2], 0.44 * g[1] + 0.56 * g[2], places=9)
+          self.assertAlmostEqual(mix[3], 0.36 * g[2] + 0.64 * g[3], places=9)
+          self.assertAlmostEqual(mix[4], 0.5 * g[3] + 0.5 * g[4], places=9)
+
+  def test_the_tuned_mix_is_the_users_of_12_20(self):
+    # a literal pin: level 1 = stock 1; 2 = 44 % stock 1 + 56 % stock 2; 3 = 36 % stock 2 + 64 % stock 3; 4 = 50 % stock 3 + 50 % stock 4
+    self.assertEqual(TUNED_PARAMS.gap_mix, ((1.0, 0.0, 0.0, 0.0), (0.44, 0.56, 0.0, 0.0), (0.0, 0.36, 0.64, 0.0), (0.0, 0.0, 0.5, 0.5)))
+    for row in TUNED_PARAMS.gap_mix:
+      self.assertAlmostEqual(sum(row), 1.0, places=12)
+    # the live tune accepts the rows as they stand (and the copy's identity mix stays what it was)
+    out = apply_live_tune(TUNED_PARAMS, json.dumps({"gap_mix": [list(r) for r in TUNED_PARAMS.gap_mix]}))
+    self.assertEqual(out.gap_mix, TUNED_PARAMS.gap_mix)
+    self.assertEqual(IDENTITY_GAP_MIX, ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
+
+  def test_the_tuned_time_gaps_at_the_car_start_profile(self):
+    # seconds of speed, level 3 'flat' (the car start's level 3): the numbers of the 12-20 decision
+    want = {25: (1.48, 1.92, 2.37), 45: (1.37, 1.85, 2.49), 65: (1.35, 1.83, 2.47)}
+    for mph, secs in want.items():
+      v = mph * 0.44704
+      for lvl, sec in zip((2, 3, 4), secs, strict=True):
+        self.assertAlmostEqual(gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], "flat") / v, sec, delta=0.01, msg=(mph, lvl))
 
   def test_identity_is_the_stock_distance(self):
     for v in self.SPEEDS:
@@ -216,7 +234,7 @@ class TestGapMix(unittest.TestCase):
     for k, gap in enumerate((3, 2, 3, 1, 3)):
       refs.append(law.update(1.0 + 0.02 * k, tgt, ego, Cruise(main_on=True, enabled=True, gap=gap, set_speed_mph=70.0,
                                                                set_speed_valid=True)).ref_distance)
-    flat = 0.5 * gap_policy(28.0, 2, "flat") + 0.5 * gap_policy(28.0, 3, "flat")
+    flat = 0.36 * gap_policy(28.0, 2, "flat") + 0.64 * gap_policy(28.0, 3, "flat")
     self.assertAlmostEqual(refs[0], flat, places=9)
     self.assertAlmostEqual(refs[2], flat, places=9)
     self.assertAlmostEqual(refs[4], flat, places=9)
@@ -229,13 +247,13 @@ class TestGapMix(unittest.TestCase):
     out_flat = law.update(1.0, tgt, ego, Cruise(main_on=True, enabled=True, gap=3, set_speed_mph=70.0, set_speed_valid=True))
     law.update(1.02, tgt, ego, Cruise(main_on=True, enabled=True, gap=2, set_speed_mph=70.0, set_speed_valid=True))
     out_rise = law.update(1.04, tgt, ego, Cruise(main_on=True, enabled=True, gap=3, set_speed_mph=70.0, set_speed_valid=True))
-    self.assertAlmostEqual(out_flat.ref_distance, 0.5 * gap_policy(28.0, 2, "flat") + 0.5 * gap_policy(28.0, 3, "flat"), places=9)
-    self.assertAlmostEqual(out_rise.ref_distance, 0.5 * gap_policy(28.0, 2, "rise") + 0.5 * gap_policy(28.0, 3, "rise"), places=9)
+    self.assertAlmostEqual(out_flat.ref_distance, 0.36 * gap_policy(28.0, 2, "flat") + 0.64 * gap_policy(28.0, 3, "flat"), places=9)
+    self.assertAlmostEqual(out_rise.ref_distance, 0.36 * gap_policy(28.0, 2, "rise") + 0.64 * gap_policy(28.0, 3, "rise"), places=9)
     self.assertGreater(out_rise.ref_distance, out_flat.ref_distance)
 
-  def test_the_tuned_distance_is_shorter_at_levels_2_and_3_and_the_same_at_1_and_4(self):
+  def test_the_tuned_distance_is_shorter_at_levels_2_3_and_4_and_the_same_at_1(self):
     for v in (5.0, 15.0, 30.0):
-      for lvl, shorter in ((1, False), (2, True), (3, True), (4, False)):
+      for lvl, shorter in ((1, False), (2, True), (3, True), (4, True)):
         c, t = gap_policy(v, lvl, "flat"), gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], "flat")
         self.assertTrue(t < c if shorter else t == c, (v, lvl, c, t))
 
