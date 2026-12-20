@@ -438,6 +438,33 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
 }
 
 
+# keys of the live tune that only the planner reads (controller 4's stop-point target and early braking, stock_acc_stop_target.py in the
+# superproject): the card side checks their type (an error line for a wrong one) and changes nothing
+PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
+  "stop_target": _bool(),
+  "early_brake": _bool(),
+}
+
+
+def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:
+  """(stop_target, early_brake) for this live-tune text: both on unless the tune says false for the key. The planner asks this of the param
+  HyundaiStockAccTune at its start. An invalid or missing tune, or a value that is not true / false, gives the default (on) for that key."""
+  out = {"stop_target": True, "early_brake": True}
+  if isinstance(text, bytes):
+    text = text.decode("utf-8", errors="replace")
+  if text is None or not text.strip():
+    return True, True
+  try:
+    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+  except Exception:  # RecursionError and others: the default
+    return True, True
+  if isinstance(tune, dict):
+    for key in out:
+      if key in tune and isinstance(tune[key], bool):
+        out[key] = tune[key]
+  return out["stop_target"], out["early_brake"]
+
+
 def urgent_from_tune(text: str | bytes | None) -> bool:
   """Whether controller 4's urgent braking is on for this live-tune text: on unless the tune says {"urgent": false}. The planner and the car
   controller both ask this of the param HyundaiStockAccTune at their start, so they agree. An invalid or missing tune gives the default (on)."""
@@ -473,6 +500,12 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
   valid = {f.name for f in fields(base)}
   changes = {}
   for key, value in tune.items():
+    if key in PLANNER_KEYS:
+      try:
+        PLANNER_KEYS[key](value)
+      except ValueError as e:
+        carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e)})
+      continue
     check = TUNABLE.get(key)
     if check is None or key not in valid:
       carlog.error({"event": "stock-like cruise tune ignored", "key": key,
