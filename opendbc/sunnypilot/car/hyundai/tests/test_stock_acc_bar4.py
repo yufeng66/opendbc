@@ -1,0 +1,177 @@
+"""
+Bar 4 of the stock-like cruise (HyundaiStockLikeAcc 1-3), the car side: the law reads bar 4 as the car's level 4, the cruise frame keeps the SCC12
+TauGapSet at 3 at most, and the emulated radar's 0x398 frame carries the bar in its gap field (byte 5 = 0x45 | bar << 3, as the car's own radar
+sends it) at bar 4 only. Bars 1-3 send what they always sent.
+"""
+import copy
+import unittest
+from types import SimpleNamespace
+
+from opendbc.car import structs
+from opendbc.car.hyundai.hyundaican import TAU_GAP_SET_MAX, hyundai_checksum
+from opendbc.car.hyundai.hyundaicanfd import RADAR_0x398_GAP_BASE, RADAR_0x398_GAP_DEFAULT, create_radar_aux_messages
+from opendbc.can import CANPacker
+from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target, TargetSource
+from opendbc.sunnypilot.car.hyundai.tests.test_stock_like_acc import MS, Sequence, decode_scc, make_ci, non_scc
+
+LongCtrlState = structs.CarControl.Actuators.LongControlState
+MPH = 0.44704
+RADAR_GAP_ADDR = 0x398
+
+
+def controls(bar, engaged=True):
+  CC = structs.CarControl()
+  CC.enabled = engaged
+  CC.longActive = engaged
+  CC.latActive = engaged
+  CC.actuators.longControlState = LongCtrlState.pid if engaged else LongCtrlState.off
+  CC.hudControl.leadDistanceBars = bar
+  CC.hudControl.setSpeed = 25.0
+  return CC.as_reader(), structs.CarControlSP()
+
+
+def run_frames(ci, bar, n=60, engaged=True, k0=0):
+  """n card steps with the bar as hudControl.leadDistanceBars; every frame sent"""
+  seq = Sequence()
+  sends = []
+  for k in range(k0, k0 + n):
+    ci.update(seq.packets(k))
+    CC, CC_SP = controls(bar, engaged)
+    sends.append(ci.apply(CC, copy.deepcopy(CC_SP), (k + 1) * 10 * MS)[1])
+    ci.update_after_send()
+  return sends
+
+
+def radar_gap_frames(sends):
+  return [s for step in sends for s in step if s[0] == RADAR_GAP_ADDR]
+
+
+def scc12_tau_gap(sends):
+  return {d["SCC12"]["TauGapSet"] for step in sends if (d := decode_scc(step))}
+
+
+class TestRadarFrame(unittest.TestCase):
+  def gap_byte(self, bars):
+    packer = CANPacker("hyundai_palisade_2023_generated")
+    frames = [m for f in range(10) for m in create_radar_aux_messages(packer, SimpleNamespace(ECAN=1), f, bars) if m[0] == RADAR_GAP_ADDR]
+    self.assertEqual(len(frames), 2)  # 20 Hz at the 100 Hz card step: frames 0 and 5
+    return {f[1][5] for f in frames}, frames
+
+  def test_the_gap_field_formula_is_the_cars_own_values(self):
+    # 0x4d, 0x55, 0x5d, 0x65 of bars 1-4 in the car's own radar frames (route 0000016d, segments 48-58)
+    self.assertEqual([RADAR_0x398_GAP_BASE | b << 3 for b in (1, 2, 3, 4)], [0x4D, 0x55, 0x5D, 0x65])
+    self.assertEqual(RADAR_0x398_GAP_DEFAULT, 0x5D)
+
+  def test_the_default_is_bar_3_as_always(self):
+    self.assertEqual(self.gap_byte(None)[0], {0x5D})
+
+  def test_each_bar_sets_the_gap_field_alone(self):
+    ref = self.gap_byte(None)[1]
+    for bars, byte in ((1, 0x4D), (2, 0x55), (3, 0x5D), (4, 0x65)):
+      got, frames = self.gap_byte(bars)
+      self.assertEqual(got, {byte})
+      for a, b in zip(ref, frames, strict=True):
+        self.assertEqual(a[1][1:5] + a[1][6:], b[1][1:5] + b[1][6:])  # no other byte moves, except the checksum in byte 0
+        self.assertEqual(b[1][0], hyundai_checksum(b[1][1:8]), bars)
+
+  def test_a_bar_outside_1_to_4_is_the_default(self):
+    for bars in (0, 5, -1, 255):
+      self.assertEqual(self.gap_byte(bars)[0], {0x5D})
+
+
+class TestCarController(unittest.TestCase):
+  def test_bar_4_goes_to_the_radar_frame_and_scc12_stays_at_3(self):
+    ci = make_ci(stock_like=True)
+    sends = run_frames(ci, 4)
+    gap = radar_gap_frames(sends)
+    self.assertGreaterEqual(len(gap), 10)
+    self.assertEqual({f[1][5] for f in gap}, {0x65})
+    for f in gap:
+      self.assertEqual(f[1][0], hyundai_checksum(f[1][1:8]))
+    self.assertEqual(scc12_tau_gap(sends), {TAU_GAP_SET_MAX})
+
+  def test_bars_1_to_3_send_what_they_always_sent(self):
+    for bar in (1, 2, 3):
+      with self.subTest(bar=bar):
+        sends = run_frames(make_ci(stock_like=True), bar)
+        self.assertEqual({f[1][5] for f in radar_gap_frames(sends)}, {0x5D})
+        self.assertEqual(scc12_tau_gap(sends), {bar})
+
+  def test_only_the_radar_gap_byte_and_the_cruise_frame_differ_between_bar_3_and_4(self):
+    a, b = make_ci(stock_like=True), make_ci(stock_like=True)
+    s3, s4 = run_frames(a, 3), run_frames(b, 4)
+    for k, (x, y) in enumerate(zip(s3, s4, strict=True)):
+      x, y = non_scc(x), non_scc(y)
+      self.assertEqual(len(x), len(y))
+      for fx, fy in zip(x, y, strict=True):
+        if fx[0] == RADAR_GAP_ADDR:
+          self.assertEqual(fx[1][1:5] + fx[1][6:], fy[1][1:5] + fy[1][6:], k)
+          self.assertEqual((fx[1][5], fy[1][5]), (0x5D, 0x65))
+        else:
+          self.assertEqual(fx, fy, k)
+
+  def test_without_the_stock_like_cruise_bar_4_changes_nothing(self):
+    # bar 4 cannot reach the car there (controlsd), but the car code must not change a frame if it did
+    on_3 = run_frames(make_ci(stock_like=False), 3)
+    on_4 = run_frames(make_ci(stock_like=False), 4)
+    self.assertEqual({f[1][5] for f in radar_gap_frames(on_4)}, {0x5D})
+    self.assertEqual(scc12_tau_gap(on_4), {TAU_GAP_SET_MAX})
+    for x, y in zip(on_3, on_4, strict=True):
+      self.assertEqual(non_scc(x), non_scc(y))
+
+  def test_a_faulted_mode_sends_the_default_gap_byte(self):
+    ci = make_ci(stock_like=True)
+    ci.CC.stock_acc.latch_fault("test")
+    self.assertEqual({f[1][5] for f in radar_gap_frames(run_frames(ci, 4))}, {0x5D})
+
+  def test_bar_4_while_not_engaged_is_sent_too(self):
+    # the cluster shows the bar before engagement; the cruise frame reads the same value
+    sends = run_frames(make_ci(stock_like=True), 4, engaged=False)
+    self.assertEqual({f[1][5] for f in radar_gap_frames(sends)}, {0x65})
+
+
+def ego(v):
+  return Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH)
+
+
+def cruise(gap):
+  return Cruise(enabled=True, long_active=True, main_on=True, gap=gap, set_speed_mph=90.0)
+
+
+class TestLawAtBar4(unittest.TestCase):
+  def test_the_reference_distance_is_the_cars_level_4(self):
+    for params in (DEFAULT_PARAMS, TUNED_PARAMS):
+      for v in (6.0, 11.0, 15.0, 20.0):
+        law = StockLikeLaw(params)
+        tgt = Target(True, TargetSource.RADAR, 1, 3.0 * v, 0.0)
+        out = None
+        for i in range(30):
+          out = law.update(i * 0.02, tgt, ego(v), cruise(4))
+        want = gap_policy(v, 4)  # TUNED_PARAMS: gap_mix row 4 is the stock level 4 alone
+        self.assertAlmostEqual(out.ref_distance, want, delta=0.06, msg=(params is DEFAULT_PARAMS, v))
+        law3 = StockLikeLaw(params)
+        for i in range(30):
+          out3 = law3.update(i * 0.02, tgt, ego(v), cruise(3))
+        self.assertGreater(out.ref_distance, out3.ref_distance + 1.0)
+
+  def test_bar_4_distance_in_seconds(self):
+    # 2.7 s at 25 mph and 3.0 s from 45 mph (the car's own data to 20 m/s; flat in time above)
+    self.assertAlmostEqual(gap_policy(25 * MPH, 4) / (25 * MPH), 2.7, delta=0.05)
+    self.assertAlmostEqual(gap_policy(45 * MPH, 4) / (45 * MPH), 3.0, delta=0.02)
+    self.assertAlmostEqual(gap_policy(30.0, 4) / 30.0, 3.0, delta=0.02)
+
+  def test_a_level_5_is_not_a_level(self):
+    law = StockLikeLaw(DEFAULT_PARAMS)
+    tgt = Target(True, TargetSource.RADAR, 1, 40.0, 0.0)
+    for i in range(10):
+      law.update(i * 0.02, tgt, ego(15.0), cruise(4))
+    self.assertEqual(law.last_gap, 4)
+    law.update(0.5, tgt, ego(15.0), cruise(5))
+    self.assertEqual(law.last_gap, 4)  # a level outside 1-4 keeps the last valid one
+
+
+if __name__ == "__main__":
+  unittest.main()

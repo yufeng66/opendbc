@@ -4,6 +4,10 @@ from opendbc.car.hyundai.values import CAR, HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.escc import EnhancedSmartCruiseControl
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import LeadData
 
+# The blended SCC12 TauGapSet field gets bars 1-3 only. Bar 4 (stock-like cruise) goes to the gap field of RADAR_0x398 instead, where the car's own
+# radar sends 1-4; the car's own SCC12 shows 6, 7, 0, 1 there for bars 1-4 (bar minus 3), never 4, so a 4 here is a value nobody has sent.
+TAU_GAP_SET_MAX = 3
+
 hyundai_checksum = mk_crc8_fun(CRC8J1850, init_crc=0xFD, xor_out=0xDF)
 
 
@@ -155,7 +159,7 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
     values = {
       "MainMode_ACC": 1 if main_cruise_enabled else 0,
       "ACCMode_Inactive": 0 if enabled else 1,
-      "TauGapSet": hud_control.leadDistanceBars,
+      "TauGapSet": min(hud_control.leadDistanceBars, TAU_GAP_SET_MAX),
       "VSetDis": set_speed if main_cruise_enabled else 0,
       "ACC_ObjDist": int(lead_data.lead_distance),
       "ACCMode": 2 if enabled and long_override else 1 if enabled else 0,

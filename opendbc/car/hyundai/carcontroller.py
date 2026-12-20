@@ -241,7 +241,8 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
         # blended cars: ego data for the front radar; engaged as in the SCC12 openpilot sends (ACCMode)
         can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, can_canfd_blended, CS, CC.enabled))
         if can_canfd_blended and not self.ESCC.enabled:
-          can_sends.extend(hyundaicanfd.create_radar_aux_messages(self.packer, self.CAN, self.frame))
+          can_sends.extend(hyundaicanfd.create_radar_aux_messages(self.packer, self.CAN, self.frame,
+                                                                     StockLikeAccCarController.stock_acc_radar_distance_bars(self, hud_control)))
       elif not self.ccnc_lfa_steering:
         can_sends.extend(hyundaicanfd.create_fca_warning_light(self.packer, self.CAN, self.frame))
       if self.frame % 2 == 0:

@@ -199,7 +199,9 @@ def gap_policy(v, level, profile3='rise', fit=None):
   """reference (desired) distance in m for speed v (m/s) and gap level 1-4, as the unit sends it in 0x421 ObjDist_Ref.
   Level 3 has two profiles: 'flat' (about 1.98 s at every speed) while level 3 is still the level the car started with, and
   'rise' (1.6 s in town rising to 2.16 s at 28 m/s) once the driver has changed the gap level in this drive (StockAccel tracks it).
-  GAP_SCALE multiplies the speed-dependent part."""
+  GAP_SCALE multiplies the speed-dependent part.
+  Level 4 (bar 4) rests on 0.17 h of the car's own data, up to 20 m/s (ref4_vmax): 2.7 s at 25 mph rising to 3.0 s at 45 mph; above that the
+  table holds the time gap at 3.0 s (not measured there). openpilot sends bar 4 in the stock-like cruise only (distance_bar.py in selfdrived)."""
   f = fit or _FIT
   key = 'ref%d' % level if level != 3 else ('ref3' if profile3 == 'rise' else 'ref3flat')
   kn = f['ref_v']
@@ -666,9 +668,10 @@ class StockLikeLaw(AccLaw):
     vset_mph  Cruise.set_speed_mph: the VSetDis value the car controller sends (integer, in the cluster's unit), in mph. While
               openpilot's set speed is unset (Cruise.set_speed_valid False: 255 km/h, the first frames of an engagement) the
               current cluster speed is the set speed (not in the reference: the unit never sends an unset set speed)
-    gap_level Cruise.gap: hudControl.leadDistanceBars (the TauGapSet the car controller sends). A level outside 1-4 (not
-              expected: openpilot sends 1-3) is replaced by the last valid level of this law, or level 3 before any (not in the
-              reference; such a level does not count as a change of the gap level)
+    gap_level Cruise.gap: hudControl.leadDistanceBars (bars 1-3 are also the TauGapSet the car controller sends; bar 4 goes to the gap
+              field of the radar's 0x398 frame). A level outside 1-4 (not expected: openpilot sends 1-4 in this mode) is replaced by the
+              last valid level of this law, or level 3 before any (not in the reference; such a level does not count as a change of the
+              gap level)
     gas       Ego.gas_pressed: carState.gasPressed = EMS16 CF_Ems_AclAct on this car
     brake     Ego.driver_braking: TCS13 DriverBraking (the reference does not use it)
     target    the target of the mode (present, raw LONG_DIST and REL_SPEED of the track at the latest radar cycle, held
