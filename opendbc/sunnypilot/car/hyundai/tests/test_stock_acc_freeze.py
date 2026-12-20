@@ -36,6 +36,8 @@ Windows (all with the mode on, a fresh car interface per window):
               frames; the car stops behind a lead and holds (StopReq)
   restart     the same stock-cruise drive (000001c0), 8 s: the hold ends and the car moves off behind the lead
   gaspress    route 000001ea, 8 s: following with a gas press (override) and the return to the cruise
+12-20: the SCC12 following-distance field (bits 37-40) is now the car's own bar + 5 instead of min(bar, 3). The stored file stays as it is;
+load_expected() maps its SCC12 frames to the new encoding (that field and the checksum only), so every other bit is still compared as stored.
 The CAN stored is only the part the interface reads: the addresses its parsers and the mode use (checked at the making: the same
 output as with all CAN).
 """
@@ -49,6 +51,7 @@ import numpy as np
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.hyundai.values import CAR
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS
 from opendbc.sunnypilot.car.hyundai.values import RadarType
@@ -161,6 +164,31 @@ def pack_output(res):
               acc_faulted=res["acc_faulted"])
 
 
+def load_expected():
+  """The stored expected data with the SCC12 following-distance field in today's encoding (12-20). The file was made when the blended SCC12 sent
+  min(bar, 3) in bits 37-40; the car controller now sends the car's own bar + 5 there (hyundaican.blended_scc12_tau_gap). The file is not
+  regenerated: every stored SCC12 frame gets its field + 5 (the windows have bars 1-3 only; a stored 0 stays 0) and the checksum of bytes 1-7 again,
+  and every other bit and every other array stay as stored, so a difference anywhere else still fails."""
+  raw = np.load(EXPECTED)
+  out = {k: raw[k] for k in raw.files}
+  for name in WINDOWS:
+    dat = out[f"{name}_scc_dat"].copy()
+    addrs, lens = out[f"{name}_scc_addr"], out[f"{name}_scc_len"]
+    starts = np.concatenate([[0], np.cumsum(lens, dtype=np.int64)])
+    for i in np.flatnonzero(addrs == 0x421):
+      frame = bytearray(dat[starts[i]:starts[i + 1]].tobytes())
+      x = int.from_bytes(frame, "little")
+      old = (x >> 37) & 0xF
+      assert old <= 3, (name, i, old)
+      if old:
+        x = (x & ~(0xF << 37)) | ((old + 5) << 37)
+        frame = bytearray(x.to_bytes(len(frame), "little"))
+        frame[0] = hyundai_checksum(bytes(frame[1:8]))
+      dat[starts[i]:starts[i + 1]] = np.frombuffer(bytes(frame), np.uint8)
+    out[f"{name}_scc_dat"] = dat
+  return out
+
+
 # the parameters of the copy, as pinned at the freeze (every field that existed then). Fields added later are not listed here: their
 # off value is the copy's behavior, which the replay above proves byte for byte.
 PINNED_PARAMS = dict(
@@ -173,7 +201,7 @@ class TestFreezeStockCopy(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
     cls.inputs = np.load(INPUTS)
-    cls.expected = np.load(EXPECTED)
+    cls.expected = load_expected()
 
   def test_default_params_are_the_pinned_literal(self):
     fields = {f.name: getattr(DEFAULT_PARAMS, f.name) for f in dataclasses.fields(DEFAULT_PARAMS)}

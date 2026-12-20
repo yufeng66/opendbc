@@ -139,7 +139,7 @@ class TestTunedSet(unittest.TestCase):
     # the freeze test's windows with the tuned controller, its tuning fields set to their off values by the live tuning: same
     # cruise frames, targets and state as the stored copy
     data = np.load(freeze.INPUTS)
-    expected = np.load(freeze.EXPECTED)
+    expected = freeze.load_expected()
     off = json.dumps({"gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False, **TUNING_OFF})
     with mock.patch.object(freeze, "make_car", lambda: make_car("2", tune=off)):
       for name in freeze.WINDOWS:
@@ -151,7 +151,7 @@ class TestTunedSet(unittest.TestCase):
     # controller 3 with every tuning off and {"hard_brake_v5": false}: the cruise frames, targets and state of the copy with the term off
     # (version 4, the copy as it was frozen); the stored data of the freeze test is version 5, so the windows with hard braking differ from it
     data = np.load(freeze.INPUTS)
-    expected = np.load(freeze.EXPECTED)
+    expected = freeze.load_expected()
     v4 = dataclasses.replace(DEFAULT_PARAMS, hard_brake_v5=False)
     off = json.dumps({"hard_brake_v5": False, "gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False, **TUNING_OFF})
     self.assertFalse(apply_live_tune(TUNED_PARAMS, off).hard_brake_v5)

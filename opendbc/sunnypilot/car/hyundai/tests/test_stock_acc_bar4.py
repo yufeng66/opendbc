@@ -1,16 +1,20 @@
 """
-Bar 4 of the stock-like cruise (HyundaiStockLikeAcc 1-3), the car side: the law reads bar 4 as the car's level 4, the cruise frame keeps the SCC12
-TauGapSet at 3 at most, and the emulated radar's 0x398 frame carries the bar in its gap field (byte 5 = 0x45 | bar << 3, as the car's own radar
-sends it) at bar 4 only. Bars 1-3 send what they always sent.
+Bar 4 of the stock-like cruise (HyundaiStockLikeAcc 1-3), the car side: the law reads bar 4 as the car's level 4, the cruise frame sends the SCC12
+TauGapSet (bits 37-40, 4 bits) as the car's own cruise does, bar + 5 = 6, 7, 8, 9 for bars 1-4, and the emulated radar's 0x398 frame carries the bar in
+its gap field (byte 5 = 0x45 | bar << 3, as the car's own radar sends it) at bar 4 only. Bars 1-3 send what they always sent in 0x398.
 """
 import copy
 import unittest
 from types import SimpleNamespace
 
 from opendbc.car import structs
+from opendbc.car.hyundai import hyundaican
 from opendbc.car.hyundai.hyundaican import hyundai_checksum
+from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.hyundai.hyundaicanfd import RADAR_0x398_GAP_BASE, RADAR_0x398_GAP_DEFAULT, create_radar_aux_messages
 from opendbc.can import CANPacker
+from opendbc.can.dbc import DBC
+from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanLeadData
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
@@ -82,8 +86,114 @@ class TestRadarFrame(unittest.TestCase):
       self.assertEqual(self.gap_byte(bars)[0], {0x5D})
 
 
+# What hyundaican sent before the 4-bit field (HEAD 54461dad6), for the inputs of blended_frames()/classic_frames() below: the blended SCC12 0x421 at
+# bars 1-3 (bar 4 was sent as 3), and the classic SCC11 0x420, SCC12 0x421 and SCC14 0x389 at bars 1-4 of a classic CAN Hyundai (no change expected).
+OLD_BLENDED_SCC12 = {1: "a7704a19208c0000", 2: "79704a19408c0000", 3: "33704a19608c0000", 4: "33704a19608c0000"}
+CLASSIC_FRAMES = {
+  1: {0x420: "514649c894526900", 0x421: "00200027e4841105", 0x389: "00a0280001080004"},
+  2: {0x420: "514651c894526900", 0x421: "00200027e4841105", 0x389: "00a0280001080004"},
+  3: {0x420: "514659c894526900", 0x421: "00200027e4841105", 0x389: "00a0280001080004"},
+  4: {0x420: "514661c894526900", 0x421: "00200027e4841105", 0x389: "00a0280001080004"},
+}
+SET_SPEED = 70
+NO_TAU_GAP = ~(0xF << 37) & ((1 << 64) - 1)  # every bit of the 8 bytes but the SCC12 following-distance field
+NO_TAU_GAP_NO_CHECKSUM = NO_TAU_GAP & ~0xFF
+
+
+def tuning_args():
+  return SimpleNamespace(desired_accel=0.4, actual_accel=0.4, jerk_upper=1.0, jerk_lower=0.5, comfort_band_upper=0.0, comfort_band_lower=0.0,
+                         stopping=False)
+
+
+def blended_frames(bar, enabled=True, main=True):
+  CP = SimpleNamespace(flags=HyundaiFlags.CAN_CANFD_BLENDED.value)
+  frames = hyundaican.create_acc_commands_can_canfd_blended(
+    CANPacker("hyundai_palisade_2023_generated"), enabled, 0.4, 1.0, 7, CanLeadData(4, 33.3, -1.5, True), SimpleNamespace(leadDistanceBars=bar),
+    SET_SPEED, False, False, False, CP, main, tuning_args(), SimpleNamespace(ECAN=1), 20.0)
+  return {addr: dat for addr, dat, _ in frames}
+
+
+def classic_frames(bar):
+  frames = hyundaican.create_acc_commands(
+    CANPacker("hyundai_can_generated"), True, 0.4, 1.0, 5, CanLeadData(4, 33.3, -1.5, True), SimpleNamespace(leadDistanceBars=bar),
+    SET_SPEED, False, False, False, SimpleNamespace(flags=0), True, tuning_args())
+  return {addr: dat for addr, dat, _ in frames}
+
+
+def as_int(dat):
+  return int.from_bytes(dat, "little")
+
+
+class TestScc12TauGap(unittest.TestCase):
+  """The blended Palisade's SCC12 following-distance field: bits 37-40, the car's own bar + 5 (6, 7, 8, 9 for bars 1-4)"""
+
+  def test_the_dbc_field_is_4_bits_wide(self):
+    sig = DBC("hyundai_palisade_2023_generated").name_to_msg["SCC12"].sigs["TauGapSet"]
+    self.assertEqual((sig.start_bit, sig.size), (37, 4))
+
+  def test_bars_1_to_4_pack_6_7_8_9_in_bits_37_to_40(self):
+    for bar in (1, 2, 3, 4):
+      with self.subTest(bar=bar):
+        dat = blended_frames(bar)[0x421]
+        self.assertEqual((as_int(dat) >> 37) & 0xF, bar + 5)  # read by hand, not by the DBC
+        self.assertEqual(dat[4] >> 5, (bar + 5) & 7)  # bits 37-39 of byte 4
+        self.assertEqual(dat[5] & 1, (bar + 5) >> 3)  # bit 40 is the low bit of byte 5
+
+  def test_nothing_else_in_the_frame_moves_with_the_bar(self):
+    # bytes 1-3 and 6-7, VSetDis from bit 41, and the other bits of bytes 4-5 are the same at every bar; byte 0 is the checksum of bytes 1-7
+    ref = as_int(blended_frames(1)[0x421]) & NO_TAU_GAP_NO_CHECKSUM
+    for bar in (1, 2, 3, 4):
+      dat = blended_frames(bar)[0x421]
+      self.assertEqual(as_int(dat) & NO_TAU_GAP_NO_CHECKSUM, ref, bar)
+      self.assertEqual((as_int(dat) >> 41) & 0xFF, SET_SPEED, bar)
+      self.assertEqual(dat[0], hyundai_checksum(dat[1:8]), bar)
+      self.assertEqual(dat[1:4].hex() + dat[6:].hex(), "704a190000", bar)  # the golden: counter, objects distance, modes, stop request
+
+  def test_only_the_field_and_the_checksum_differ_from_the_frames_sent_before(self):
+    for bar in (1, 2, 3):
+      old = as_int(bytes.fromhex(OLD_BLENDED_SCC12[bar]))
+      new = as_int(blended_frames(bar)[0x421])
+      self.assertEqual(old & NO_TAU_GAP_NO_CHECKSUM, new & NO_TAU_GAP_NO_CHECKSUM, bar)
+      self.assertEqual((old >> 37) & 0xF, bar)  # what was sent
+      self.assertEqual((new >> 37) & 0xF, bar + 5)
+    # bar 4 was sent as 3
+    self.assertEqual((as_int(bytes.fromhex(OLD_BLENDED_SCC12[4])) >> 37) & 0xF, 3)
+
+  def test_the_other_cruise_frames_do_not_move(self):
+    # SCC11 0x420 and SCC14 0x389 do not carry the bar: they are the same at every bar
+    ref = blended_frames(1)
+    for bar in (2, 3, 4):
+      got = blended_frames(bar)
+      self.assertEqual((got[0x420], got[0x389]), (ref[0x420], ref[0x389]), bar)
+
+  def test_the_bar_is_sent_in_every_state_also_while_idle(self):
+    # the car's own cruise sends 0 while idle; openpilot sends the bar + 5 (open point)
+    for enabled, main in ((True, True), (False, True), (False, False)):
+      for bar in (1, 2, 3, 4):
+        self.assertEqual((as_int(blended_frames(bar, enabled, main)[0x421]) >> 37) & 0xF, bar + 5, (enabled, main, bar))
+
+  def test_a_bar_outside_1_to_4_keeps_the_old_values(self):
+    self.assertEqual(hyundaican.blended_scc12_tau_gap(0), 0)
+    for bar in (5, 7, 255):
+      self.assertEqual(hyundaican.blended_scc12_tau_gap(bar), 3)
+      self.assertEqual((as_int(blended_frames(bar)[0x421]) >> 37) & 0xF, 3)
+    self.assertEqual((as_int(blended_frames(0)[0x421]) >> 37) & 0xF, 0)
+
+  def test_a_classic_can_hyundai_sends_the_same_bytes_as_before(self):
+    # the classic cars do not use the blended path or its DBC: SCC11 (the bar in bits 19-21 of its own 3-bit field), SCC12 and SCC14, byte for byte
+    for bar, want in CLASSIC_FRAMES.items():
+      with self.subTest(bar=bar):
+        got = classic_frames(bar)
+        self.assertEqual({addr: dat.hex() for addr, dat in got.items()}, want)
+        self.assertEqual((as_int(got[0x420]) >> 19) & 7, bar)
+
+  def test_the_classic_dbc_field_is_still_3_bits(self):
+    sig = DBC("hyundai_can_generated").name_to_msg["SCC11"].sigs["TauGapSet"]
+    self.assertEqual((sig.start_bit, sig.size), (19, 3))
+
+
 class TestCarController(unittest.TestCase):
-  def test_bar_4_goes_to_the_radar_frame_and_scc12_stays_at_3(self):
+  def test_bar_4_goes_to_the_radar_frame_and_scc12_sends_9(self):
     ci = make_ci(stock_like=True)
     sends = run_frames(ci, 4)
     gap = radar_gap_frames(sends)
@@ -91,16 +201,16 @@ class TestCarController(unittest.TestCase):
     self.assertEqual({f[1][5] for f in gap}, {0x65})
     for f in gap:
       self.assertEqual(f[1][0], hyundai_checksum(f[1][1:8]))
-    self.assertEqual(scc12_tau_gap(sends), {3})  # the literal: the cap is part of what the car is sent
+    self.assertEqual(scc12_tau_gap(sends), {9})  # the literal: the car's own bar + 5
 
-  def test_bars_1_to_3_send_what_they_always_sent(self):
+  def test_bars_1_to_3_send_what_they_always_sent_in_the_radar_frame(self):
     for bar in (1, 2, 3):
       with self.subTest(bar=bar):
         sends = run_frames(make_ci(stock_like=True), bar)
         self.assertEqual({f[1][5] for f in radar_gap_frames(sends)}, {0x5D})
-        self.assertEqual(scc12_tau_gap(sends), {bar})
+        self.assertEqual(scc12_tau_gap(sends), {bar + 5})
 
-  def test_only_the_radar_gap_byte_and_the_cruise_frame_differ_between_bar_3_and_4(self):
+  def test_only_the_radar_gap_byte_and_the_cruise_frame_differ_between_bar_3_and_4(self):  # (non_scc drops the cruise frames)
     a, b = make_ci(stock_like=True), make_ci(stock_like=True)
     s3, s4 = run_frames(a, 3), run_frames(b, 4)
     for k, (x, y) in enumerate(zip(s3, s4, strict=True)):
@@ -118,7 +228,7 @@ class TestCarController(unittest.TestCase):
     on_3 = run_frames(make_ci(stock_like=False), 3)
     on_4 = run_frames(make_ci(stock_like=False), 4)
     self.assertEqual({f[1][5] for f in radar_gap_frames(on_4)}, {0x5D})
-    self.assertEqual(scc12_tau_gap(on_4), {3})  # the literal: the cap is part of what the car is sent
+    self.assertEqual(scc12_tau_gap(on_4), {9})  # the literal: the car's own bar + 5 (the cruise frame, not the stock-like cruise, sets it)
     for x, y in zip(on_3, on_4, strict=True):
       self.assertEqual(non_scc(x), non_scc(y))
 

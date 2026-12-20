@@ -505,8 +505,8 @@ class StockLikeAccCarController:
   def stock_acc_radar_distance_bars(self, hud_control) -> int | None:
     """The bar for the gap field of the emulated radar's 0x398 frame while the stock-like cruise drives: 4 at bar 4, else None (today's
     constant, which is bar 3). The car's own radar sends 1-4 there (byte 5 = 0x45 | bar << 3). Bars 1-3 stay as they were: this mode changes
-    no frame but the cruise frame, and nobody has seen what the cluster does with the field; bar 4 is the one value that has no other carrier
-    (the SCC12 TauGapSet field takes bars 1-3 only, hyundaican.TAU_GAP_SET_MAX)."""
+    no frame but the cruise frame, and nobody has seen what the cluster does with the field. The SCC12 TauGapSet field carries all four bars as the
+    car's own bar + 5 (hyundaican.blended_scc12_tau_gap), the radar frame carries bar 4 as well, as the car's own radar does."""
     acc = self.stock_acc
     if acc is not None and not acc.faulted and hud_control.leadDistanceBars == 4:
       return 4

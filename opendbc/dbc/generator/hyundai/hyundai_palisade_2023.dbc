@@ -541,7 +541,7 @@ BO_ 1057 SCC12: 8 XXX
  SG_ COUNTER : 12|4@1+ (1,0) [0|15] "" ESC,PSB
  SG_ MainMode_ACC : 27|1@1+ (1,0) [0|1] "" CLU,EMS,ESC
  SG_ SCCInfoDisplay : 32|3@1+ (1,0) [0|7] "" CLU,ESC
- SG_ TauGapSet : 37|3@1+ (1,0) [0|7] "" CLU,ESC,TCU
+ SG_ TauGapSet : 37|4@1+ (1,0) [0|15] "" CLU,ESC,TCU
  SG_ VSetDis : 41|8@1+ (1,0) [0|255] "km/h or MPH" CLU,ESC,TCU
  SG_ StopReq : 49|1@1+ (1,0) [0|1] "" EPB,ESC
  SG_ ACC_ObjDist_Ref : 50|11@1+ (0.1,0) [0|204.7] "" CLU,HUD,LDWS_LKAS,ESC

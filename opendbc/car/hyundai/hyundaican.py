@@ -4,9 +4,20 @@ from opendbc.car.hyundai.values import CAR, HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.escc import EnhancedSmartCruiseControl
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import LeadData
 
-# The blended SCC12 TauGapSet field gets bars 1-3 only. Bar 4 (stock-like cruise) goes to the gap field of RADAR_0x398 instead, where the car's own
-# radar sends 1-4; the car's own SCC12 shows 6, 7, 0, 1 there for bars 1-4 (bar minus 3), never 4, so a 4 here is a value nobody has sent.
-TAU_GAP_SET_MAX = 3
+# The blended SCC12 following-distance field (TauGapSet, bits 37-40, 4 bits wide). The car's own cruise sends bar + 5 there for bars 1-4 (6, 7, 8, 9)
+# while engaged and 0 while idle (about 1 M frames of stock logs, 2026-09-30 to 11-07; no other value ever appears). The cluster takes its bar count from
+# this field: the old value min(bar, 3) = 1, 2, 3, 3 showed at most 3 blue dots. openpilot sends bar + 5 in every state, also while idle (stock sends 0
+# then: open point). To go back to the old encoding, make blended_scc12_tau_gap() return min(bar, TAU_GAP_SET_MAX) (and drop the DBC width 37|4).
+SCC12_TAU_GAP_STOCK_OFFSET = 5
+TAU_GAP_SET_MAX = 3  # the old cap, kept for a bar outside 1-4 (not expected: openpilot sends 1-4)
+
+
+def blended_scc12_tau_gap(bar: int) -> int:
+  """SCC12 TauGapSet of the blended Palisade for the following-distance bar: the car's own bar + 5 for bars 1-4, else the old min(bar, 3)"""
+  if 1 <= bar <= 4:
+    return bar + SCC12_TAU_GAP_STOCK_OFFSET
+  return min(bar, TAU_GAP_SET_MAX)
+
 
 hyundai_checksum = mk_crc8_fun(CRC8J1850, init_crc=0xFD, xor_out=0xDF)
 
@@ -159,7 +170,7 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
     values = {
       "MainMode_ACC": 1 if main_cruise_enabled else 0,
       "ACCMode_Inactive": 0 if enabled else 1,
-      "TauGapSet": min(hud_control.leadDistanceBars, TAU_GAP_SET_MAX),
+      "TauGapSet": blended_scc12_tau_gap(hud_control.leadDistanceBars),
       "VSetDis": set_speed if main_cruise_enabled else 0,
       "ACC_ObjDist": int(lead_data.lead_distance),
       "ACCMode": 2 if enabled and long_override else 1 if enabled else 0,

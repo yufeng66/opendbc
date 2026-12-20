@@ -600,13 +600,15 @@ class TestHyundaiCanCanfdBlendedLong(hyundai_common.HyundaiLongitudinalBase, Tes
         self.assertTrue(self._tx(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr))
 
   def test_following_distance_bar_fields_not_checked(self):
-    # the bar is in SCC12 TauGapSet (bits 37-39, byte 4 bits 5-7) and in the gap field of the radar's 0x398 (byte 5 = 0x45 | bar << 3, bars 1-4,
-    # 0x4d 0x55 0x5d 0x65 in the car's own frames): neither is looked at, with or without controls (the stock-like cruise sends bar 4 in the second)
+    # the bar is in SCC12 TauGapSet (4 bits, bits 37-40: byte 4 bits 5-7 and byte 5 bit 0; the car's own cruise sends bar + 5 = 6-9, openpilot too)
+    # and in the gap field of the radar's 0x398 (byte 5 = 0x45 | bar << 3, bars 1-4, 0x4d 0x55 0x5d 0x65 in the car's own frames): neither is looked
+    # at, with or without controls (the stock-like cruise sends bar 4 in the second)
     for controls in (False, True):
       self.safety.set_controls_allowed(controls)
-      for tau_gap in range(8):
+      for tau_gap in range(16):
         dat = bytearray(8)
-        dat[4] = tau_gap << 5
+        dat[4] = (tau_gap & 7) << 5
+        dat[5] = tau_gap >> 3
         self.assertTrue(self._tx(libsafety_py.make_CANPacket(0x421, 1, bytes(dat))), (controls, tau_gap))
       for bar in range(8):
         dat = bytearray(8)

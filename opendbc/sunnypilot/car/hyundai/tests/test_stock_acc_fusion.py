@@ -1508,7 +1508,7 @@ class TestThroughTheCarController(unittest.TestCase):
       return freeze.run_window(steps)
 
   def test_the_copy_ignores_the_lead_entirely(self):
-    expected = np.load(freeze.EXPECTED)
+    expected = freeze.load_expected()
     for name in ("notarget", "follow"):
       res = self.run_window("1", name, lambda k: lead_cc_sp(30.0 + 0.01 * k, v=-12.0, radar=True))
       out = freeze.pack_output(res)
