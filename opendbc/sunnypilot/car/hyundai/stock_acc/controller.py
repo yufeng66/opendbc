@@ -47,6 +47,14 @@ anticipation), the positive request is capped (band_cap) and its rate of rise is
 of the limits rises over band_enter_s and falls at once. There is no limit on the braking side: the band does not act on it directly (through the
 carried ramp state a later release can differ slightly).
 Live tune keys: band_cap, band_ju (lists of 4, one per bar; [] = off), band_fade, band_enter_s. Design: untracked/stockacc_build/smooth_band/DESIGN.md.
+Softer light braking (item 10, the tuned controllers' bar 4 only, StockAccParams.decel_soft / brk_k / brk_jl; user decision of 12-20, option "B"):
+while the following distance is close to bar 4's reference and nothing asks for more braking (the same kind of weight as the band's, with its own
+thresholds: tuning.py brake_weight), a braking request of the law lighter than 1.5 m/s^2 is lowered by up to 30 % (in full up to 0.8), and while the
+law's own request is lighter than 0.6 m/s^2 of braking its rate of fall is lowered toward 0.30 m/s^3. The network's request and the anticipation are
+never softened, and the fall limit is not on while one of them (or the mode's bound or the soft stop) is the lowest request. Any urgency, a lead that
+brakes hard, a fast closing, a request from the network that brakes more: the weight is 0 at once. Bars 1-3, the copy (controller 2) and braking
+deeper than 1.5 m/s^2 are as without it. Live tune keys: decel_soft (false = the whole item off, the kill switch), brk_k, brk_jl (lists of 4: bars 1-3
+must be 0). Design and numbers: untracked/stockacc_build/decel_build/DESIGN.md.
 Never weaker than controller 3 without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
 on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
 set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; controller 3 alone would keep it

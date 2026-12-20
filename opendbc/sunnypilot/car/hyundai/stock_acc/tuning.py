@@ -122,14 +122,27 @@ def dead_band(p: StockAccParams, raw: float, a_speed: float, a_dist: float, targ
 # What the closed-loop and hard-brake runs found (untracked/stockacc_build/smooth_band): a limit on the RISE side (a cap on the positive request, a lower
 # rate of rise / of a brake's release) costs no safety margin at all (the hard-stop scenes are bit-identical), because it can only keep the request lower
 # than the law's: more braking, less acceleration. A limit on the FALL side delays the brake onset, and a delay of 0.1 m/s^2 for a fraction of a
-# second already costs 0.4-0.6 m of the smallest gap at a 3 m/s^2 stop of the lead in the scenes that are on the edge. So there is none (user decision
-# of 12-20): nothing here can lower a braking request or slow a fall of the request.
+# second already costs 0.4-0.6 m of the smallest gap at a 3 m/s^2 stop of the lead in the scenes that are on the edge. So the band itself has none (user
+# decision of 12-20): nothing in band_weight / band_shape can lower a braking request or slow a fall of the request. Item 10 (brake_weight /
+# brake_soften, below) is a separate, later decision of the same day, for bar 4 only (option "B"): it softens LIGHT braking and slows the fall of the
+# request while it is light, with safety rules of its own (the network's and the anticipation's requests are never touched; nothing deeper than 1.5).
 BAND_V_LO, BAND_V_HI = 7.0, 10.0          # m/s: no band below the lower speed, full above the upper one (fade between)
 BAND_LEAD_V_LO, BAND_LEAD_V_HI = 2.0, 4.0  # m/s: no band behind a lead that is (nearly) standing: the stop logic owns that
 BAND_AL_ON, BAND_AL_OFF = -0.4, -0.9       # m/s^2 lead acceleration: full band above the first, none below the second
 BAND_Q_ON, BAND_Q_OFF = 0.4, 0.9           # closing need / braking floor: full band below the first, none above the second
 BAND_Q_FLOOR = 0.5                         # m/s^2: the deceleration that the closing need is measured against
 BAND_OTHER_LO, BAND_OTHER_HI = 0.03, 0.15  # m/s^2: a bound that asks for this much more braking than the law fades the band out
+
+
+# ---- item 10: softer light braking at bar 4 (option "B" of untracked/stockacc_build/decel_band; numbers in decel_build/DESIGN.md) ----
+BRK_BAR = 4                                # the only bar that item 10 acts on (the tune's entries for the other bars must be 0, and are not read)
+BRK_LO, BRK_HI = 0.8, 1.5                  # m/s^2: the softening is in full up to the first braking level, fades out linearly to nothing at the second
+BRK_JL_HI = 0.6                            # m/s^2: the fall-rate limit acts while the law's own request is lighter than this much braking
+BRK_X, BRK_XF = 0.3, 0.25                  # the weight is full down to ref - BRK_X x (the lower half-width), then falls over BRK_XF x that half-width
+BRK_Q_ON, BRK_Q_OFF = 2.0, 4.0             # closing need / braking floor (as BAND_Q_*, but the closing has to be much stronger to end the weight)
+BRK_AL_ON, BRK_AL_OFF = -1.0, -2.0         # lead acceleration: full weight of the softening above the first, none below the second
+BRK_JL_AL_ON, BRK_JL_AL_OFF = -1.5, -3.0   # the same for the weight of the fall-rate limit
+BRK_ENTER_S = 2.0                          # s: the weights rise over this time and fall at once
 
 
 def band_value(t: tuple[float, ...], bar: int) -> float:
@@ -190,3 +203,60 @@ def band_shape(p: StockAccParams, bar: int, w: float, raw: float) -> float:
   if cap > 0.0 and raw > cap:
     raw -= w * (raw - cap)
   return raw
+
+
+def soft_on(p: StockAccParams, bar: int) -> bool:
+  """item 10 is on for this bar: the master switch is on, the bar is 4 and one of its two values is set"""
+  return p.decel_soft and bar == BRK_BAR and any(band_value(t, bar) > 0.0 for t in (p.brk_k, p.brk_jl))
+
+
+def brake_weight(p: StockAccParams, d: float, rel: float, v: float, al: float, urgency: float, lo: float, ref: float, hi: float,
+                 raw_law: float, other: float, al_on: float = BRK_AL_ON, al_off: float = BRK_AL_OFF) -> float:
+  """Target weight (0 to 1) of item 10 for this step. The lowest of the signs of a need for more, as band_weight, with these differences: the
+  distance term is full down to ref - BRK_X x the lower half-width (the car is a little closer than the reference) and falls over BRK_XF x that
+  half-width below it; the closing and the lead's acceleration have to be stronger (BRK_Q_*, al_on / al_off: the softening's and the fall-rate limit's
+  own thresholds); ANY urgency above 0 gives 0 (the band's weight only fades over urgency 0 to 0.05). A bound that asks for more braking than the law
+  (other = the lower of the network's request and the anticipation's) fades the weight out as in band_weight. Any input that is not a finite number
+  (other may be +inf: no bound) gives 0.0."""
+  if not all(math.isfinite(x) for x in (d, rel, v, al, urgency, lo, ref, hi, raw_law)) or math.isnan(other) or other == -math.inf:
+    return 0.0
+  if urgency > 0.0:
+    return 0.0
+  hw = max(ref - lo, 0.5)
+  d_full = ref - BRK_X * hw
+  if d < d_full:
+    w = 1.0 - (d_full - d) / max(BRK_XF * hw, 0.5)
+  elif d > hi:
+    w = 1.0 - (d - hi) / max(p.band_fade * (hi - ref), 0.5)
+  else:
+    w = 1.0
+  c = max(-rel, 0.0)
+  if c > 0.0:
+    q = c * c / (2.0 * max(d - lo, 1.0)) / BAND_Q_FLOOR
+    w = min(w, (BRK_Q_OFF - q) / (BRK_Q_OFF - BRK_Q_ON))
+  w = min(w, (al - al_off) / (al_on - al_off))
+  w = min(w, (v - BAND_V_LO) / (BAND_V_HI - BAND_V_LO))
+  w = min(w, (v + rel - BAND_LEAD_V_LO) / (BAND_LEAD_V_HI - BAND_LEAD_V_LO))
+  if other < 0.0:
+    w = min(w, 1.0 - (raw_law - other - BAND_OTHER_LO) / (BAND_OTHER_HI - BAND_OTHER_LO))
+  return min(max(w, 0.0), 1.0)
+
+
+def brake_soften(p: StockAccParams, bar: int, w: float, raw: float) -> float:
+  """The law's own request with weight w: a braking request b = -raw lighter than BRK_HI becomes b (1 - brk_k w s(b)), s = 1 up to BRK_LO and linear to 0
+  at BRK_HI. A request that is not braking, a braking of BRK_HI or more, a weight of 0 and a bar without brk_k are returned as they are; the result
+  is never above 0, never deeper than the request, and monotone in it. The caller applies it to the law's request BEFORE the minimum with the network's
+  bound and the anticipation, so those are never softened."""
+  k = band_value(p.brk_k, bar) if p.decel_soft and bar == BRK_BAR else 0.0
+  if raw >= 0.0 or w <= 0.0 or k <= 0.0:
+    return raw
+  b = -raw
+  if b >= BRK_HI:
+    return raw
+  s = 1.0 if b <= BRK_LO else (BRK_HI - b) / (BRK_HI - BRK_LO)
+  return -max(b * (1.0 - k * w * s), 0.0)
+
+
+def fall_limit(p: StockAccParams, bar: int) -> float:
+  """the rate of fall (m/s^3) that the weight of item 10 lowers jl toward: brk_jl at bar 4 while the master switch is on, else 0 (= none)"""
+  return band_value(p.brk_jl, bar) if p.decel_soft and bar == BRK_BAR else 0.0

@@ -25,11 +25,12 @@ DT = S.DT
 
 
 def tune(**kw):
-  return dataclasses.replace(TUNED_PARAMS, **kw)
+  # item 10 (softer light braking at bar 4, test_stock_acc_decel.py) is off here: these tests are about the band alone
+  return dataclasses.replace(TUNED_PARAMS, **{"decel_soft": False, **kw})
 
 
 OFF = tune(band_cap=(), band_ju=())
-BAND = TUNED_PARAMS
+BAND = tune()
 
 
 def edges(v, bar):

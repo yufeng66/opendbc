@@ -212,6 +212,18 @@ class StockAccParams:
   band_fade: float = 0.25
   band_enter_s: float = 2.0
 
+  # item 10, softer light braking at bar 4 (controller 3 and 4, the tuned set only; user decision of 12-20, option "B" of untracked/stockacc_build/decel_band).
+  # decel_soft is the master switch (the live tune key "decel_soft": false turns the whole item off). brk_k (per bar, 0 = off, bars 1-3 always 0):
+  # a braking request b (= -request) lighter than 1.5 m/s^2 is lowered to b (1 - brk_k w s(b)), s = 1 up to 0.8, falling to 0 at 1.5. brk_jl (per bar, 0 = off,
+  # bars 1-3 always 0): the highest rate of fall of the request (m/s^3) while the law's own request is lighter than 0.6 m/s^2 of braking, lowered toward this
+  # value by the weight w. w is the band's kind of weight (tuning.py brake_weight): 1 while the car sits close to the bar's reference distance and nothing
+  # asks for more braking, 0 at once on any sign of a need (closing, a braking lead, any urgency, a lower request from the network or the anticipation).
+  # The network's and the anticipation's own requests are never softened and the fall-rate limit never acts while one of them is the lowest request
+  # (law.py); braking deeper than 1.5 m/s^2 is never changed. Design and numbers: untracked/stockacc_build/decel_build/DESIGN.md
+  decel_soft: bool = False
+  brk_k: tuple[float, ...] = ()
+  brk_jl: tuple[float, ...] = ()
+
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
   accel_max: float = CarControllerParams.ACCEL_MAX
@@ -295,6 +307,11 @@ TUNED_PARAMS = replace(
   # yet). No limit on the braking side (user decision of 12-20), see untracked/stockacc_build/smooth_band/DESIGN.md.
   band_cap=(0.0, 0.0, 0.35, 0.30),
   band_ju=(0.0, 0.0, 0.25, 0.20),
+  # item 10: softer light braking at bar 4 only (option "B", user decision of 12-20): 30 % off a braking request lighter than 0.8 m/s^2, fading out to
+  # nothing at 1.5; the fall of the request limited to 0.30 m/s^3 while the law's own request is lighter than 0.6 m/s^2 of braking
+  decel_soft=True,
+  brk_k=(0.0, 0.0, 0.0, 0.3),
+  brk_jl=(0.0, 0.0, 0.0, 0.3),
 )
 
 
@@ -416,6 +433,17 @@ def _bar_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
   return check
 
 
+def _bar4_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
+  """[] (off) or four numbers, one per bar 1-4: bars 1-3 must be 0 (item 10 acts at bar 4 only: the analysis showed that bar 3 cannot take it), bar 4
+  is 0 (off) or in [lo, hi]"""
+  def check(x: Any) -> tuple[float, ...]:
+    out = _bar_tuple(lo, hi)(x)
+    if any(v != 0.0 for v in out[:3]):
+      raise ValueError("only bar 4 can be set: the entries of bars 1-3 must be 0")
+    return out
+  return check
+
+
 # field name -> function that returns the checked (and converted) value or raises ValueError with the reason
 TUNABLE: dict[str, Callable[[Any], Any]] = {
   "cluster_from_selector": _bool(),
@@ -481,6 +509,10 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "band_ju": _bar_tuple(0.15, 1.0),
   "band_fade": _float(0.1, 1.0),
   "band_enter_s": _float(0.5, 5.0),
+  # item 10: the softer light braking of bar 4. decel_soft is its kill switch; brk_k / brk_jl are for bar 4 only (bars 1-3 must be 0)
+  "decel_soft": _bool(),
+  "brk_k": _bar4_tuple(0.0, 0.5),
+  "brk_jl": _bar4_tuple(0.2, 1.0),
 }
 
 
