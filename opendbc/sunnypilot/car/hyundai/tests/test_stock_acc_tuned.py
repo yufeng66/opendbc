@@ -48,7 +48,7 @@ TUNING_OFF = {"accel_ju_scale": 1.0, "accel_snap": 0.0, "accel_cap": [], "accel_
               "accel_liftoff_n": 1, "ant_k": 0.0, "ant_start": 0.25, "ant_jerk": 0.7,
               "ant_hold_s": 0.0, "stop_end_a": 0.0, "stop_hi_a": 1.4, "stop_soft_v": 3.0, "stop_d_floor": 3.0, "stop_lag_s": 0.5,
               "stop_plan": 1.2, "stop_ref_shift": 0.0, "stop_shift_v": 3.0, "rel_jerk": 0.0, "deadband": 0.0, "net_mode": 0,
-              "net_stop_hold": False}
+              "net_stop_hold": False, "band_cap": [], "band_ju": []}
 
 
 class TestSwitch(unittest.TestCase):
@@ -126,7 +126,7 @@ class TestTunedSet(unittest.TestCase):
                     "accel_liftoff_s", "accel_liftoff_need", "accel_liftoff_n", "ant_k",
                     "ant_start", "ant_jerk", "ant_hold_s",
                     "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time", "net_mode", "net_stop_hold",
-                    "jerk_lower_max"}
+                    "jerk_lower_max", "band_cap", "band_ju"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)

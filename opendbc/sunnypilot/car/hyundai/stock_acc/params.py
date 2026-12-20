@@ -195,6 +195,22 @@ class StockAccParams:
   urgent: bool = False
   urgent_jl: float = 4.0  # m/s^3
 
+  # item 9, extra smoothness inside the tolerance band (controller 4, bars 3-4), on the rise side only. The band of bar b = the following distances
+  # that are closer to bar b's reference distance than to the neighbouring bars' (between the midpoints to bars b-1 and b+1 at the speed; bar 4 has
+  # no bar 5: its upper edge mirrors its lower half-width). Inside it the request gets two tighter limits (each tuple is per bar 1-4: 0 = off for
+  # that bar, () = off, bar 1 always 0): band_cap = highest positive request (m/s^2), band_ju = highest rate of rise of the request (m/s^3; this
+  # also slows the release of a brake: the brake stays on a little longer, never shorter). There is no limit on the braking side: a request that
+  # asks for braking is never made smaller and the fall of the request is never slowed (user decision of 12-20; a limit there costs 0.4-0.6 m of
+  # the smallest gap in a hard stop of the lead). The limits fade in over band_enter_s (a new lead, entering the band, a start, a gas override)
+  # and out AT ONCE on any sign of a need for more: the gap outside the band by band_fade x the half-width, closing on the lead (the deceleration
+  # that stops the closing before the band's lower edge, against 0.5 m/s^2), the lead braking (acceleration below -0.4, none at -0.9), an ego
+  # below 7-10 m/s or a lead below 2-4 m/s, urgent braking (urgency > 0) and any bound (the network's request, the anticipation) that asks for
+  # more braking than the law. Bars 1-2, stops and hard braking are as before. Design and numbers: untracked/stockacc_build/smooth_band/DESIGN.md
+  band_cap: tuple[float, ...] = ()
+  band_ju: tuple[float, ...] = ()
+  band_fade: float = 0.25
+  band_enter_s: float = 2.0
+
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
   accel_max: float = CarControllerParams.ACCEL_MAX
@@ -272,6 +288,12 @@ TUNED_PARAMS = replace(
   # own highest value is 3.7. Urgent braking (item 8) stays off here: controller.py turns it on for controller 4 only.
   jerk_lower_max=4.0,
   urgent_jl=4.0,
+  # item 9: extra smoothness in the tolerance band of bars 3 and 4 (controller 4), the rise side only: a cap on the positive request and on its rate
+  # of rise / the release of a brake. Bar 3: cap 0.35 m/s^2 (the 89th percentile of the positive request in 8 min of controller 4's bar-3 band),
+  # rise rate 0.25 m/s^3 (92nd percentile); bar 4: 0.30 and 0.20 (tighter: 84th and 86th percentile of the bar-3 data; bar 4 has no controller-4 data
+  # yet). No limit on the braking side (user decision of 12-20), see untracked/stockacc_build/smooth_band/DESIGN.md.
+  band_cap=(0.0, 0.0, 0.35, 0.30),
+  band_ju=(0.0, 0.0, 0.25, 0.20),
 )
 
 
@@ -377,6 +399,22 @@ def _start_jerk_tuple() -> Callable[[Any], tuple[float, ...]]:
   return check
 
 
+def _bar_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
+  """[] (off) or four numbers, one per bar 1-4: 0 (off for the bar) or in [lo, hi]; bar 1 must be 0"""
+  def check(x: Any) -> tuple[float, ...]:
+    if isinstance(x, str) or not isinstance(x, (list, tuple)):
+      raise ValueError("want a list of 4 numbers (bars 1-4) or []")
+    if len(x) == 0:
+      return ()
+    if len(x) != 4:
+      raise ValueError("want 4 numbers (bars 1-4) or []")
+    out = tuple(_any_of(_float(0.0, 0.0), _float(lo, hi))(v) for v in x)
+    if out[0] != 0.0:
+      raise ValueError("bar 1 has no band: its entry must be 0")
+    return out
+  return check
+
+
 # field name -> function that returns the checked (and converted) value or raises ValueError with the reason
 TUNABLE: dict[str, Callable[[Any], Any]] = {
   "cluster_from_selector": _bool(),
@@ -437,6 +475,11 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   # for the controllers 2 and 3 it is read and then forced off (controller.py)
   "urgent": _bool(),
   "urgent_jl": _float(1.0, 4.0),
+  # item 9: the band's limits per bar (bars 2-4), the fade outside the band, the time to fade the limits in
+  "band_cap": _bar_tuple(0.2, 1.0),
+  "band_ju": _bar_tuple(0.1, 1.0),
+  "band_fade": _float(0.1, 1.0),
+  "band_enter_s": _float(0.5, 5.0),
 }
 
 

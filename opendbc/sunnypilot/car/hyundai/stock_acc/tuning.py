@@ -116,3 +116,74 @@ def dead_band(p: StockAccParams, raw: float, a_speed: float, a_dist: float, targ
   if target and a_dist < a_speed + DEADBAND_CLEAR:
     return raw
   return 0.0
+
+
+# ---- item 9: extra smoothness inside the tolerance band of a bar (law.py computes the edges; the rules are here) ----
+# What the closed-loop and hard-brake runs found (untracked/stockacc_build/smooth_band): a limit on the RISE side (a cap on the positive request, a lower
+# rate of rise / of a brake's release) costs no safety margin at all (the hard-stop scenes are bit-identical), because it can only keep the request lower
+# than the law's: more braking, less acceleration. A limit on the FALL side delays the brake onset, and a delay of 0.1 m/s^2 for a fraction of a
+# second already costs 0.4-0.6 m of the smallest gap at a 3 m/s^2 stop of the lead in the scenes that are on the edge. So there is none (user decision
+# of 12-20): nothing here can lower a braking request or slow a fall of the request.
+BAND_V_LO, BAND_V_HI = 7.0, 10.0          # m/s: no band below the lower speed, full above the upper one (fade between)
+BAND_LEAD_V_LO, BAND_LEAD_V_HI = 2.0, 4.0  # m/s: no band behind a lead that is (nearly) standing: the stop logic owns that
+BAND_AL_ON, BAND_AL_OFF = -0.4, -0.9       # m/s^2 lead acceleration: full band above the first, none below the second
+BAND_Q_ON, BAND_Q_OFF = 0.4, 0.9           # closing need / braking floor: full band below the first, none above the second
+BAND_Q_FLOOR = 0.5                         # m/s^2: the deceleration that the closing need is measured against
+BAND_OTHER_LO, BAND_OTHER_HI = 0.03, 0.15  # m/s^2: a bound that asks for this much more braking than the law fades the band out
+
+
+def band_value(t: tuple[float, ...], bar: int) -> float:
+  """the entry of a per-bar tuple for bar 1-4; 0.0 = off (also for a tuple that is () or too short)"""
+  return t[bar - 1] if t and 1 <= bar <= len(t) else 0.0
+
+
+def band_on(p: StockAccParams, bar: int) -> bool:
+  return any(band_value(t, bar) > 0.0 for t in (p.band_cap, p.band_ju))
+
+
+def band_edges(r_lo: float, r_c: float, r_hi: float, bar: int) -> tuple[float, float]:
+  """(lower, upper) edge in m of bar's band: the midpoints between this bar's reference distance r_c and the neighbours' r_lo (bar - 1) and
+  r_hi (bar + 1). Bar 4 has no neighbour above: its upper edge mirrors the lower half-width; bar 1 the other way round (r_lo / r_hi may then be
+  anything)."""
+  lo = 0.5 * (r_lo + r_c) if bar > 1 else None
+  hi = 0.5 * (r_c + r_hi) if bar < 4 else None
+  if lo is None:
+    lo = r_c - (hi - r_c)
+  if hi is None:
+    hi = r_c + (r_c - lo)
+  return min(lo, r_c - 0.5), max(hi, r_c + 0.5)
+
+
+def band_weight(p: StockAccParams, d: float, rel: float, v: float, al: float, urgency: float, lo: float, ref: float, hi: float,
+                raw_law: float, other: float) -> float:
+  """Target weight (0 to 1) of the band's limits for this step: 1 = the band acts in full. It is the lowest of the signs of a need for more:
+  the distance (full inside [lo, hi], 0 band_fade x the half-width outside), the closing speed (the constant deceleration that stops the closing
+  before the lower edge, against BAND_Q_FLOOR), the lead's acceleration, the ego and the lead speed, the urgency, and a bound that asks
+  for more braking than the law's own request (other = the lower of the network's request and the anticipation's)."""
+  if d < lo:
+    w = 1.0 - (lo - d) / max(p.band_fade * (ref - lo), 0.5)
+  elif d > hi:
+    w = 1.0 - (d - hi) / max(p.band_fade * (hi - ref), 0.5)
+  else:
+    w = 1.0
+  c = max(-rel, 0.0)
+  if c > 0.0:
+    q = c * c / (2.0 * max(d - lo, 1.0)) / BAND_Q_FLOOR
+    w = min(w, (BAND_Q_OFF - q) / (BAND_Q_OFF - BAND_Q_ON))
+  w = min(w, (al - BAND_AL_OFF) / (BAND_AL_ON - BAND_AL_OFF))
+  w = min(w, (v - BAND_V_LO) / (BAND_V_HI - BAND_V_LO))
+  w = min(w, (v + rel - BAND_LEAD_V_LO) / (BAND_LEAD_V_HI - BAND_LEAD_V_LO))
+  if urgency > 0.0:
+    w = min(w, 1.0 - urgency / 0.05)
+  if other < 0.0:
+    w = min(w, 1.0 - (raw_law - other - BAND_OTHER_LO) / (BAND_OTHER_HI - BAND_OTHER_LO))
+  return min(max(w, 0.0), 1.0)
+
+
+def band_shape(p: StockAccParams, bar: int, w: float, raw: float) -> float:
+  """The law's request inside the band, weight w: a positive request above band_cap is cut by w x the excess. Nothing else: a request at or below
+  band_cap (a braking request included) is returned as it is, and the result is never above the request and never below band_cap."""
+  cap = band_value(p.band_cap, bar)
+  if cap > 0.0 and raw > cap:
+    raw -= w * (raw - cap)
+  return raw

@@ -319,6 +319,7 @@ class StockAccel:
     self.launch = False                       # tuning: this climb began at a standstill (accel_launch_v): exempt from accel_start_jerk
     self.ant_active = False                   # tuning: the anticipation is the lower request
     self.rel_peak = 0.0                       # tuning: the deepest request of the brake that is on (0 when the request is not negative)
+    self.band_w = 0.0                         # tuning item 9: the weight of the tolerance band's limits (0 = off, 1 = in full)
 
   def _input_stage(self, target, d, rel):
     """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames; with INPUT_QUANTIZE cut to the
@@ -454,6 +455,28 @@ class StockAccel:
         db = TN.dead_band(tn, raw, a_s, a_d, target)
         if db != raw:
           raw, raw_np = db, False
+      raw_law0 = raw  # the law's own request before the band's limits
+      band_bar = int(gap_level) if 1 <= gap_level <= 4 else 0
+      bw = 0.0
+      if target and band_bar and TN.band_on(tn, band_bar) and len(self.vl_hist) == AL_WINDOW + 1 and self.engaged_prev:
+        # item 9: inside the tolerance band of the bar (closer to this bar's reference distance than to the neighbours') the law's small positive
+        # requests are limited in size (here) and in rate of rise (at the ramp below). The weight bw is 1 in the band, 0 on any sign of a need for more.
+        # Only the rise side: a braking request is never made smaller and a fall of the request is never slowed by the band (the band only lowers a
+        # positive request, to band_cap > 0 at the least, so the lift-off's need below, which looks at negative values, is the same with or without it).
+        def ref_of(j):
+          return gap_policy(v, j, p3, f) if self.gap_mix is None else gap_policy_mix(v, j, self.gap_mix[j - 1], p3, f)
+        lo_e, hi_e = TN.band_edges(ref_of(band_bar - 1) if band_bar > 1 else 0.0, ref, ref_of(band_bar + 1) if band_bar < 4 else 0.0, band_bar)
+        other = net_max
+        if tn.ant_k > 0.0 and len(self.vl_hist) * DT >= tn.ant_hold_s:
+          other = min(other, TN.anticipation(tn, d, rel, v, al, gap_policy(max(v + rel, 0.0), gap_level, p3, f) if self.gap_mix is None else
+                                             gap_policy_mix(max(v + rel, 0.0), gap_level, self.gap_mix[band_bar - 1], p3, f)))
+        bw = TN.band_weight(tn, d, rel, v, al, urgency, lo_e, ref, hi_e, raw_law0, other)
+      # the weight rises slowly (band_enter_s) and falls at once
+      self.band_w = min(bw, self.band_w + DT / tn.band_enter_s)
+      if self.band_w > 0.0:
+        shaped = TN.band_shape(tn, band_bar, self.band_w, raw)
+        if shaped != raw:
+          raw, raw_np = shaped, False
       raw_law = raw  # the law's own request, before the anticipation
       if target and tn.ant_k > 0.0 and len(self.vl_hist) * DT >= tn.ant_hold_s:  # the same target for ant_hold_s (at most AL_WINDOW frames)
         if self.gap_mix is None or not 1 <= gap_level <= 4:
@@ -487,6 +510,7 @@ class StockAccel:
       self.lift_n = 0
       self.rising_prev = False
       self.launch = False
+      self.band_w = 0.0
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -555,6 +579,10 @@ class StockAccel:
         ju = round(ju * tn.accel_ju_scale, 2)
       if raw > self.areq and self.areq < 0.0 and not soft_stop:  # item 5: soft release (not in item 4's release before a stop)
         ju = min(ju, TN.release_rate(tn, -max(self.rel_peak, -self.areq), raw, target))
+      if self.band_w > 0.0:  # item 9: the band's lower rate of rise (also of a brake's release: it keeps the brake on a little longer)
+        bju = TN.band_value(tn.band_ju, band_bar)
+        if bju > 0.0 and bju < ju:
+          ju = round(ju + self.band_w * (bju - ju), 2)
     if gas:
       self.areq = 0.0
       self.jr = 0.0
@@ -562,6 +590,7 @@ class StockAccel:
       self.lift_n = 0
       self.rising_prev = False
       self.launch = False
+      self.band_w = 0.0
       self.areq_np = False  # under a driver override the unit sends no request (ACCMode 2)
     elif raw > self.areq:
       step = ju
@@ -783,6 +812,7 @@ class StockLikeLaw(AccLaw):
     m.launch = False
     m.areq_np = False
     m.rel_peak = 0.0
+    m.band_w = 0.0
     m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
     m.net_hold = False
     m = self.shadow
@@ -795,4 +825,5 @@ class StockLikeLaw(AccLaw):
       m.launch = False
       m.areq_np = False
       m.rel_peak = 0.0
+      m.band_w = 0.0
       m.stopreq = False
