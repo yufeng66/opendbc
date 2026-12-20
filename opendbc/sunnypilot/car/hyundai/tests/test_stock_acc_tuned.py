@@ -68,7 +68,8 @@ class TestSwitch(unittest.TestCase):
         self.assertEqual(bool(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_TUNED), tuned)
         if copy:
           # controller 4 (value 3) is controller 3 with net_mode 2 (test_stock_acc_model.py)
-          expected = dataclasses.replace(TUNED_PARAMS, net_mode=2) if value == "3" else TUNED_PARAMS if tuned else DEFAULT_PARAMS
+          expected = (dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True) if value == "3"
+                      else TUNED_PARAMS if tuned else DEFAULT_PARAMS)
           self.assertEqual(ci.CC.stock_acc.params, expected)
 
   def test_the_same_conditions_for_both_modes(self):
@@ -124,7 +125,8 @@ class TestTunedSet(unittest.TestCase):
                     "accel_ju_scale", "accel_snap", "accel_cap", "accel_start_jerk", "accel_launch_v", "accel_launch_snap",
                     "accel_liftoff_s", "accel_liftoff_need", "accel_liftoff_n", "ant_k",
                     "ant_start", "ant_jerk", "ant_hold_s",
-                    "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time", "net_mode", "net_stop_hold"}
+                    "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time", "net_mode", "net_stop_hold",
+                    "jerk_lower_max"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)

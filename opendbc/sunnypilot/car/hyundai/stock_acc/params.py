@@ -182,6 +182,18 @@ class StockAccParams:
   net_off_a: float = -0.10
   net_lead_gate: bool = True
   net_stop_hold: bool = False
+  # item 7, the car's limit for the falling request (12-19, user's decision: margin below the car's own unit, whose highest JerkLowerLimit
+  # in a hard brake is 4.3, and openpilot's own 5.0): jerk_lower_max > 0 caps every JerkLowerLimit that the law reports AND the real fall rate
+  # of the request, on every path (the jerk table, the early gentle braking, the lift-off, urgent braking). The lift-off then takes
+  # level / jerk_lower_max seconds to reach 0 where its time is longer than accel_liftoff_s allows (above 1.0 m/s^2 of level at 4.0). 0 = off (the copy).
+  jerk_lower_max: float = 0.0
+  # item 8, urgent braking (controller 4 only, see openpilot/sunnypilot/selfdrive/controls/lib/stock_acc_urgency.py): the planner sends
+  # CarControlSP.urgency u (0 to 1) from the model's hardest planned braking. While u > 0 and the request falls below 0, the lower jerk limit is
+  # the table's value raised toward urgent_jl by u (jl = table + u x (urgent_jl - table)); u = 1 gives urgent_jl (at most jerk_lower_max).
+  # urgent = False: u is not read at all. Controller 4 starts with it on (controller.py); the live tune key "urgent": false is the kill switch
+  # (the planner reads the same key: it does not lower the request and sends u = 0). Controllers 2 and 3 never get it (controller.py forces it off).
+  urgent: bool = False
+  urgent_jl: float = 4.0  # m/s^3
 
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
@@ -254,6 +266,10 @@ TUNED_PARAMS = replace(
   net_off_a=-0.10,
   net_lead_gate=True,
   net_stop_hold=True,
+  # item 7: no JerkLowerLimit and no fall of the request above 4.0 m/s^3 (user decision 12-19: margin below the car's own 4.3). The jerk table's
+  # own highest value is 3.7. Urgent braking (item 8) stays off here: controller.py turns it on for controller 4 only.
+  jerk_lower_max=4.0,
+  urgent_jl=4.0,
 )
 
 
@@ -415,7 +431,17 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "net_off_a": _float(-0.6, 0.0),  # also at least net_on_a + 0.05 (checked on the pair below)
   "net_lead_gate": _bool(),
   "net_stop_hold": _bool(),
+  # item 7 / 8: jerk_lower_max is not tunable (the 4.0 limit is a rule, not a tuning). urgent is the kill switch of controller 4's urgent braking;
+  # for the controllers 2 and 3 it is read and then forced off (controller.py)
+  "urgent": _bool(),
+  "urgent_jl": _float(1.0, 4.0),
 }
+
+
+def urgent_from_tune(text: str | bytes | None) -> bool:
+  """Whether controller 4's urgent braking is on for this live-tune text: on unless the tune says {"urgent": false}. The planner and the car
+  controller both ask this of the param HyundaiStockAccTune at their start, so they agree. An invalid or missing tune gives the default (on)."""
+  return apply_live_tune(replace(TUNED_PARAMS, urgent=True), text).urgent
 
 
 def apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccParams:

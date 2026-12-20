@@ -36,6 +36,11 @@ Controller 4 (HyundaiStockLikeAcc = 3, flag STOCK_LIKE_ACC_MODEL) is controller 
 that mode the planner's request is its cruise law alone, or, while its model gate is open (the model plans a stop, a curve or slow
 traffic), the lower of the cruise law and the driving model's request (longitudinal_planner.py, stock_acc_model_gate.py), so the car runs
 the lower of controller 3's request and the planner's. In the car code nothing else differs; the planner side is in longitudinal_planner.py.
+Urgent braking (item 8, controller 4 only, StockAccParams.urgent; planner side: stock_acc_urgency.py): the planner reads the driving model's
+hardest planned braking and, when it is hard, lowers its request toward the model's own and sends the urgency u (0 to 1) as
+LongitudinalPlanSP.urgency -> CarControlSP.urgency. Here u only makes the fall of the request below 0 faster (law.py: the lower jerk limit,
+at most urgent_jl = 4.0 m/s^3). The planner's lowered request reaches the law as the net bound (before the ramp), as any other. The live tune
+key "urgent": false switches the whole rule off (the planner reads the same key). Controllers 2 and 3 never read u.
 Never weaker than controller 3 without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
 on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
 set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; controller 3 alone would keep it
@@ -138,6 +143,9 @@ class StockLikeAcc:
     self.net_on = False  # item 6: the gate is on
     self.net_bound = math.inf  # the bound the gate gave the latest law step
     self.net_stop = False  # the planner is in its stopping state (and net_stop_hold is on)
+    self.urgency_ref = None  # item 8: CarControlSP as the car controller step saw it (a reference only; read in the same step, at the law's 50 Hz)
+    self.urgency = 0.0  # item 8: the urgency the latest law step used
+    self._urgency_missing = False  # CarControlSP has no urgency field (logged once, then not read again)
     self._net_nan_logged = False
     self._net_log_t = -math.inf  # CAN time of the latest gate line
     self._net_logged_on = False  # the gate state that the latest line named
@@ -279,7 +287,11 @@ class StockLikeAcc:
       if p.net_mode:
         # item 6: the law gets the planner's stopping state and the gate's bound (its second model is controller 3 without the item)
         net_bound = max(self._net_gate(t, CC, ego), p.accel_min)
-        out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound)
+        if p.urgent:  # item 8: controller 4 only
+          self.urgency = self._read_urgency()
+          out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound, urgency=self.urgency)
+        else:
+          out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound)
       else:
         out = self.law.update(t, self.law_target, ego, cruise, raw_upper)
       shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed))
@@ -290,6 +302,20 @@ class StockLikeAcc:
                                       jerk_upper=shaped.jerk_upper, jerk_lower=shaped.jerk_lower,
                                       comfort_band_upper=shaped.comfort_upper, comfort_band_lower=shaped.comfort_lower,
                                       stopping=shaped.stop_req)
+
+  def _read_urgency(self) -> float:
+    """Item 8: CarControlSP.urgency of this step, clipped to [0, 1]; 0 for anything else (no CarControlSP, no such field, not finite). Never raises."""
+    if self._urgency_missing or self.urgency_ref is None:
+      return 0.0
+    try:
+      u = float(self.urgency_ref.urgency)
+    except AttributeError:
+      self._urgency_missing = True
+      carlog.error({"event": "stock-like cruise urgency field missing"})
+      return 0.0
+    except Exception:
+      return 0.0
+    return min(u, 1.0) if u > 0.0 else 0.0  # (NaN is not above 0)
 
   def _net_gate(self, t: float, CC, ego: Ego) -> float:
     """Item 6, net_mode 1 and 2, at every law step: the bound on aReqRaw from the planner's request (math.inf = none), and self.net_stop."""
@@ -423,10 +449,12 @@ class StockLikeAccCarController:
       params = DEFAULT_PARAMS
       if tuned:
         try:
-          params = apply_live_tune(TUNED_PARAMS, get_live_tune())
+          # controller 4 starts with urgent braking on (the tune's "urgent": false turns it off); controllers 2 and 3 never have it
+          base = dataclasses.replace(TUNED_PARAMS, urgent=True) if model else TUNED_PARAMS
+          params = apply_live_tune(base, get_live_tune())
         except Exception:  # apply_live_tune does not raise; the car must start whatever happens
           carlog.exception("stock-like cruise: live tuning failed")
-          params = TUNED_PARAMS
+          params = base
       if model:
         # controller 4: controller 3 with the plain minimum of its own request and the planner's request (in this mode the cruise law,
         # lowered by the driving model's request only while the planner's model gate is open, see longitudinal_planner.py); the tune
@@ -434,6 +462,9 @@ class StockLikeAccCarController:
         if params.net_mode != 2:
           carlog.info({"event": "stock-like cruise model mode: net_mode forced to 2", "net_mode_in_tune": params.net_mode})
           params = dataclasses.replace(params, net_mode=2)
+      elif params.urgent:  # the tune cannot give controller 3 the urgent rule: its net_mode 1 gate would turn the planner's bound off with a lead in view
+        carlog.info({"event": "stock-like cruise urgent braking is for controller 4 only: forced off"})
+        params = dataclasses.replace(params, urgent=False)
       # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
       carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "tuned" if tuned else "copy",
                    "params": dataclasses.asdict(params)})
@@ -443,11 +474,13 @@ class StockLikeAccCarController:
   def stock_acc_active(self) -> bool:
     return self.stock_acc is not None and not self.stock_acc.faulted
 
-  def update_stock_acc(self, CC, CS) -> None:
+  def update_stock_acc(self, CC, CS, CC_SP=None) -> None:
     """Every car controller frame (100 Hz), after the lead data and the tuning state are updated. The law runs on
-    the frames that send the cruise frame (50 Hz)."""
+    the frames that send the cruise frame (50 Hz). CC_SP: CarControlSP (only controller 4 reads its urgency)."""
     acc = self.stock_acc
     if acc is not None:
+      if acc.params.urgent:
+        acc.urgency_ref = CC_SP
       if acc.params.fuse_cameras or acc.params.net_mode:
         acc.lead_ref = self.lead_one  # the comma camera's lead: stored here, read after sendcan (the gate of item 6 reads it in the next step)
       if acc.params.net_mode:

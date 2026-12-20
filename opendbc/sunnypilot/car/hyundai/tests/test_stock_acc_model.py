@@ -14,7 +14,7 @@ from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
-MODEL_PARAMS = dataclasses.replace(TUNED_PARAMS, net_mode=2)
+MODEL_PARAMS = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)  # controller 4 starts with urgent braking on (item 8)
 
 
 class TestSwitchAndFlags(unittest.TestCase):

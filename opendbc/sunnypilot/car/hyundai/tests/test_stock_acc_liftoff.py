@@ -8,7 +8,9 @@ aa595bd29). Rules proved here:
   - it fires only on a real need (request above 0, falling, no gas); not on small overshoots near the set speed, not on a dip shorter than
     the confirmation frames, not on item 3's anticipation alone (a mutation using the final request instead of the law's fails), and the
     planner's or the mode's bound beats the anticipation's gentle fall; a running lift-off holds to -(need - 0.1) (no flip-flop); gas ends it
-  - the fall from the level reaches 0 in about accel_liftoff_s; below 0 the rate is the table's; the reported JerkLowerLimit is the rate, at most 5.0
+  - the fall from the level reaches 0 in about accel_liftoff_s, but never faster than jerk_lower_max (4.0 m/s^3 since 12-19, the user's margin below
+    the car's own 4.3): from 1.5 m/s^2 it takes 0.375 s, not 0.25 s; below 0 the rate is the table's; the reported JerkLowerLimit is the rate, at most
+    4.0. jerk_lower_max = 0 is the old behaviour (a fall of level / s up to 12.7 m/s^3, the report cut at 5.0)
   - the closed loop: braking from the top of a climb (16 m/s, stopped car 70 m ahead) is no worse than before the raised cap
   - the live tune parses numbers, rejects everything else
 """
@@ -21,6 +23,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNA
 from opendbc.sunnypilot.car.hyundai.tests import stock_acc_sim as sim
 
 MPH = 0.44704
+CAP = TUNED_PARAMS.jerk_lower_max  # 4.0
+OLD_CAP = dataclasses.replace(TUNED_PARAMS, jerk_lower_max=0.0)  # before 12-19: the fall is level / accel_liftoff_s, the report at most 5.0
 N1 = dataclasses.replace(TUNED_PARAMS, accel_liftoff_n=1)  # no confirmation time: the first frame of the need starts the lift-off
 NO_LIFT = dataclasses.replace(TUNED_PARAMS, accel_liftoff_s=0.0, accel_liftoff_need=0.0)
 # the tuned set before aa595bd29: the S curve of 1.2, no start rule, the old cap, no launch exemption, no lift-off
@@ -71,11 +75,11 @@ class TestLaw(unittest.TestCase):
     _, off = fall(NO_LIFT, 28.0)
     t_on = next(i for i, (_, a, _) in enumerate(on) if a <= 0.0) * DT
     t_off = next(i for i, (_, a, _) in enumerate(off) if a <= 0.0) * DT
-    self.assertAlmostEqual(t_on, 0.25, delta=0.04)  # the level / 0.25 s
+    self.assertAlmostEqual(t_on, 1.5 / CAP, delta=0.04)  # the level / 4.0 (the rate that 0.25 s would need from 1.5 is 6.0: capped)
     self.assertGreater(t_off, 1.2)  # the table's 1.0 m/s^3 from 1.5
     for (p, a, out), (_, _, o_off) in zip(on[:10], off[:10], strict=True):
-      self.assertAlmostEqual(p - a, 6.0 * DT, delta=0.005)  # 1.5 / 0.25: the request itself falls at the lift-off rate
-      self.assertEqual(out["JerkLowerLimit"], LIFT_JL_REPORT_MAX)  # the reported field is clamped to a value already sent on this car
+      self.assertAlmostEqual(p - a, CAP * DT, delta=0.005)  # the request itself falls at the capped lift-off rate
+      self.assertEqual(out["JerkLowerLimit"], CAP)  # the reported field is the fall, at most the cap
       self.assertEqual(o_off["JerkLowerLimit"], 1.0)
     # below 0 the table's rate holds (raw -0.7: 1.0): the request there is the one without the lift-off, from its own crossing
     k = next(i for i, (_, a, _) in enumerate(on) if a < 0.0)
@@ -83,28 +87,36 @@ class TestLaw(unittest.TestCase):
       self.assertEqual(out["JerkLowerLimit"], 1.0)
       self.assertAlmostEqual(p - a, 1.0 * DT, places=6)
 
-  def test_the_reported_field_never_exceeds_the_clamp_but_the_fall_is_the_rate(self):
-    """whatever the level and the time: during a lift-off JerkLowerLimit <= 5.0 (the highest value sent on this car in operation), and the
-    request falls at the lift-off rate (level / s, up to jerk_max) as before"""
+  def test_the_reported_field_never_exceeds_the_cap_and_the_fall_is_the_rate(self):
+    """whatever the level and the time: during a lift-off JerkLowerLimit <= jerk_lower_max (4.0), and the request falls at the lift-off rate
+    (level / s, up to jerk_max and the cap): the report is the fall"""
     self.assertEqual(LIFT_JL_REPORT_MAX, 5.0)
     for s in (0.15, 0.25, 0.5, 1.0):
       p = dataclasses.replace(N1, accel_liftoff_s=s)
       m, rows = fall(p, 28.0, n=60)
       level = rows[0][0]
-      rate = min(round(level / s, 1), p.jerk_max)
+      rate = min(round(level / s, 1), p.jerk_max, CAP)
       n = 0
       for prev, a, out in rows:
         if m.lift is False and prev <= 0.0:
           break
         if prev > rate * DT + 1e-9 and a > 0.0 and out["JerkLowerLimit"] > 1.0:
           n += 1
-          self.assertLessEqual(out["JerkLowerLimit"], LIFT_JL_REPORT_MAX, s)
+          self.assertLessEqual(out["JerkLowerLimit"], CAP, s)
           self.assertAlmostEqual(prev - a, max(rate, 1.0) * DT, delta=0.0051, msg=s)  # the unrounded fall step is the lift-off rate
       self.assertGreater(n, 3, s)
-    # a rate below the clamp is reported as it is
+    # a rate below the cap is reported as it is
     p = dataclasses.replace(N1, accel_liftoff_s=0.6)  # 1.5 / 0.6 = 2.5
     _, rows = fall(p, 28.0, n=5)
     self.assertEqual(rows[0][2]["JerkLowerLimit"], 2.5)
+
+  def test_without_the_cap_it_is_the_old_behaviour(self):
+    """jerk_lower_max = 0: the fall is level / 0.25 s = 6.0 m/s^3 from 1.5 and the report is cut at 5.0, as deployed on 12-19"""
+    p = dataclasses.replace(OLD_CAP, accel_liftoff_n=1)
+    _, rows = fall(p, 28.0, n=10)
+    for prev, a, out in rows[:5]:
+      self.assertAlmostEqual(prev - a, 6.0 * DT, delta=0.005)
+      self.assertEqual(out["JerkLowerLimit"], LIFT_JL_REPORT_MAX)
 
   def test_it_does_not_overshoot_below_zero(self):
     _, on = fall(N1, 28.0)
@@ -203,7 +215,7 @@ class TestConfirmation(unittest.TestCase):
       first = next(i for i, r in enumerate(rows) if r[1])
       self.assertEqual(first, n - 1, n)
       t0 = next(i for i, r in enumerate(rows) if r[0] <= 0.0)
-      self.assertAlmostEqual(t0 * DT, (n - 1) * DT + 0.25, delta=0.08, msg=n)  # the confirmation costs (n - 1) frames
+      self.assertAlmostEqual(t0 * DT, (n - 1) * DT + 1.5 / CAP, delta=0.08, msg=n)  # the confirmation costs (n - 1) frames
 
   def test_the_count_restarts_when_the_need_goes(self):
     p = dataclasses.replace(TUNED_PARAMS, accel_liftoff_n=3)
@@ -268,7 +280,7 @@ class TestAnticipation(unittest.TestCase):
     self.assertTrue(rows[0][1])
     self.assertGreater(rows[0][2], 1.0)
     k = next(i for i, r in enumerate(rows) if r[0] <= 0.0)
-    self.assertLessEqual(k * DT, a0 / (a0 / 0.25) + 0.06)  # 0.25 s from where it started
+    self.assertLessEqual(k * DT, a0 / min(a0 / 0.25, CAP) + 0.06)  # the lift-off time (0.25 s, longer where the cap acts) from where it started
     # the same without the planner bound: the gentle fall (the lift-off does not start)
     m = top_of_climb(p)
     for _ in range(40):
@@ -319,7 +331,7 @@ class TestClosedLoop(unittest.TestCase):
     for vx, d0, vl in ((12.0, 50.0, 3.0), (16.0, 50.0, 3.0), (16.0, 25.0, 10.0), (20.0, 100.0, 0.0), (24.0, 70.0, 0.0)):
       _, t_base = self.scene(BASE, vx, d0, vl)
       _, t_on = self.scene(TUNED_PARAMS, vx, d0, vl)
-      self.assertLessEqual(t_on, t_base + 0.04, (vx, d0, vl, t_base, t_on))
+      self.assertLessEqual(t_on, t_base + 0.08, (vx, d0, vl, t_base, t_on))  # the 4.0 m/s^3 cap costs up to 0.06 s here (12-19: +0.04 without it)
 
 
 class TestLiveTune(unittest.TestCase):

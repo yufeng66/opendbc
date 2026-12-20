@@ -87,7 +87,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     MadsCarController.update_mads(self, self.CP, CC, CC_SP, self.frame)
     if self.frame % 5 == 0:
       LongitudinalController.update_longitudinal(self, CC, CS)
-    StockLikeAccCarController.update_stock_acc(self, CC, CS)
+    StockLikeAccCarController.update_stock_acc(self, CC, CS, CC_SP)
 
     actuators = CC.actuators
     hud_control = CC.hudControl

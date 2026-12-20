@@ -67,7 +67,7 @@ LAUNCH_STAND_V = 0.5            # m/s: a climb that begins below this speed is a
 LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends) when the target is this far below it
 # m/s^3: the highest JerkLowerLimit the field carries during a lift-off (openpilot's own long sends 5.0 on every frame; the car's cruise unit
 # sends up to 4.3 in a hard brake and 5.0 at rest; 10.0 only in its first start-up frames)
-LIFT_JL_REPORT_MAX = 5.0
+LIFT_JL_REPORT_MAX = 5.0  # (the tuned controllers have StockAccParams.jerk_lower_max = 4.0 instead: then both the report and the fall are capped at that)
 LIFT_HYST = 0.1                 # m/s^2: a running lift-off holds while the need is below accel_liftoff_need - this (no flip-flop at the threshold)
 MPH = 0.44704
 
@@ -170,6 +170,14 @@ def _hat(x, kn):
   j = bisect_left(kn, x) - 1
   j = min(max(j, 0), len(kn) - 2)
   return j, (x - kn[j]) / (kn[j + 1] - kn[j])
+
+
+def _urgent_jl(jl, raw, areq, urgency, jl_urgent):
+  """item 8, urgent braking: the lower jerk limit of a request that falls below 0 (the table's jl, raised toward jl_urgent by the urgency u in
+  (0, 1]: jl + u x (jl_urgent - jl), to 0.1 like the field). Unchanged for a request that does not fall below 0 and where the table is higher."""
+  if raw < 0.0 and raw < areq and jl_urgent > jl:
+    return round(jl + urgency * (jl_urgent - jl), 1)
+  return jl
 
 
 # min / max of two values that also return the "numpy scalar" flag of the value chosen (Python's min keeps the first value
@@ -355,7 +363,7 @@ class StockAccel:
     return round(ju, 1), round(jl, 1)
 
   def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf, ax_valid=True, net_stop=False,
-             net_max=math.inf):
+             net_max=math.inf, urgency=0.0):
     """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
     vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target - with
     input_mode 'raw' the raw radar track's LONG_DIST and REL_SPEED of the latest radar cycle (call at 50 Hz, hold the cycle's values
@@ -372,7 +380,9 @@ class StockAccel:
     request without the bound, max(request, floor)), so the soft stop's ease before a hold is kept; raw_max is applied after the floor.
     net_stop (not in the reference; False = the reference): the planner is in its stopping state (item 6, StockAccParams.net_stop_hold).
     With no target, below the StopReq speed and a request below 0 it sets the stop hold; that hold ends on gas, or when net_stop is False
-    and the request is above RESTART_A. A hold set by a target ends by the target rule as before."""
+    and the request is above RESTART_A. A hold set by a target ends by the target rule as before.
+    urgency (not in the reference; 0 = the reference): item 8, urgent braking (StockAccParams.urgent, controller 4): 0 to 1, from the planner. While it
+    is above 0 and the request falls below 0, the lower jerk limit is the table's raised toward urgent_jl by it. Not used without tn.urgent."""
     f = self.f
     if self.input_mode == 'raw':
       d, rel = self._input_stage(target, d, rel)
@@ -506,6 +516,9 @@ class StockAccel:
       self.ant_active = False
 
     ju, jl = self._jerks(raw, v, followed)
+    urg = urgency > 0.0 and tn is not None and tn.urgent  # item 8
+    if urg:
+      jl = _urgent_jl(jl, raw, self.areq, urgency, tn.urgent_jl)
     lift_was = self.lift
     self.lift = False
     self.lift_need = math.inf
@@ -514,8 +527,12 @@ class StockAccel:
     if tn is not None:
       if self.ant_active:
         ju, jl = self._jerks(raw_law, v, followed)  # the jerk tables of the law's own request: they differ at the sign of raw
+        if urg:
+          jl = _urgent_jl(jl, raw_law, self.areq, urgency, tn.urgent_jl)
       if self.ant_active and raw > -1.2 and raw_law >= self.areq:  # only while the law alone would not be falling: never slower than the law
         jl = min(jl, tn.ant_jerk)
+      if tn.jerk_lower_max > 0.0 and jl > tn.jerk_lower_max:
+        jl = tn.jerk_lower_max  # item 7: no lower jerk limit above the cap, so no fall above it either
       jl_tab = jl  # the lower jerk limit before the lift-off (which can override item 3's ant_jerk: its need counts the law's, the net and the mode's bounds)
       self.lift_need = lift_need
       lift_ok = (tn.accel_liftoff_s > 0.0 and tn.accel_liftoff_need > 0.0 and self.areq > 0.0 and raw < self.areq and not gas
@@ -525,7 +542,10 @@ class StockAccel:
         # accel_liftoff: a real need to brake (it held for accel_liftoff_n frames) while the request is still positive: the request falls to 0
         # within accel_liftoff_s, like a lift-off
         if not lift_was:
-          self.lift_rate = round(min(self.areq / tn.accel_liftoff_s, tn.jerk_max), 1)  # set by the level where the lift-off starts, held until it ends
+          rate = min(self.areq / tn.accel_liftoff_s, tn.jerk_max)  # set by the level where the lift-off starts, held until it ends
+          if tn.jerk_lower_max > 0.0:
+            rate = min(rate, tn.jerk_lower_max)  # item 7: the fall is capped too (a high level then takes longer than accel_liftoff_s)
+          self.lift_rate = round(rate, 1)
         jl = max(jl, self.lift_rate)
         self.lift = True
       ju_tab = ju  # the jerk table's value, before the scale and the release rate
@@ -592,6 +612,7 @@ class StockAccel:
     cbl = _interp(v, f['jk_v'], f['cbl_f']) if followed else 0.0
     if self.lift:
       jl = min(jl, max(LIFT_JL_REPORT_MAX, jl_tab))  # the REPORTED field stays within the values already sent on this car; the fall itself used the full rate
+      # (with jerk_lower_max > 0 this changes nothing: jl was capped before the ramp, so the report is the fall)
     out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
                ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(self.stopreq))
     return out
@@ -619,10 +640,10 @@ class AccOutput:
 class AccLaw(ABC):
   @abstractmethod
   def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf, net_stop: bool = False,
-             net_bound: float = math.inf) -> AccOutput:
+             net_bound: float = math.inf, urgency: float = 0.0) -> AccOutput:
     """t: CAN time in s. Called once per sent cruise frame (50 Hz), engaged or not. raw_upper: upper bound on aReqRaw before
     the law's ramp (shaping.raw_upper_bound). net_stop: the planner is in its stopping state and item 6's stop hold is on. net_bound:
-    item 6's bound (the planner's request while the gate is on), applied before the soft stop's floor."""
+    item 6's bound (the planner's request while the gate is on), applied before the soft stop's floor. urgency: item 8 (urgent braking), 0 to 1."""
 
   def reset(self) -> None:
     """Clear the ramp state. Called whenever the shaping step forced the request to zero (not longActive, or gas pressed)."""
@@ -682,8 +703,9 @@ class StockLikeLaw(AccLaw):
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 
   def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf, net_stop: bool = False,
-             net_bound: float = math.inf) -> AccOutput:
-    """net_bound: item 6's bound (math.inf = none); the second model gets raw_upper only"""
+             net_bound: float = math.inf, urgency: float = 0.0) -> AccOutput:
+    """net_bound: item 6's bound (math.inf = none); the second model gets raw_upper only. urgency: item 8 (0 to 1); both models get it (the
+    second one falls toward its own, higher request at the same raised rate, so the lower of the two ramps is the first one's)"""
     m = self.model
     sh = self.shadow
     if not cruise.main_on:
@@ -707,7 +729,7 @@ class StockLikeLaw(AccLaw):
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                  vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
                  gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, net_stop=net_stop,
-                 net_max=net_bound)
+                 net_max=net_bound, urgency=urgency)
     if sh is not None:
       if was_net_hold and not m.stopreq:
         # The network hold ended in this step (the planner left stopping and the request is above RESTART_A, or gas). The second model's
@@ -718,7 +740,7 @@ class StockLikeLaw(AccLaw):
         sh.stopreq = False
       s = sh.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                     vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
-                    gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid)
+                    gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, urgency=urgency)
       o = self._lower_of(o, s)
     if default_gap:
       m.prev_gap = 0  # the stand-in level is not a level of the drive: the next valid level is no change
