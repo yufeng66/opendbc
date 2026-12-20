@@ -12,6 +12,9 @@ Proved here:
     request are at most 4.0 m/s^3, in a randomized run of the real law (a mutation test: without the cap the same run exceeds it)
   - the card side: controller 4 starts with it on, "urgent": false switches it off, controllers 2 and 3 never have it, the value read from
     CarControlSP is clipped to [0, 1] and anything unreadable is 0
+  - the car controller (CarController.update / apply) gives its CarControlSP to the cruise, and the urgency reaches the sent frame through it
+  - the anticipation path of the law (early gentle braking) raises the lower jerk limit with the urgency too (a code review on 12-19 found
+    the car controller's hand-over and this path untested)
 """
 import dataclasses
 import math
@@ -27,6 +30,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound, sh
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
 from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_net import Rig
 from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
+from opendbc.sunnypilot.car.hyundai.tests.test_stock_like_acc import Sequence
 
 MPH = 0.44704
 CAP = 4.0
@@ -216,6 +220,42 @@ class TestLaw(unittest.TestCase):
     cr = Cruise(enabled=True, long_active=True, set_speed=30.0, gap=3, main_on=True, set_speed_mph=70.0)
     law.update(1000.0, NO_TARGET, Ego(v_ego=20.0, v_wheels_rear=20.0, v_cluster_mph=45.0, a_long_esp=0.0), cr, net_bound=-2.0, urgency=0.7)
     self.assertEqual(seen, [0.7, 0.7])
+
+
+class TestAnticipationPath(unittest.TestCase):
+  """the early gentle braking (item 3) is the lower request while a target closes in; the lower jerk limit then comes from the jerk table of the
+  LAW's own request (raw_law), and the urgency has to raise that one: the generic call on the final request is overwritten there"""
+
+  def run_closing(self, u, n=40):
+    m = model(C4)
+    step(m, 60)
+    rows = []
+    for i in range(n):
+      out = step(m, 1, vset_mph=70.0, target=True, d=50.0 - 0.06 * i, rel=-6.0, urgency=u)
+      rows.append((m.ant_active, out["JerkLowerLimit"], out["aReqRaw"]))
+    return rows
+
+  def test_the_urgency_raises_the_lower_jerk_limit_of_the_anticipation(self):
+    base = self.run_closing(0.0)
+    k = next(i for i, r in enumerate(base) if r[0])  # the first frame of the anticipation: the request starts to fall
+    self.assertLess(base[k][1], CAP)
+    self.assertLess(base[k][2], 0.0)
+    for u in (0.5, 1.0):
+      rows = self.run_closing(u)
+      self.assertTrue(rows[k][0], u)
+      self.assertEqual(rows[k][2], base[k][2])  # the same request: only the limit differs
+      self.assertEqual(rows[k][1], round(base[k][1] + u * (CAP - base[k][1]), 1), u)
+      self.assertGreater(rows[k][1], base[k][1])
+    self.assertEqual(self.run_closing(1.0)[k][1], CAP)
+
+  def test_urgent_off_leaves_the_anticipation_alone(self):
+    p = dataclasses.replace(C4, urgent=False)
+    a, b = model(p), model(p)
+    step(a, 60)
+    step(b, 60)
+    for i in range(40):
+      kw = dict(vset_mph=70.0, target=True, d=50.0 - 0.06 * i, rel=-6.0)
+      self.assertEqual(step(a, 1, urgency=1.0, **kw), step(b, 1, urgency=0.0, **kw))
 
 
 class TestLiftOffCap(unittest.TestCase):
@@ -436,6 +476,44 @@ class TestCardSide(unittest.TestCase):
       self.assertFalse(r.acc.faulted)
     for _ in range(3):
       self.assertTrue(math.isfinite(r.step(accel=-1.0, v=20.0, set_speed=30.0).a_req_value))
+
+
+class TestCarControllerHandsOverCCSP(unittest.TestCase):
+  """CarController.update(CC, CC_SP, ...) must give CC_SP to the stock-like cruise (the car half of urgent braking). The test above calls
+  update_stock_acc() directly, so a car controller that forgets the argument would pass it and urgent braking would be silently half dead."""
+
+  def test_apply_passes_the_carcontrolsp_of_the_step(self):
+    ci = make_car("3")
+    acc = ci.CC.stock_acc
+    seq = Sequence(60)
+    seen = []
+    with mock.patch.object(acc, "step", side_effect=lambda *a, **k: seen.append(acc.urgency_ref)):
+      for k in range(30):
+        ci.update(seq.packets(k))
+        CC, CC_SP = seq.controls(k)
+        ci.apply(CC, CC_SP, k)
+        self.assertIs(acc.urgency_ref, CC_SP, k)
+        ci.update_after_send()
+    self.assertEqual(len(seen), 30)
+
+  def test_urgency_reaches_the_sent_frame_through_apply(self):
+    """end to end through CarInterface.apply: CC_SP.urgency = 1 makes the JerkLowerLimit of the sent cruise frame 4.0 while the request falls"""
+    ci = make_car("3")
+    acc = ci.CC.stock_acc
+    seq = Sequence(900)
+    jl = []
+    for k in range(600):
+      ci.update(seq.packets(k))
+      CC, CC_SP = seq.controls(k)
+      CC_SP.urgency = 1.0
+      ci.apply(CC, CC_SP, k)
+      ci.update_after_send()
+      o = acc.output
+      if acc.urgency > 0.0 and o.jerk_lower > 0.0:
+        jl.append(o.jerk_lower)
+    self.assertGreater(acc.urgency + max(jl, default=0.0), 0.0)
+    self.assertGreater(len(jl), 50)  # the card step read u = 1 on many steps
+    self.assertLessEqual(max(jl), CAP)
 
 
 if __name__ == "__main__":
