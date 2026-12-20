@@ -510,15 +510,17 @@ class StockLikeAccCarController:
       return (acc.lead_data if acc.params.cluster_from_selector else self.lead_data), acc.tuning, out.status, out.ref_distance
     return self.lead_data, self.tuning, None, None
 
-  def stock_acc_radar_distance_bars(self, hud_control) -> int | None:
-    """The bar for the gap field of the emulated radar's 0x398 frame while the stock-like cruise drives: 4 at bar 4, else None (today's
-    constant, which is bar 3). The car's own radar sends 1-4 there (byte 5 = 0x45 | bar << 3). Bars 1-3 stay as they were: this mode changes
-    no frame but the cruise frame, and nobody has seen what the cluster does with the field. The SCC12 TauGapSet field carries all four bars as the
-    car's own bar + 5 (hyundaican.blended_scc12_tau_gap), the radar frame carries bar 4 as well, as the car's own radar does."""
-    acc = self.stock_acc
-    if acc is not None and not acc.faulted and hud_control.leadDistanceBars == 4:
-      return 4
-    return None
+  def stock_acc_distance_bar(self, hud_control) -> int:
+    """The following-distance bar that both frames of the blended cars carry: SCC12 TauGapSet (the car's own bar + 5) and the gap field of the
+    emulated radar's 0x398 frame (the car's own 0x45 | bar << 3: 0x4d 0x55 0x5d 0x65), so that the pair is always (n, n + 5) as in the car's own frames.
+    Bars 1-3 as sent. Bar 4 only while the stock-like cruise drives (controlsd sends bar 4 only then, and not while the mode is faulted): else 3.
+    A level outside 1-4 (not expected: openpilot sends 1-4) is returned as it is."""
+    bar = hud_control.leadDistanceBars
+    if bar == 4:
+      acc = self.stock_acc
+      if acc is None or acc.faulted:
+        return 3
+    return bar
 
   def stock_acc_reported_accel(self) -> float:
     """The acceleration reported in carOutput: the aReqValue sent."""

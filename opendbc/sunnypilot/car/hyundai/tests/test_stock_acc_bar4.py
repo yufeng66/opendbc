@@ -1,7 +1,8 @@
 """
 Bar 4 of the stock-like cruise (HyundaiStockLikeAcc 1-3), the car side: the law reads bar 4 as the car's level 4, the cruise frame sends the SCC12
-TauGapSet (bits 37-40, 4 bits) as the car's own cruise does, bar + 5 = 6, 7, 8, 9 for bars 1-4, and the emulated radar's 0x398 frame carries the bar in
-its gap field (byte 5 = 0x45 | bar << 3, as the car's own radar sends it) at bar 4 only. Bars 1-3 send what they always sent in 0x398.
+TauGapSet (bits 37-40, 4 bits) as the car's own cruise does, bar + 5 = 6, 7, 8, 9 for bars 1-4, and the emulated radar's 0x398 frame carries the same
+bar in its gap field (byte 5 = 0x45 | bar << 3, as the car's own radar sends it): the pair is always (n, n + 5). Bar 4 is sent only while the
+stock-like cruise drives (not faulted): else both frames say bar 3.
 """
 import copy
 import unittest
@@ -95,6 +96,15 @@ CLASSIC_FRAMES = {
   3: {0x420: "514659c894526900", 0x421: "00200027e4841105", 0x389: "00a0280001080004"},
   4: {0x420: "514661c894526900", 0x421: "00200027e4841105", 0x389: "00a0280001080004"},
 }
+# The whole blended SCC12 0x421 frame at bars 1-4 in the three states, for the inputs of blended_frames() below (counter 7, objects distance 33.3 m, set
+# speed 70, no stop request): engaged (ACCMode 1, ACCMode_Inactive 0), idle with the main switch on (ACCMode 0, Inactive 1, the set speed still shown) and
+# main off (MainMode_ACC 0, VSetDis 0). Read by hand against the DBC: byte 3 = 0x19 / 0x49 / 0x41 (bit 27 MainMode_ACC, bits 28-29 ACCMode, bit 30
+# ACCMode_Inactive, bits 24-26 the objects distance's high bits), byte 4 bits 5-7 and byte 5 bit 0 the TauGapSet, VSetDis from bit 41, byte 0 the checksum.
+GOLDEN_SCC12 = {
+  (True, True): {1: "4c704a19c08c0000", 2: "06704a19e08c0000", 3: "62704a19008d0000", 4: "28704a19208d0000"},
+  (False, True): {1: "3d704a49c08c0000", 2: "77704a49e08c0000", 3: "13704a49008d0000", 4: "59704a49208d0000"},
+  (False, False): {1: "80704a41c0000000", 2: "ca704a41e0000000", 3: "ae704a4100010000", 4: "e4704a4120010000"},
+}
 SET_SPEED = 70
 NO_TAU_GAP = ~(0xF << 37) & ((1 << 64) - 1)  # every bit of the 8 bytes but the SCC12 following-distance field
 NO_TAU_GAP_NO_CHECKSUM = NO_TAU_GAP & ~0xFF
@@ -172,6 +182,26 @@ class TestScc12TauGap(unittest.TestCase):
       for bar in (1, 2, 3, 4):
         self.assertEqual((as_int(blended_frames(bar, enabled, main)[0x421]) >> 37) & 0xF, bar + 5, (enabled, main, bar))
 
+  def test_the_whole_frame_is_golden_when_engaged_idle_and_main_off(self):
+    # kills any change of the idle or main-off fields (the set speed shown while idle, MainMode_ACC, ACCMode, ACCMode_Inactive, the checksum)
+    for (enabled, main), want in GOLDEN_SCC12.items():
+      for bar, hexframe in want.items():
+        with self.subTest(enabled=enabled, main=main, bar=bar):
+          self.assertEqual(blended_frames(bar, enabled, main)[0x421].hex(), hexframe)
+
+  def test_the_state_fields_are_read_by_hand_in_the_three_states(self):
+    for (enabled, main) in GOLDEN_SCC12:
+      for bar in (1, 2, 3, 4):
+        x = as_int(bytes.fromhex(GOLDEN_SCC12[(enabled, main)][bar]))
+        got = blended_frames(bar, enabled, main)[0x421]
+        self.assertEqual(got.hex(), GOLDEN_SCC12[(enabled, main)][bar])
+        self.assertEqual((x >> 27) & 1, int(main))                      # MainMode_ACC
+        self.assertEqual((x >> 28) & 3, 1 if enabled else 0)            # ACCMode
+        self.assertEqual((x >> 30) & 1, 0 if enabled else 1)            # ACCMode_Inactive
+        self.assertEqual((x >> 41) & 0xFF, SET_SPEED if main else 0)    # VSetDis (also while idle: the set speed stays on the cluster)
+        self.assertEqual((x >> 37) & 0xF, bar + 5)                      # TauGapSet in every state
+        self.assertEqual((x >> 49) & 1, 0)                              # StopReq
+
   def test_a_bar_outside_1_to_4_keeps_the_old_values(self):
     self.assertEqual(hyundaican.blended_scc12_tau_gap(0), 0)
     for bar in (5, 7, 255):
@@ -203,12 +233,32 @@ class TestCarController(unittest.TestCase):
       self.assertEqual(f[1][0], hyundai_checksum(f[1][1:8]))
     self.assertEqual(scc12_tau_gap(sends), {9})  # the literal: the car's own bar + 5
 
-  def test_bars_1_to_3_send_what_they_always_sent_in_the_radar_frame(self):
-    for bar in (1, 2, 3):
+  def test_bars_1_to_3_go_to_the_radar_frame_as_they_are_and_scc12_sends_bar_plus_5(self):
+    for bar, byte in ((1, 0x4D), (2, 0x55), (3, 0x5D)):
       with self.subTest(bar=bar):
         sends = run_frames(make_ci(stock_like=True), bar)
-        self.assertEqual({f[1][5] for f in radar_gap_frames(sends)}, {0x5D})
+        gap = radar_gap_frames(sends)
+        self.assertGreaterEqual(len(gap), 10)
+        self.assertEqual({f[1][5] for f in gap}, {byte})
         self.assertEqual(scc12_tau_gap(sends), {bar + 5})
+
+  def test_the_pair_is_always_n_and_n_plus_5(self):
+    # every controller (stock-like cruise on, off = openpilot's own long, faulted), engaged and idle, bars 1-4: the radar's byte 5 decoded by hand and
+    # the SCC12 field are one bar plus 5; bar 4 is sent only by the stock-like cruise that is not faulted (else 3)
+    for stock_like in (True, False):
+      for faulted in (False, True):
+        for engaged in (True, False):
+          for bar in (1, 2, 3, 4):
+            with self.subTest(stock_like=stock_like, faulted=faulted, engaged=engaged, bar=bar):
+              ci = make_ci(stock_like=stock_like)
+              if faulted and stock_like:
+                ci.CC.stock_acc.latch_fault("test")
+              sends = run_frames(ci, bar, n=30, engaged=engaged)
+              radar = {(f[1][5] - 0x45) >> 3 for f in radar_gap_frames(sends)}
+              want = 4 if bar == 4 and stock_like and not faulted else min(bar, 3)
+              self.assertEqual(radar, {want})
+              self.assertEqual({f[1][5] & 7 for f in radar_gap_frames(sends)}, {5})  # the other bits of the byte as always: 0x45 | bar << 3
+              self.assertEqual(scc12_tau_gap(sends), {want + 5})
 
   def test_only_the_radar_gap_byte_and_the_cruise_frame_differ_between_bar_3_and_4(self):  # (non_scc drops the cruise frames)
     a, b = make_ci(stock_like=True), make_ci(stock_like=True)
@@ -223,19 +273,22 @@ class TestCarController(unittest.TestCase):
         else:
           self.assertEqual(fx, fy, k)
 
-  def test_without_the_stock_like_cruise_bar_4_changes_nothing(self):
-    # bar 4 cannot reach the car there (controlsd), but the car code must not change a frame if it did
+  def test_without_the_stock_like_cruise_bar_4_is_bar_3_in_both_frames(self):
+    # bar 4 cannot reach the car there (controlsd), but if it did: the same frames as at bar 3, the radar's and SCC12's (bar 3: 8 and 0x5d)
     on_3 = run_frames(make_ci(stock_like=False), 3)
     on_4 = run_frames(make_ci(stock_like=False), 4)
     self.assertEqual({f[1][5] for f in radar_gap_frames(on_4)}, {0x5D})
-    self.assertEqual(scc12_tau_gap(on_4), {9})  # the literal: the car's own bar + 5 (the cruise frame, not the stock-like cruise, sets it)
+    self.assertEqual(scc12_tau_gap(on_4), {8})  # the literals: the car's own bar 3 + 5
     for x, y in zip(on_3, on_4, strict=True):
-      self.assertEqual(non_scc(x), non_scc(y))
+      self.assertEqual(x, y)
 
-  def test_a_faulted_mode_sends_the_default_gap_byte(self):
-    ci = make_ci(stock_like=True)
-    ci.CC.stock_acc.latch_fault("test")
-    self.assertEqual({f[1][5] for f in radar_gap_frames(run_frames(ci, 4))}, {0x5D})
+  def test_a_faulted_mode_sends_bar_3_in_both_frames_at_bar_4_and_the_bar_at_bars_1_to_3(self):
+    for bar, byte in ((1, 0x4D), (3, 0x5D), (4, 0x5D)):
+      ci = make_ci(stock_like=True)
+      ci.CC.stock_acc.latch_fault("test")
+      sends = run_frames(ci, bar)
+      self.assertEqual({f[1][5] for f in radar_gap_frames(sends)}, {byte}, bar)
+      self.assertEqual(scc12_tau_gap(sends), {min(bar, 3) + 5}, bar)
 
   def test_bar_4_while_not_engaged_is_sent_too(self):
     # the cluster shows the bar before engagement; the cruise frame reads the same value

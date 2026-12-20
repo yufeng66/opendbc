@@ -732,7 +732,7 @@ class StockLikeLaw(AccLaw):
               openpilot's set speed is unset (Cruise.set_speed_valid False: 255 km/h, the first frames of an engagement) the
               current cluster speed is the set speed (not in the reference: the unit never sends an unset set speed)
     gap_level Cruise.gap: hudControl.leadDistanceBars (the car controller sends it as the SCC12 TauGapSet, bar + 5 as the car's own cruise does,
-              and bar 4 also in the gap field of the radar's 0x398 frame). A level outside 1-4 (not expected: openpilot sends 1-4 in this
+              and the bar also in the gap field of the radar's 0x398 frame). A level outside 1-4 (not expected: openpilot sends 1-4 in this
               mode) is replaced by the last valid level of this law, or level 3 before any (not in the reference; such a level does not count as a change of the
               gap level)
     gas       Ego.gas_pressed: carState.gasPressed = EMS16 CF_Ems_AclAct on this car

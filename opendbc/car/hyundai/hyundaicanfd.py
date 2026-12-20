@@ -349,11 +349,11 @@ def create_adrv_messages(packer, CAN, frame, can_canfd_blended, CS=None, acc_eng
 
 # RADAR_0x398 byte 5 of the car's own radar: 0x45 | (following-distance bar << 3), bars 1-4 (0x4d, 0x55, 0x5d, 0x65: all four are seen in the car's own frames)
 RADAR_0x398_GAP_BASE = 0x45
-RADAR_0x398_GAP_DEFAULT = 0x5D  # bar 3, what this emulation has always sent
+RADAR_0x398_GAP_DEFAULT = 0x5D  # bar 3, what this emulation sent before it carried the bar (and for a bar outside 1-4)
 
 
 def create_radar_aux_messages(packer, CAN, frame, distance_bars=None):
-  # distance_bars: the bar (1-4) for the gap field of RADAR_0x398 (the stock-like cruise); None = bar 3 as always
+  # distance_bars: the bar (1-4) for the gap field of RADAR_0x398, the same bar as in SCC12 TauGapSet (bar + 5); None or outside 1-4 = bar 3
   ret = []
   gap_byte = RADAR_0x398_GAP_BASE | (distance_bars << 3) if distance_bars in (1, 2, 3, 4) else RADAR_0x398_GAP_DEFAULT
 

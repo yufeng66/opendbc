@@ -237,12 +237,13 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
       can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, CC.leftBlinker, CC.rightBlinker))
 
     if self.CP.openpilotLongitudinalControl:
+      # the following-distance bar of the blended cars' pair: SCC12 TauGapSet (bar + 5) and the gap field of the radar's 0x398 (0x45 | bar << 3)
+      distance_bar = StockLikeAccCarController.stock_acc_distance_bar(self, hud_control)
       if lka_steering:
         # blended cars: ego data for the front radar; engaged as in the SCC12 openpilot sends (ACCMode)
         can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, can_canfd_blended, CS, CC.enabled))
         if can_canfd_blended and not self.ESCC.enabled:
-          can_sends.extend(hyundaicanfd.create_radar_aux_messages(self.packer, self.CAN, self.frame,
-                                                                     StockLikeAccCarController.stock_acc_radar_distance_bars(self, hud_control)))
+          can_sends.extend(hyundaicanfd.create_radar_aux_messages(self.packer, self.CAN, self.frame, distance_bar))
       elif not self.ccnc_lfa_steering:
         can_sends.extend(hyundaicanfd.create_fca_warning_light(self.packer, self.CAN, self.frame))
       if self.frame % 2 == 0:
@@ -255,7 +256,8 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
                                                       lead_data, hud_control, set_speed_in_units, stopping,
                                                       CC.cruiseControl.override, use_fca, self.CP,
                                                       CS.main_cruise_enabled, tuning, self.CAN, CS.out.vEgo, self.ESCC,
-                                                      obj_status=obj_status, obj_dist_ref=obj_dist_ref))
+                                                      obj_status=obj_status, obj_dist_ref=obj_dist_ref,
+                                                      distance_bar=distance_bar))
         else:
           can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
                                                          set_speed_in_units, hud_control, self.lead_data, CS.main_cruise_enabled, self.tuning))

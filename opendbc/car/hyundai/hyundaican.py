@@ -149,8 +149,9 @@ def create_lfahda_mfc(packer, enabled, lfa_icon):
 def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, idx, lead_data: LeadData,
                                           hud_control, set_speed, stopping, long_override, use_fca, CP,
                                           main_cruise_enabled, tuning, CAN, v_ego, ESCC: EnhancedSmartCruiseControl = None,
-                                          obj_status: int | None = None, obj_dist_ref: float | None = None):
+                                          obj_status: int | None = None, obj_dist_ref: float | None = None, distance_bar: int | None = None):
   # obj_status / obj_dist_ref: SCC14 ObjStatus and SCC12 ACC_ObjDist_Ref from the stock-like cruise (None: today's fields)
+  # distance_bar: the bar for TauGapSet, the same one as in the gap field of the radar's 0x398 frame (None: hud_control.leadDistanceBars)
   commands = []
   bus = CAN.ECAN
 
@@ -170,7 +171,7 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
     values = {
       "MainMode_ACC": 1 if main_cruise_enabled else 0,
       "ACCMode_Inactive": 0 if enabled else 1,
-      "TauGapSet": blended_scc12_tau_gap(hud_control.leadDistanceBars),
+      "TauGapSet": blended_scc12_tau_gap(hud_control.leadDistanceBars if distance_bar is None else distance_bar),
       "VSetDis": set_speed if main_cruise_enabled else 0,
       "ACC_ObjDist": int(lead_data.lead_distance),
       "ACCMode": 2 if enabled and long_override else 1 if enabled else 0,
