@@ -159,7 +159,10 @@ def band_weight(p: StockAccParams, d: float, rel: float, v: float, al: float, ur
   """Target weight (0 to 1) of the band's limits for this step: 1 = the band acts in full. It is the lowest of the signs of a need for more:
   the distance (full inside [lo, hi], 0 band_fade x the half-width outside), the closing speed (the constant deceleration that stops the closing
   before the lower edge, against BAND_Q_FLOOR), the lead's acceleration, the ego and the lead speed, the urgency, and a bound that asks
-  for more braking than the law's own request (other = the lower of the network's request and the anticipation's)."""
+  for more braking than the law's own request (other = the lower of the network's request and the anticipation's). Any input that is not a finite
+  number (other may be +inf: no bound) gives 0.0: the band is off."""
+  if not all(math.isfinite(x) for x in (d, rel, v, al, urgency, lo, ref, hi, raw_law)) or math.isnan(other) or other == -math.inf:
+    return 0.0
   if d < lo:
     w = 1.0 - (lo - d) / max(p.band_fade * (ref - lo), 0.5)
   elif d > hi:

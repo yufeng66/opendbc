@@ -461,8 +461,10 @@ class StockAccel:
       if target and band_bar and TN.band_on(tn, band_bar) and len(self.vl_hist) == AL_WINDOW + 1 and self.engaged_prev:
         # item 9: inside the tolerance band of the bar (closer to this bar's reference distance than to the neighbours') the law's small positive
         # requests are limited in size (here) and in rate of rise (at the ramp below). The weight bw is 1 in the band, 0 on any sign of a need for more.
-        # Only the rise side: a braking request is never made smaller and a fall of the request is never slowed by the band (the band only lowers a
-        # positive request, to band_cap > 0 at the least, so the lift-off's need below, which looks at negative values, is the same with or without it).
+        # Only the rise side: the band does not act on the braking side directly (it only lowers a positive request, to band_cap > 0 at the least, and
+        # lowers the rate of rise; the lift-off's need below, which looks at negative values, is the same with or without it). Through the ramp state it
+        # leaves behind (a slowed release keeps the request below 0 a little longer, so rel_peak stays) a LATER release of a brake can differ slightly
+        # from the law without the band: DESIGN.md section 10, review MEDIUM 1.
         def ref_of(j):
           return gap_policy(v, j, p3, f) if self.gap_mix is None else gap_policy_mix(v, j, self.gap_mix[j - 1], p3, f)
         lo_e, hi_e = TN.band_edges(ref_of(band_bar - 1) if band_bar > 1 else 0.0, ref, ref_of(band_bar + 1) if band_bar < 4 else 0.0, band_bar)

@@ -56,6 +56,8 @@ class TestParams(unittest.TestCase):
     self.assertEqual(ok.band_cap, (0.0, 0.0, 0.3, 0.25))
     self.assertEqual(ok.band_ju, (0.0, 0.0, 0.2, 0.2))
     self.assertEqual((ok.band_fade, ok.band_enter_s), (0.5, 3.0))
+    low = apply_live_tune(TUNED_PARAMS, '{"band_ju": [0, 0, 0.15, 0.15]}')  # the lowest rate of rise that the tune accepts
+    self.assertEqual(low.band_ju, (0.0, 0.0, 0.15, 0.15))
     two = apply_live_tune(TUNED_PARAMS, '{"band_cap": [0, 0.4, 0.35, 0.3]}')  # bar 2 can be tuned too (off in the tuned set)
     self.assertEqual(two.band_cap, (0.0, 0.4, 0.35, 0.3))
     off = apply_live_tune(TUNED_PARAMS, '{"band_cap": [], "band_ju": []}')
@@ -65,7 +67,7 @@ class TestParams(unittest.TestCase):
     bad = ('{"band_cap": [0.3, 0, 0.3, 0.25]}',  # bar 1 has no band
            '{"band_cap": [0, 0, 0.3]}', '{"band_cap": [0, 0, 5, 0.25]}', '{"band_cap": [0, 0, 0.05, 0.25]}', '{"band_cap": [0, 0, true, 0.25]}',
            '{"band_cap": "x"}', '{"band_cap": [0, 0, NaN, 0]}', '{"band_cap": 0.3}', '{"band_cap": [0, 0, null, 0]}',
-           '{"band_ju": [0, 0, 0.05, 0.2]}', '{"band_ju": [0, 0, 0.25, 2.0]}',
+           '{"band_ju": [0, 0, 0.05, 0.2]}', '{"band_ju": [0, 0, 0.1, 0.2]}', '{"band_ju": [0, 0, 0.25, 0.14]}', '{"band_ju": [0, 0, 0.25, 2.0]}',
            '{"band_fade": 0.01}', '{"band_fade": 5}', '{"band_enter_s": 99}', '{"band_enter_s": 0.1}', '{"band_enter_s": 0}')
     for text in bad:
       with self.subTest(text):
@@ -110,6 +112,20 @@ class TestWeight(unittest.TestCase):
     self.assertEqual(self.w(raw=0.0, other=-0.3), 0.0)  # a bound (network, anticipation) asks for 0.3 more braking
     self.assertEqual(self.w(raw=-0.2, other=-0.21), 1.0)  # ... asks for 0.01 more: no exit
     self.assertEqual(self.w(raw=0.3, other=0.1), 1.0)  # a positive bound is not a request for braking
+
+  def test_a_value_that_is_not_a_finite_number_switches_the_band_off(self):
+    nan, inf = math.nan, math.inf
+    ok = dict(d=self.ref, rel=0.0, v=self.v, al=0.0, urg=0.0, lo=self.lo, ref=self.ref, hi=self.hi, raw=0.0, other=inf)
+
+    def weight(**kw):
+      a = dict(ok, **kw)
+      return TN.band_weight(BAND, a['d'], a['rel'], a['v'], a['al'], a['urg'], a['lo'], a['ref'], a['hi'], a['raw'], a['other'])
+    self.assertEqual(weight(), 1.0)  # other = +inf is "no bound", not a bad value
+    for name in ('d', 'rel', 'v', 'al', 'urg', 'lo', 'ref', 'hi', 'raw'):
+      for bad in (nan, inf, -inf):
+        self.assertEqual(weight(**{name: bad}), 0.0, (name, bad))
+    for bad in (nan, -inf):
+      self.assertEqual(weight(other=bad), 0.0, ('other', bad))
 
   def test_a_slow_lead_ends_the_band_on_its_own(self):
     """the lead's speed term alone (edges very far away, so that the closing term and the distance term do not act): 3 m/s is half way from 2 to 4"""
@@ -269,10 +285,11 @@ class TestLoop(unittest.TestCase):
         self.assertTrue(np.array_equal(a['x'], b['x']))
 
 
-def drive_both(lead, T, v0, bar, urgency=0.0, net=None):
-  """one plant (the one of the law without the band), two laws fed with the same inputs: (the law without the band, the law with it). Returns the
-  outputs of both per step, the band's weight and the plant's speed"""
-  laws = [StockLikeLaw(OFF), StockLikeLaw(BAND)]
+def drive_both(lead, T, v0, bar, urgency=None, net=None):
+  """one plant (the one of the law without the band), two laws (controller 4: urgent braking on) fed with the same inputs: (the law without the
+  band, the law with it). net(t) = the planner's request as the law's net bound (math.inf = none), urgency(t) = the planner's urgency 0 to 1. Returns the
+  outputs of both per step and the band's weight"""
+  laws = [StockLikeLaw(dataclasses.replace(OFF, urgent=True)), StockLikeLaw(dataclasses.replace(BAND, urgent=True))]
   cr = Cruise(enabled=True, long_active=True, set_speed=75.0 * M, gap=bar, main_on=True, set_speed_mph=75.0)
   n = int(T / DT)
   x, v, a = 0.0, v0, 0.0
@@ -287,9 +304,11 @@ def drive_both(lead, T, v0, bar, urgency=0.0, net=None):
       xl, vl = lead(t)
       tgt = Target(True, TargetSource.RADAR, 1, xl - x, vl - v)
     ego = Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / M * 1.022, a_long_esp=a)
-    ub = raw_upper_bound(OFF, radar_stale=False, force_decel=False, planner_accel=0.0 if net is None else net(t))
+    ub = raw_upper_bound(OFF, radar_stale=False, force_decel=False, planner_accel=0.0)
+    nb = math.inf if net is None else max(net(t), OFF.accel_min)
+    ug = 0.0 if urgency is None else urgency(t)
     for k, law in enumerate(laws):
-      o = law.update(1000.0 + t, tgt, ego, cr, ub)
+      o = law.update(1000.0 + t, tgt, ego, cr, ub, net_bound=nb, urgency=ug)
       o, _ = shape_output(o, OFF, long_active=True, gas_pressed=False)
       outs[k].append(o)
     ws.append(laws[1].model.band_w)
@@ -300,9 +319,23 @@ def drive_both(lead, T, v0, bar, urgency=0.0, net=None):
   return outs[0], outs[1], np.array(ws)
 
 
+def NET_SCENE(t):
+  return -0.6 if 30.0 < t < 34.0 else math.inf
+
+
+def URG_NET(t):
+  return -1.8 if 30.0 < t < 31.0 else math.inf
+
+
+def URG_SCENE(t):
+  return 1.0 if 30.0 < t < 31.0 else 0.0
+
+
 class TestTheBandNeverGivesLessBraking(unittest.TestCase):
   """the user's decision of 12-20: no additional limit on braking. The law with the band and the law without it get the same inputs (the plant follows
-  the law without the band). A braking request of the law with the band is never less deep, and the fall of the request is never slower."""
+  the law without the band). In these scripted scenes a braking request of the law with the band is never less deep and the fall of the request is
+  never slower. (Not a general law: the band does not act on the braking side directly, but through the ramp state that a slowed release leaves
+  behind a LATER release can differ slightly, review MEDIUM 1: see TestSlowedRelease.)"""
 
   def scenes(self):
     v0 = 29.0
@@ -318,12 +351,13 @@ class TestTheBandNeverGivesLessBraking(unittest.TestCase):
       yield f'pull-away bar {bar}', bar, pull, v0, 50.0, None
       yield f'cut-in bar {bar}', bar, (lambda t, ref=ref: (ref * (0.45 if t > 20 else 1.0) + v0 * t, v0)), v0, 60.0, None
       # a request of the network that comes and goes over the band's run: a bound that asks for braking
-      yield f'network bound bar {bar}', bar, lead_following(bar, v0, 0.6, 7.0), v0, 80.0, (lambda t: -0.6 if 30.0 < t < 34.0 else 0.0)
+      yield f'network bound bar {bar}', bar, lead_following(bar, v0, 0.6, 7.0), v0, 80.0, NET_SCENE
+      yield f'urgency bar {bar}', bar, lead_following(bar, v0, 0.6, 7.0), v0, 80.0, URG_NET, URG_SCENE
 
   def test_every_scene(self):
-    for name, bar, lead, v0, T, net in self.scenes():
+    for name, bar, lead, v0, T, net, *urg in self.scenes():
       with self.subTest(name):
-        off, on, ws = drive_both(lead, T, v0, bar, net=net)
+        off, on, ws = drive_both(lead, T, v0, bar, net=net, urgency=urg[0] if urg else None)
         a0 = np.array([o.a_req_value for o in off])
         a1 = np.array([o.a_req_value for o in on])
         # never more request than without the band; the only excess is one step of the request's rounding (0.01) in a positive request
@@ -334,6 +368,24 @@ class TestTheBandNeverGivesLessBraking(unittest.TestCase):
         self.assertTrue(np.array_equal(np.array([o.jerk_lower for o in off]), np.array([o.jerk_lower for o in on])))  # the fall's limit is the same
         k = int(np.argmax(ws > 0.0)) if (ws > 0.0).any() else len(ws)
         self.assertTrue(np.array_equal(a0[:k], a1[:k]))  # until the weight is first above 0 the two laws are the same
+
+  def test_the_network_and_urgency_scenes_are_real(self):
+    """the planner's request and urgency really reach the laws: the two scenes differ from the gentle wobble they are made of (a deeper brake, and
+    a fall at the urgent rate), and the band's weight goes to 0 at the urgency"""
+    scenes = {name: (bar, lead, v0, T, net, urg) for name, bar, lead, v0, T, net, *urg in self.scenes() for urg in [urg[0] if urg else None]}
+    runs = {}
+    for name in ('gentle wobble bar 3', 'network bound bar 3', 'urgency bar 3'):
+      bar, lead, v0, T, net, urg = scenes[name]
+      off, on, ws = drive_both(lead, T, v0, bar, net=net, urgency=urg)
+      runs[name] = (np.array([o.a_req_value for o in off]), np.array([o.a_req_value for o in on]), ws)
+    gentle, network, urgent = runs['gentle wobble bar 3'], runs['network bound bar 3'], runs['urgency bar 3']
+    self.assertLess(network[0].min(), gentle[0].min() - 0.3)
+    self.assertLess(urgent[0].min(), gentle[0].min() - 0.5)
+    self.assertLess(np.diff(urgent[0]).min(), np.diff(gentle[0]).min() - 0.05)  # the urgent rate of fall
+    k = int(30.5 / DT)
+    self.assertEqual(urgent[2][k], 0.0)  # the band is off while the urgency is on ...
+    self.assertGreater(urgent[2][k - int(5.0 / DT)], 0.5)  # ... and was on before
+    self.assertEqual(network[2][int(32.0 / DT)], 0.0)  # ... and for a network request that brakes more than the law
 
   def test_the_band_does_act_in_these_scenes(self):
     """the check above has teeth: in the gentle scenes the two laws differ and the band's weight is on"""
@@ -346,12 +398,58 @@ class TestTheBandNeverGivesLessBraking(unittest.TestCase):
 
   def test_a_falling_request_falls_as_fast_as_without_the_band(self):
     """the largest drop of the request in one step is the same or larger with the band, over the scenes with a brake"""
-    for name, bar, lead, v0, T, net in self.scenes():
+    for name, bar, lead, v0, T, net, *urg in self.scenes():
       with self.subTest(name):
-        off, on, _ = drive_both(lead, T, v0, bar, net=net)
+        off, on, _ = drive_both(lead, T, v0, bar, net=net, urgency=urg[0] if urg else None)
         a0 = np.array([o.a_req_value for o in off])
         a1 = np.array([o.a_req_value for o in on])
         self.assertGreaterEqual(np.diff(a1).min(), np.diff(a0).min() - 1e-9)
+
+
+class TestSlowedRelease(unittest.TestCase):
+  """Review MEDIUM 1, ACCEPTED for now and documented here. band_ju also slows the release of a brake. When the unbanded law has reached 0 and the
+  banded one has not, the banded law does not reset rel_peak (the deepest request of the brake that is on), so a LATER brake's release can start at
+  the faster rate of the old, deeper peak: for about a second the banded request is above the unbanded one (less braking) in that release phase.
+  The reviewer's fuzz: 62 of 6000 scenes, at most 0.31 m/s^2 for about 0.5 s; 0 frames in 340k real frames of controller 4; the onset of a brake is
+  never later. Scene: a steady lead in the band, the planner's request -1.44 for 1.75 s (a brake), then +0.13 (a release, 2.78 s), then -0.53 for
+  1.53 s (a second, shallower brake), then none (its release). If the deficit is seen on a drive, option (b): in law.py give band_ju only to a request
+  that is not below 0 (`and self.areq >= 0.0` on the ju limit); then this scene has no deficit and the lower bound of the first test goes."""
+  T1, D1, B1, GAP, D2, B2 = 23.0, 1.75, -1.44, 2.78, 1.53, -0.53
+  T2 = T1 + D1 + GAP
+
+  def net(self, t):
+    if self.T1 < t < self.T1 + self.D1:
+      return self.B1
+    if self.T1 + self.D1 <= t < self.T2:
+      return 0.13
+    if self.T2 < t < self.T2 + self.D2:
+      return self.B2
+    return math.inf
+
+  def run_scene(self):
+    off, on, ws = drive_both(lead_following(3, 29.0, 0.47, 6.58), 50.0, 29.0, 3, net=self.net)
+    return np.array([o.a_req_value for o in off]), np.array([o.a_req_value for o in on]), ws
+
+  def test_the_deficit_is_in_the_release_of_the_second_brake_and_is_bounded(self):
+    a0, a1, _ = self.run_scene()
+    deficit = np.maximum(-a0, 0.0) - np.maximum(-a1, 0.0)  # > 0: the banded law brakes less
+    self.assertGreater(deficit.max(), 0.1)  # it is there (option (b) would remove it)
+    self.assertLessEqual(deficit.max(), 0.35)  # what the fuzz found at most (0.31)
+    frames = np.flatnonzero(deficit > 0.011) * DT
+    t_end = self.T2 + self.D2
+    self.assertGreaterEqual(frames.min(), t_end - 0.1)  # only in the release of the second brake ...
+    self.assertLessEqual(frames.max(), t_end + 2.5)  # ... and for about a second
+
+  def test_the_onset_of_the_new_brake_is_not_later_and_the_planner_bound_holds(self):
+    a0, a1, _ = self.run_scene()
+    i = int(self.T2 / DT)
+    for thr in (-0.1, -0.3, -0.5):
+      k0, k1 = np.flatnonzero(a0[i:] <= thr)[0], np.flatnonzero(a1[i:] <= thr)[0]
+      self.assertLessEqual(k1, k0, thr)  # the banded request crosses the level at the same time or earlier
+    j, j2 = int((self.T2 + 1.0) / DT), int((self.T2 + self.D2) / DT)
+    self.assertLessEqual(a1[j:j2].max(), self.B2 + 0.011)  # the request never rises above the planner's bound while that holds
+    self.assertGreaterEqual(a1.min(), a0.min() - 0.011)  # the deepest request is the same: the band does not brake harder
+    self.assertLessEqual(a1.min(), a0.min() + 0.011)
 
 
 class Stepper:

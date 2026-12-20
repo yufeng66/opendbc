@@ -199,9 +199,10 @@ class StockAccParams:
   # that are closer to bar b's reference distance than to the neighbouring bars' (between the midpoints to bars b-1 and b+1 at the speed; bar 4 has
   # no bar 5: its upper edge mirrors its lower half-width). Inside it the request gets two tighter limits (each tuple is per bar 1-4: 0 = off for
   # that bar, () = off, bar 1 always 0): band_cap = highest positive request (m/s^2), band_ju = highest rate of rise of the request (m/s^3; this
-  # also slows the release of a brake: the brake stays on a little longer, never shorter). There is no limit on the braking side: a request that
-  # asks for braking is never made smaller and the fall of the request is never slowed (user decision of 12-20; a limit there costs 0.4-0.6 m of
-  # the smallest gap in a hard stop of the lead). The limits fade in over band_enter_s (a new lead, entering the band, a start, a gas override)
+  # also slows the release of a brake: the brake stays on a little longer, never shorter). There is no limit on the braking side (user decision of 12-20;
+  # a limit there costs 0.4-0.6 m of the smallest gap in a hard stop of the lead): the band does not act on it directly. Through the ramp state that a
+  # slowed release leaves behind, a later release of a brake can differ slightly from the law without the band (DESIGN.md section 10).
+  # The limits fade in over band_enter_s (a new lead, entering the band, a start, a gas override)
   # and out AT ONCE on any sign of a need for more: the gap outside the band by band_fade x the half-width, closing on the lead (the deceleration
   # that stops the closing before the band's lower edge, against 0.5 m/s^2), the lead braking (acceleration below -0.4, none at -0.9), an ego
   # below 7-10 m/s or a lead below 2-4 m/s, urgent braking (urgency > 0) and any bound (the network's request, the anticipation) that asks for
@@ -477,7 +478,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "urgent_jl": _float(1.0, 4.0),
   # item 9: the band's limits per bar (bars 2-4), the fade outside the band, the time to fade the limits in
   "band_cap": _bar_tuple(0.2, 1.0),
-  "band_ju": _bar_tuple(0.1, 1.0),
+  "band_ju": _bar_tuple(0.15, 1.0),
   "band_fade": _float(0.1, 1.0),
   "band_enter_s": _float(0.5, 5.0),
 }

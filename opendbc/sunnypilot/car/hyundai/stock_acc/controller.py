@@ -44,7 +44,8 @@ key "urgent": false switches the whole rule off (the planner reads the same key)
 Tolerance band (item 9, the tuned controllers' bars 3 and 4, StockAccParams.band_*): while the following distance is closer to the bar's own reference
 than to the neighbouring bars' (and no sign of a need for more is there: closing, a braking lead, urgency, a lower bound from the network or the
 anticipation), the positive request is capped (band_cap) and its rate of rise is lower (band_ju; this also slows the release of a brake). The weight
-of the limits rises over band_enter_s and falls at once. There is no limit on the braking side: nothing there lowers a braking request or slows a fall.
+of the limits rises over band_enter_s and falls at once. There is no limit on the braking side: the band does not act on it directly (through the
+carried ramp state a later release can differ slightly).
 Live tune keys: band_cap, band_ju (lists of 4, one per bar; [] = off), band_fade, band_enter_s. Design: untracked/stockacc_build/smooth_band/DESIGN.md.
 Never weaker than controller 3 without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
 on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
