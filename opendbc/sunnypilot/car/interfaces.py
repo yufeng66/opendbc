@@ -25,7 +25,7 @@ from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuni
 from opendbc.sunnypilot.car.hyundai.stock_acc import MODE_MODEL, MODE_TUNED, PARAM_KEY as HYUNDAI_STOCK_LIKE_ACC_PARAM, \
                                                       TUNE_PARAM_KEY as HYUNDAI_STOCK_ACC_TUNE_PARAM, set_live_tune, stock_like_acc_allowed, \
                                                       stock_like_acc_mode
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP, RadarType
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
@@ -131,6 +131,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_custom_longitudinal_tuning(CI, CP, CP_SP, params_dict)
   _initialize_radar(CP, CP_SP, params_dict)
   _initialize_hyundai_stock_like_acc(CP, CP_SP, params_dict)
+  _initialize_hyundai_stock_cruise_buttons(CP, CP_SP, params_dict)
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
@@ -175,6 +176,21 @@ def _initialize_hyundai_stock_like_acc(CP: structs.CarParams, CP_SP: structs.Car
         set_live_tune(params_dict.get(HYUNDAI_STOCK_ACC_TUNE_PARAM))  # only the tuned controllers read the live tuning
       if mode == MODE_MODEL:
         CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL.value
+
+
+HYUNDAI_STOCK_CRUISE_BUTTONS_PARAM = "StockCruiseButtons"
+
+
+def _initialize_hyundai_stock_cruise_buttons(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # fork (pal23sp): the cruise buttons act like the car's own cruise (main engages at once, pause/resume resumes). Only on the
+  # CAN/CAN FD blended car under openpilot longitudinal: sets the flag for openpilot and the bit for the panda safety together.
+  try:
+    on = int(params_dict.get(HYUNDAI_STOCK_CRUISE_BUTTONS_PARAM, 0)) == 1  # a bool, or "1" / b"1"
+  except (TypeError, ValueError):
+    on = False
+  if on and CP.brand == 'hyundai' and CP.openpilotLongitudinalControl and CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+    CP_SP.flags |= HyundaiFlagsSP.STOCK_CRUISE_BUTTONS.value
+    CP_SP.safetyParam |= HyundaiSafetyFlagsSP.STOCK_CRUISE_BUTTONS
 
 
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

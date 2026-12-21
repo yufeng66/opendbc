@@ -338,6 +338,7 @@ typedef struct {
   bool hyundai_acc_main_on_prev;
   bool hyundai_acc_main_on_tx;
   uint32_t hyundai_acc_main_on_mismatches;
+  bool hyundai_cancel_resume;  // fork (pal23sp): the pause/resume press began while openpilot was not engaged, resume on its release
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
@@ -426,6 +427,7 @@ typedef struct {
   bool hyundai_non_scc;
   bool hyundai_ccnc;
   bool hyundai_can_canfd_blended;  // CAN/CAN FD blended platforms (2023 Palisade HDA2)
+  bool hyundai_stock_cruise_buttons;  // fork (pal23sp): cruise buttons like the car's own cruise under openpilot longitudinal
 
   bool subaru_stop_and_go;
 

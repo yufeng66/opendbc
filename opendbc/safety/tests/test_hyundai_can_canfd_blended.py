@@ -640,5 +640,164 @@ class TestHyundaiCanCanfdBlendedLong(hyundai_common.HyundaiLongitudinalBase, Tes
     self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x340, 0, bytes(dat))))
 
 
+class TestHyundaiCanCanfdBlendedStockButtons(unittest.TestCase):
+  """fork (pal23sp): cruise buttons like the car's own cruise under openpilot longitudinal (SP bit STOCK_CRUISE_BUTTONS).
+  A plain TestCase, not a SafetyTest: a second class with the long TX list would fail test_tx_hook_on_wrong_safety_mode.
+  The scenarios match openpilot/sunnypilot/selfdrive/selfdrived/tests/test_stock_cruise_buttons.py (S1 to S8)."""
+  SAFETY_PARAM = HyundaiSafetyFlags.CAN_CANFD_BLENDED | HyundaiSafetyFlags.LONG
+  SP_ON = HyundaiSafetyFlagsSP.LONG_MAIN_CRUISE_TOGGLEABLE | HyundaiSafetyFlagsSP.HAS_LDA_BUTTON | HyundaiSafetyFlagsSP.STOCK_CRUISE_BUTTONS
+  SP_OFF = HyundaiSafetyFlagsSP.LONG_MAIN_CRUISE_TOGGLEABLE | HyundaiSafetyFlagsSP.HAS_LDA_BUTTON
+
+  def setUp(self):
+    self.safety = libsafety_py.libsafety
+    self.packer = BlendedPacker()
+    self._setup(self.SP_ON)
+
+  def tearDown(self):
+    self.assertFalse(self.safety.safety_redundancy_fault)
+    self.assertEqual(common.state_buffer("safety_a")[:], common.state_buffer("safety_b")[:])
+
+  def _setup(self, sp):
+    self.safety.set_current_safety_param_sp(sp)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, self.SAFETY_PARAM))
+    self.safety.init_tests()
+    self.safety.safety_heartbeat(False)
+
+  def _btn(self, button=Buttons.NONE, main=0):
+    msg = self.packer.make_can_msg_safety("CLU11", 1, {"CF_Clu_CruiseSwState": button, "CF_Clu_CruiseSwMain": main})
+    self.assertTrue(self.safety.safety_rx_hook(msg))
+
+  def _main_press(self):
+    self._btn(main=1)
+    self._btn()
+
+  def _allowed(self):
+    return self.safety.get_controls_allowed()
+
+  def _engaged(self):
+    """openpilot engaged: controls allowed and the heartbeat says engaged"""
+    self.safety.set_controls_allowed(True)
+    self.safety.safety_heartbeat(True)
+
+  def _paused(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.safety_heartbeat(False)
+
+  def test_s1_main_on_engages_main_off_exits(self):
+    self._btn()
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.safety.set_heartbeat_engaged_mismatches(2)
+    self._btn(main=1)  # press edge
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertTrue(self._allowed())
+    self.assertEqual(0, self.safety.get_heartbeat_engaged_mismatches())
+    for _ in range(5):  # held: no second toggle
+      self._btn(main=1)
+    self._btn()
+    self.assertTrue(self._allowed() and self.safety.get_acc_main_on())
+    self._btn(main=1)  # main off
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertFalse(self._allowed())
+    self._btn()
+    self.assertFalse(self._allowed())
+
+  def test_s2_pause_while_engaged_exits_no_reentry(self):
+    self._main_press()
+    self._engaged()
+    self._btn(Buttons.CANCEL)
+    self.assertFalse(self._allowed())
+    self._btn(Buttons.NONE)
+    self.assertFalse(self._allowed())
+
+  def test_s3_resume_while_paused_enters_on_release(self):
+    self._main_press()
+    self._paused()
+    self.safety.set_heartbeat_engaged_mismatches(2)
+    self._btn(Buttons.CANCEL)
+    self.assertFalse(self._allowed())
+    self._btn(Buttons.NONE)
+    self.assertTrue(self._allowed())
+    self.assertEqual(0, self.safety.get_heartbeat_engaged_mismatches())
+
+  def test_s4_allowed_without_heartbeat_enters_on_release(self):
+    # the panda still allows (heartbeat window), openpilot is not engaged: the press is a resume
+    self.safety.set_controls_allowed(True)
+    self.safety.safety_heartbeat(False)
+    self._btn(Buttons.CANCEL)
+    self.assertFalse(self._allowed())
+    self._btn(Buttons.NONE)
+    self.assertTrue(self._allowed())
+
+  def test_s5_held_press_stays_exited(self):
+    for engaged in (True, False):
+      with self.subTest(engaged=engaged):
+        self._engaged() if engaged else self._paused()
+        self._btn(Buttons.CANCEL)
+        for _ in range(100):  # 2 s held; the heartbeat state does not change the latch while held
+          self.safety.safety_heartbeat(not engaged)
+          self._btn(Buttons.CANCEL)
+          self.assertFalse(self._allowed())
+          self.safety.set_controls_allowed(True)  # anything that allows meanwhile is cleared by the held button
+          self._btn(Buttons.CANCEL)
+          self.assertFalse(self._allowed())
+        self._btn(Buttons.NONE)
+        self.assertEqual(not engaged, self._allowed())
+        self._btn(Buttons.NONE)
+        self.assertEqual(not engaged, self._allowed())
+
+  def test_s5_release_into_another_button(self):
+    # CANCEL straight into SET or RESUME (one stalk value): the release still resumes, the other button's own release enters as before
+    for nxt in (Buttons.SET, Buttons.RESUME):
+      with self.subTest(nxt=nxt):
+        self._paused()
+        self._btn(Buttons.CANCEL)
+        self._btn(nxt)
+        self.assertTrue(self._allowed())
+        self._btn(Buttons.NONE)
+        self.assertTrue(self._allowed())
+
+  def test_s6_brake_while_moving_after_resume_exits(self):
+    speed = self.packer.make_can_msg_safety("WHL_SPD11", 1, {"WHL_SPD_FL": 10, "WHL_SPD_RR": 10})
+    self.assertTrue(self.safety.safety_rx_hook(speed))
+    self.assertTrue(self.safety.get_vehicle_moving())
+    self._paused()
+    self._btn(Buttons.CANCEL)
+    self._btn(Buttons.NONE)
+    self.assertTrue(self._allowed())
+    brake = self.packer.make_can_msg_safety("TCS13", 1, {"DriverOverride": 2})
+    self.assertTrue(self.safety.safety_rx_hook(brake))
+    self.assertFalse(self._allowed())
+
+  def test_s7_bit_off_is_today(self):
+    self._setup(self.SP_OFF)
+    self._btn()
+    self._btn(main=1)
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertFalse(self._allowed())  # main only toggles
+    self._btn()
+    self._paused()
+    self._btn(Buttons.CANCEL)
+    self._btn(Buttons.NONE)
+    self.assertFalse(self._allowed())  # pause/resume never enters
+    self.safety.set_controls_allowed(True)
+    self._btn(main=1)
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertTrue(self._allowed())  # main off does not exit (the heartbeat does)
+
+  def test_s8_main_not_toggleable_nothing(self):
+    self._setup(HyundaiSafetyFlagsSP.STOCK_CRUISE_BUTTONS)
+    self._btn()
+    self._btn(main=1)
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertFalse(self._allowed())
+
+  def test_latch_reset_by_safety_mode_init(self):
+    self._paused()
+    self._btn(Buttons.CANCEL)
+    self._setup(self.SP_ON)  # a new safety mode while the button is held
+    self._btn(Buttons.NONE)
+    self.assertFalse(self._allowed())
+
+
 if __name__ == "__main__":
   unittest.main()

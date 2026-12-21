@@ -17,6 +17,9 @@ enum {
   HYUNDAI_PARAM_SP_HAS_LDA_BUTTON = 4,
   HYUNDAI_PARAM_SP_NON_SCC = 8,
   HYUNDAI_PARAM_SP_CCNC = 16,
+  // fork-only (pal23sp): the cruise buttons act like the car's own cruise under openpilot longitudinal (blended Palisade).
+  // At every sync with upstream, check that no upstream flag above has taken this bit; if one has, move this one.
+  HYUNDAI_PARAM_SP_STOCK_CRUISE_BUTTONS = 32,
 };
 
 static void hyundai_common_init(uint16_t param) {
@@ -43,8 +46,10 @@ static void hyundai_common_init(uint16_t param) {
   safety_setup.hyundai_has_lda_button = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_HAS_LDA_BUTTON);
   safety_setup.hyundai_non_scc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_NON_SCC);
   safety_setup.hyundai_ccnc = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CCNC);
+  safety_setup.hyundai_stock_cruise_buttons = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_STOCK_CRUISE_BUTTONS);
 
   safety.hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
+  safety.hyundai_cancel_resume = false;
 
   safety.hyundai_main_button_prev = false;
   safety.hyundai_acc_main_on_prev = false;
@@ -89,17 +94,44 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
       enter_controls();
     }
 
+    // fork (pal23sp), stock-like buttons: pause/resume (CANCEL) resumes on its release when openpilot was not engaged at its press.
+    // Latched on the press, before the exit below.
+    const bool stock_buttons = safety_setup.hyundai_stock_cruise_buttons;
+    if (stock_buttons && (cruise_button == HYUNDAI_BTN_CANCEL) && (safety.cruise_button_prev != HYUNDAI_BTN_CANCEL)) {
+      safety.hyundai_cancel_resume = !(safety.controls_allowed && safety.heartbeat_engaged);
+    }
+
     // exit controls on cancel press
     if (cruise_button == HYUNDAI_BTN_CANCEL) {
       exit_controls();
     }
 
-    // toggle main cruise state on rising edge of main cruise button
-    if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable) {
-      safety.acc_main_on = !safety.acc_main_on;
+    bool cancel_res = false;
+    if (stock_buttons && (cruise_button != HYUNDAI_BTN_CANCEL) && (safety.cruise_button_prev == HYUNDAI_BTN_CANCEL)) {
+      cancel_res = safety.hyundai_cancel_resume;
+      safety.hyundai_cancel_resume = false;
+    }
+    if (cancel_res) {
+      enter_controls();
     }
 
-    if (set || res) {
+    // toggle main cruise state on rising edge of main cruise button
+    bool main_on = false;
+    if (main_button && !safety.hyundai_main_button_prev && safety_setup.hyundai_longitudinal_main_cruise_toggleable) {
+      safety.acc_main_on = !safety.acc_main_on;
+
+      // fork (pal23sp), stock-like buttons: main on engages at once, main off exits
+      if (stock_buttons) {
+        main_on = safety.acc_main_on;
+        if (main_on) {
+          enter_controls();
+        } else {
+          exit_controls();
+        }
+      }
+    }
+
+    if (set || res || cancel_res || main_on) {
       safety.heartbeat_engaged_mismatches = 0U;
     }
 
