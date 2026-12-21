@@ -7,7 +7,6 @@ import os
 import random
 import unittest
 from dataclasses import replace
-from unittest import mock
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,6 +20,12 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, T
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "data", "stock_law_parity.npz")
 MPH = 0.44704
+
+
+def as_given(m):
+  """the law on the d / rel values as given: the input stage (tested on its own) is passed over"""
+  m._input_stage = lambda target, d, rel: (d, rel)
+  return m
 
 
 def run(m, n, **kw):
@@ -69,7 +74,6 @@ class TestLawBranches(unittest.TestCase):
                                                                                               (-4.3, -4.3, -3.55, -3.55), -3.5))
     self.assertEqual((L.INPUT_DELAY, L.REL_CODE_ZERO, L.REL_SCALE, L.REL_OFFSET, L.DIST_OFFSET), (4, 164, 0.1025, -16.8, 0.05))
     self.assertEqual((L.V_STOPREQ, L.RESTART_A, L.TARGET_JUMP, L.AL_WINDOW, L.AXF_TAU), (0.85, 0.05, 3.0, 25, 0.3))
-    self.assertEqual((L.INPUT_QUANTIZE, L.AL_LSQ), (False, True))  # version 4
     self.assertEqual(L.GAP_SCALE, {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0})
     self.assertEqual((len(FIT["G"]), len(FIT["G"][0]), len(FIT["G"][0][0])), (len(FIT["g_x"]), len(FIT["g_r"]), len(FIT["g_v"])))
 
@@ -153,8 +157,7 @@ class TestLawBranches(unittest.TestCase):
 
   def test_input_stage(self):
     m = StockAccel()
-    self.assertEqual(m.input_mode, 'raw')
-    # version 4 (INPUT_QUANTIZE False): continuous, through the centers of the unit's steps. Relative speed: code 164 + c, c
+    # continuous, through the centers of the unit's steps. Relative speed: code 164 + c, c
     # = 10 rel / 1.5 within +-0.15 m/s (code 164 spans -0.1 .. +0.1), else 10 rel -+ 0.5 (code 164 + n centered on 0.1 n + 0.05);
     # distance: - 0.05 m - 0.05 m (the center of the 0.1 m step below)
     for rel, c in ((0.0, 0.0), (0.099, 0.66), (-0.099, -0.66), (0.15, 1.0), (-0.15, -1.0), (0.37, 3.2), (-0.37, -3.2), (-12.0, -119.5),
@@ -171,14 +174,6 @@ class TestLawBranches(unittest.TestCase):
       self.assertAlmostEqual(m._input_stage(True, 50.0, edge + 1e-9)[1], lo, places=6)
     m.reset()
     self.assertAlmostEqual(m._input_stage(True, 42.37, 0.0)[0], 42.27, places=12)
-    # version 3 (INPUT_QUANTIZE True): relative speed cut toward zero to 0.1 m/s (code 164 + n), distance - 0.05 m cut down to 0.1 m
-    with mock.patch.object(L, 'INPUT_QUANTIZE', True):
-      for rel, n in ((0.0, 0), (0.099, 0), (-0.099, 0), (0.37, 3), (-0.37, -3), (-12.0, -120), (1.0, 10)):
-        m.reset()
-        self.assertEqual(m._input_stage(True, 50.0, rel), (int((50.0 - 0.05) * 10.0 + 1e-6) / 10.0, (164 + n) * 0.1025 + -16.8), rel)
-      m.reset()
-      self.assertEqual(m._input_stage(True, 42.37, 0.0)[0], 42.3)
-      self.assertEqual(m._input_stage(True, 42.36, 0.0)[0], 42.3)
     # delayed INPUT_DELAY frames: frame k gets the value of frame k - 4 (from the first value of the object on)
     m.reset()
     got = [m._input_stage(True, 40.0 + 0.5 * k, -0.5)[0] for k in range(10)]
@@ -192,12 +187,6 @@ class TestLawBranches(unittest.TestCase):
     # no target: cleared, the values pass through
     self.assertEqual(m._input_stage(False, 1.234, 5.678), (1.234, 5.678))
     self.assertEqual(m.rbuf, [])
-    # 'unit' mode: the values go straight into the law
-    mu = StockAccel(input_mode='unit')
-    mu.update(True, 20.0, 20.0 / MPH, 0.0, 70.0, 2, True, 33.33, -1.234)
-    self.assertEqual((mu.rbuf, mu.prev_d), ([], 33.33))
-    with self.assertRaises(ValueError):
-      StockAccel(input_mode='bogus')
     # the allowance grows with |rel|: 3.0 m + 3 frames of it. A step of 3.5 m is another object at rel 0 (allowance 3.0 m),
     # the same object at a closing speed of 12 m/s (3.72 m) or an opening speed of 10 m/s (3.6 m)
     for rel, same in ((0.0, False), (-12.0, True), (10.0, True), (-8.0, False)):  # -8: 3.48 m
@@ -224,10 +213,9 @@ class TestLawBranches(unittest.TestCase):
     self.assertNotEqual(float(round(np.float64(cap), 2)), 1.89)
 
   def test_lead_acceleration_least_squares(self):
-    # one step of +0.5 m/s in the lead speed, 10 frames into the window. Version 4 (AL_LSQ): the least-squares slope over the 26
-    # values; version 3: the end-point difference over 0.5 s
+    # one step of +0.5 m/s in the lead speed, 10 frames into the window: the least-squares slope over the 26 values
     def run_al():
-      m = StockAccel(input_mode='unit')
+      m = as_given(StockAccel())
       rels = [0.0] * 10 + [0.5] * 16
       return [m.update(True, 20.0, 20.0 / MPH, 0.0, 70.0, 2, True, 40.0, r)["al"] for r in rels][-1]
     vl = [20.0] * 10 + [20.5] * 16
@@ -235,11 +223,9 @@ class TestLawBranches(unittest.TestCase):
     den = sum((j - 12.5) ** 2 for j in range(26))
     self.assertAlmostEqual(run_al(), num / (den * L.DT), places=9)
     self.assertAlmostEqual(run_al(), 1.3675, places=4)  # m/s^2
-    with mock.patch.object(L, 'AL_LSQ', False):
-      self.assertAlmostEqual(run_al(), 0.5 / 0.5, places=9)  # 1.0 m/s^2
 
   def test_lead_acceleration_and_its_reset_on_a_target_jump(self):
-    m = StockAccel(input_mode='unit')  # the lead filter on the values as given
+    m = as_given(StockAccel())  # the lead filter on the values as given
     out = []
     d, rel = 40.0, 0.0
     for _ in range(40):  # the lead speeds up at 1.0 m/s^2 while the ego speed stays
@@ -799,8 +785,7 @@ class TestStockLikeLaw(unittest.TestCase):
     law = StockLikeLaw(StockAccParams(speed_profile='B', gap3_profile='rise'))
     self.assertEqual((law.model.speed_profile, law.model.gap3_profile), ('B', 'rise'))
     law = StockLikeLaw()
-    self.assertEqual((law.model.speed_profile, law.model.gap3_profile, law.model.input_mode, law.model.hold_without_target),
-                     ('A', 'auto', 'raw', True))
+    self.assertEqual((law.model.speed_profile, law.model.gap3_profile, law.model.hold_without_target), ('A', 'auto', True))
     for bad in (dict(speed_profile='C'), dict(gap3_profile='up')):
       with self.assertRaises(ValueError):
         StockLikeLaw(StockAccParams(**bad))
@@ -808,7 +793,7 @@ class TestStockLikeLaw(unittest.TestCase):
 
 class TestLawParity(unittest.TestCase):
   """The in-tree law (through StockLikeLaw, as the mode calls it, with hold_without_target off) against the reference model
-  (version 4, input_mode 'raw') on recorded inputs: seven 60 s windows of stock-cruise drives (stop and go with a gas override
+  (version 4) on recorded inputs: seven 60 s windows of stock-cruise drives (stop and go with a gas override
   and gap changes, main switch off and on, level 3 before and after a change, level 1 on the highway). The target inputs are
   the raw radar track of the car unit's target (d_in, r_in). Fixture and generator: untracked/stockacc_build/make_law_fixture.py
   (the reference's outputs, run fresh per window). Every output field must match on every frame within 1e-6."""

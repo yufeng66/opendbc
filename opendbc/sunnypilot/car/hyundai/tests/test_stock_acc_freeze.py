@@ -223,10 +223,13 @@ class TestFreezeStockCopy(unittest.TestCase):
     self.assertEqual(digest, self.expected["fit_digest"].item())
     digest = hashlib.sha256(repr(sorted(STOCK_TARGET_PARAMS.items())).encode()).hexdigest()[:16]
     self.assertEqual(digest, self.expected["target_params_digest"].item())
-    consts = repr({k: getattr(law, k) for k in ("DT", "K_POS_STEP", "K_POS_STEP_B", "K_NEG_STEP", "SPEED_NEG_MIN", "GAP_SCALE", "K_KIN",
-                                                "S_KIN", "NEED0", "A_FLOOR_V", "A_FLOOR", "A_FLOOR_PANDA", "V_STOPREQ", "RESTART_A",
-                                                "INPUT_DELAY", "INPUT_QUANTIZE", "TARGET_JUMP", "AL_WINDOW", "AL_LSQ", "AXF_TAU",
-                                                "NO_TARGET_REF")})
+    # INPUT_QUANTIZE and AL_LSQ were the law's switches back to version 3 (removed on 12-21: version 4 is the only one). Their names and
+    # their version-4 values stay in the digest, so that the recorded file does not change
+    fixed = {"INPUT_QUANTIZE": False, "AL_LSQ": True}
+    names = ("DT", "K_POS_STEP", "K_POS_STEP_B", "K_NEG_STEP", "SPEED_NEG_MIN", "GAP_SCALE", "K_KIN", "S_KIN", "NEED0", "A_FLOOR_V", "A_FLOOR",
+             "A_FLOOR_PANDA", "V_STOPREQ", "RESTART_A", "INPUT_DELAY", "INPUT_QUANTIZE", "TARGET_JUMP", "AL_WINDOW", "AL_LSQ", "AXF_TAU",
+             "NO_TARGET_REF")
+    consts = repr({k: fixed[k] if k in fixed else getattr(law, k) for k in names})
     self.assertEqual(hashlib.sha256(consts.encode()).hexdigest()[:16], self.expected["law_consts_digest"].item())
 
   def check_window(self, name):
