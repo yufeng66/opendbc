@@ -492,6 +492,11 @@ PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "curve_drop_frac": _float(-math.inf, math.inf),
   "curve_drop_lat": _float(-math.inf, math.inf),
   "curve_lat_only": _bool(),  # TEST mode: the curve drop trigger needs only the lateral acceleration (no planned drop)
+  # controller 4's curve speed rule (stock_acc_curve_speed.py in the superproject): type only, the planner clamps (CURVE_SPEED_RANGES)
+  "curve_speed": _bool(),
+  "curve_speed_lat": _float(-math.inf, math.inf),
+  "curve_speed_cap": _float(-math.inf, math.inf),
+  "curve_speed_jerk": _float(-math.inf, math.inf),
 }
 
 # trigger 'curve drop' of the model gate: the defaults and the ranges that the planner clamps a tuned value to
@@ -540,6 +545,47 @@ def curve_drop_from_tune(text: str | bytes | None) -> tuple[bool, float, float, 
     else:
       out[key] = float(v)
   return on, out["curve_drop_frac"], out["curve_drop_lat"], lat_only, problems
+
+
+# the curve speed rule: key -> (default, range the planner clamps a tuned value to). lat: the lateral acceleration allowed in a curve (m/s^2),
+# cap: the strongest braking the rule asks (m/s^2), jerk: the most its request changes (m/s^3)
+# (the jerk stops at 1.5: the car controller lets a braking request fall at 1.0 m/s^3 down to 1.5 m/s^2 and at 1.4 to 1.9 below that, so a faster
+# planner request would only run ahead of the car)
+CURVE_SPEED_RANGES = {"curve_speed_lat": (1.8, (1.4, 2.4)), "curve_speed_cap": (2.0, (0.5, 2.5)), "curve_speed_jerk": (1.0, (0.5, 1.5))}
+
+
+def curve_speed_from_tune(text: str | bytes | None) -> tuple[bool, float, float, float, list[str]]:
+  """(on, lat, cap, jerk, problems) of the curve speed rule for this live-tune text: OFF unless the tune says {"curve_speed": true}; the numbers
+  as for curve_drop_from_tune (a number outside its range is clamped, a wrong type gives the default; problems names each). Never raises."""
+  on, problems = False, []
+  out = {key: default for key, (default, _) in CURVE_SPEED_RANGES.items()}
+  try:
+    if isinstance(text, bytes):
+      text = text.decode("utf-8", errors="replace")
+    if text is None or not text.strip():
+      return on, *out.values(), problems
+    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+  except Exception:  # an invalid tune: the defaults (the card's own check writes the error line for the whole text)
+    return on, *out.values(), problems
+  if not isinstance(tune, dict):
+    return on, *out.values(), problems
+  if "curve_speed" in tune:
+    if isinstance(tune["curve_speed"], bool):
+      on = tune["curve_speed"]
+    else:
+      problems.append("curve_speed: not true or false, default false")
+  for key, (_, (lo, hi)) in CURVE_SPEED_RANGES.items():
+    if key not in tune:
+      continue
+    v = tune[key]
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
+      problems.append(f"{key}: not a finite number, default {out[key]}")
+    elif not lo <= v <= hi:
+      out[key] = float(min(max(v, lo), hi))  # (a huge whole number compares without conversion)
+      problems.append(f"{key}: outside [{lo}, {hi}], clamped to {out[key]}")
+    else:
+      out[key] = float(v)
+  return on, out["curve_speed_lat"], out["curve_speed_cap"], out["curve_speed_jerk"], problems
 
 
 def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:

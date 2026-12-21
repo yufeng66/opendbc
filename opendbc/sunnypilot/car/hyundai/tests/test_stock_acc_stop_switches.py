@@ -9,7 +9,8 @@ import unittest
 from unittest import mock
 
 from opendbc.sunnypilot.car.hyundai.stock_acc import params as P
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNED_PARAMS, apply_live_tune, curve_drop_from_tune, planner_switches_from_tune, urgent_from_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNED_PARAMS, apply_live_tune, curve_drop_from_tune, curve_speed_from_tune, \
+  planner_switches_from_tune, urgent_from_tune
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
 
@@ -104,6 +105,34 @@ class TestCurveDropKeys(unittest.TestCase):
       out = apply_live_tune(C4, '{"curve_drop": 1, "curve_drop_frac": "x", "curve_drop_lat": %s, "urgent": false}' % ("9" * 400))
     self.assertEqual(err.call_count, 3)
     self.assertEqual(out, dataclasses.replace(C4, urgent=False))  # the other keys still work beside them
+
+
+class TestCurveSpeedKeys(unittest.TestCase):
+  """the planner's curve speed rule: "curve_speed" (off by default), "curve_speed_lat", "curve_speed_cap", "curve_speed_jerk" (clamped by the planner)"""
+
+  def test_defaults_are_off(self):
+    for text in (None, "", b"", "{}", '{"net_mode": 2}', "not json", "[1, 2]", "null", "NaN", b"\xff\xfe", "{" * 5000):
+      self.assertEqual(curve_speed_from_tune(text), (False, 1.8, 2.0, 1.0, []), repr(text)[:40])
+
+  def test_values_clamps_and_wrong_types(self):
+    self.assertEqual(curve_speed_from_tune('{"curve_speed": true}'), (True, 1.8, 2.0, 1.0, []))
+    self.assertEqual(curve_speed_from_tune(b'{"curve_speed": true, "curve_speed_lat": 2, "curve_speed_cap": 1.5, "curve_speed_jerk": 0.5}'),
+                     (True, 2.0, 1.5, 0.5, []))
+    on, lat, cap, jerk, problems = curve_speed_from_tune('{"curve_speed_lat": 9, "curve_speed_cap": 0.1, "curve_speed_jerk": %s}' % ("9" * 400))
+    self.assertEqual((on, lat, cap, jerk, len(problems)), (False, 2.4, 0.5, 1.5, 3))
+    on, lat, cap, jerk, problems = curve_speed_from_tune('{"curve_speed": 1, "curve_speed_lat": "2", "curve_speed_cap": true, "curve_speed_jerk": []}')
+    self.assertEqual((on, lat, cap, jerk, len(problems)), (False, 1.8, 2.0, 1.0, 4))
+
+  def test_the_card_side(self):
+    for text in ('{"curve_speed": true}', '{"curve_speed": true, "curve_speed_lat": 2.0, "curve_speed_cap": 9, "curve_speed_jerk": 0.1}'):
+      with mock.patch.object(P.carlog, 'error') as err:
+        out = apply_live_tune(C4, text)
+      err.assert_not_called()  # (out of range: the planner clamps and logs it)
+      self.assertEqual(out, C4)  # the car controller's parameter set does not change
+    with mock.patch.object(P.carlog, 'error') as err:
+      out = apply_live_tune(C4, '{"curve_speed": "yes", "curve_speed_lat": "x", "urgent": false}')
+    self.assertEqual(err.call_count, 2)
+    self.assertEqual(out, dataclasses.replace(C4, urgent=False))
 
 
 if __name__ == "__main__":
