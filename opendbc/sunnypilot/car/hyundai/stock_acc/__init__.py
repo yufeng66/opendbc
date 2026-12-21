@@ -10,24 +10,24 @@ Keep this module light: the planner imports it to read the flag.
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
-PARAM_KEY = "HyundaiStockLikeAcc"  # INT: 0 openpilot's own cruise, 1 the frozen copy of the car's cruise, 2 the tuned controller, 3 tuned + model
+PARAM_KEY = "HyundaiStockLikeAcc"  # INT: 0 openpilot's own cruise, 1 the frozen copy of the car's cruise, 3 the tuned controller (controller 4); 2 is retired
 TUNE_PARAM_KEY = "HyundaiStockAccTune"  # STRING: JSON object with the live tuning of the tuned controller (params.py)
 
-MODE_OFF, MODE_COPY, MODE_TUNED, MODE_MODEL = 0, 1, 2, 3
+MODE_OFF, MODE_COPY, MODE_MODEL = 0, 1, 3  # value 2 is retired: a stored 2 reads as MODE_OFF
 
 
 def stock_like_acc_mode(value) -> int:
   """The mode of the param value (an int; a "1" or "0" stored when the param was a bool reads as 1 and 0; bytes and str are read
-  too). Any other value is 0: the car stays on openpilot's own cruise."""
+  too). Any other value (also the retired 2) is 0: the car stays on openpilot's own cruise."""
   try:
     mode = int(value)
   except (TypeError, ValueError):
     return MODE_OFF
-  return mode if mode in (MODE_COPY, MODE_TUNED, MODE_MODEL) else MODE_OFF
+  return mode if mode in (MODE_COPY, MODE_MODEL) else MODE_OFF
 
 
 # The JSON text of the live tuning, handed from setup_interfaces to the car controller of the same process (CarParamsSP has no field
-# for it). Set only when the mode is MODE_TUNED or MODE_MODEL; the copy never gets it.
+# for it). Set only when the mode is MODE_MODEL; the copy never gets it.
 _live_tune: str | None = None
 
 
@@ -60,13 +60,8 @@ def stock_like_acc_enabled(CP, CP_SP) -> bool:
   return CP.brand == "hyundai" and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC)
 
 
-def stock_like_acc_tuned(CP, CP_SP) -> bool:
-  """True when the mode runs the tuned controller (controller 3) instead of the frozen copy (controller 2)."""
-  return stock_like_acc_enabled(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_TUNED)
-
-
 def stock_like_acc_model(CP, CP_SP) -> bool:
-  """True when the mode runs controller 4: controller 3 with the planner's request as the network's value (the planner outputs its cruise
-  law alone, or, while its model gate is open, the lower of the cruise law and the driving model's request; the controller takes the plain
-  minimum of its own request and that value)."""
-  return stock_like_acc_tuned(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL)
+  """True when the mode runs controller 4, the tuned controller (TUNED_PARAMS + live tuning) instead of the frozen copy (controller 2). It takes
+  the plain minimum of its own request and the planner's request (the planner outputs its cruise law alone, or, while its model gate is open,
+  the lower of the cruise law and the driving model's request)."""
+  return stock_like_acc_enabled(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL)

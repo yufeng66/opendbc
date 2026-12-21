@@ -1,6 +1,6 @@
 """
 Tests of urgent braking (item 8, StockAccParams.urgent / urgent_jl, controller 4 only) and of the limit of the falling request (item 7,
-jerk_lower_max = 4.0 m/s^3, controllers 3 and 4). The planner side (hardness, persistence, radar confirmation, the request bound) is in
+jerk_lower_max = 4.0 m/s^3, controller 4). The planner side (hardness, persistence, radar confirmation, the request bound) is in
 openpilot/sunnypilot/selfdrive/controls/lib/tests/test_stock_acc_urgency.py.
 
 Proved here:
@@ -10,7 +10,7 @@ Proved here:
   - it acts only on a falling request below 0 (not on a rise, not on a request that is not falling below 0)
   - on every path of the tuned set (jerk table, early gentle braking, lift-off, urgent braking) the reported JerkLowerLimit and the fall of the
     request are at most 4.0 m/s^3, in a randomized run of the real law (a mutation test: without the cap the same run exceeds it)
-  - the card side: controller 4 starts with it on, "urgent": false switches it off, controllers 2 and 3 never have it, the value read from
+  - the card side: controller 4 starts with it on, "urgent": false switches it off, controller 2 never has it, the value read from
     CarControlSP is clipped to [0, 1] and anything unreadable is 0
   - the car controller (CarController.update / apply) gives its CarControlSP to the cruise, and the urgency reaches the sent frame through it
   - the anticipation path of the law (early gentle braking) raises the lower jerk limit with the urgency too (a code review on 12-19 found
@@ -34,8 +34,8 @@ from opendbc.sunnypilot.car.hyundai.tests.test_stock_like_acc import Sequence
 
 MPH = 0.44704
 CAP = 4.0
-C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)  # controller 4's set
-C3 = dataclasses.replace(TUNED_PARAMS)  # controller 3's
+C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4's set
+C4_OFF = dataclasses.replace(C4, urgent=False)  # controller 4 with the kill switch {"urgent": false}
 NO_CAP = dataclasses.replace(C4, jerk_lower_max=0.0)  # before 12-19 (the lift-off falls at level / 0.25 s, up to 12.7)
 
 
@@ -137,7 +137,7 @@ class TestLaw(unittest.TestCase):
     self.assertAlmostEqual(t, 3.0 / CAP, delta=0.06)
 
   def test_u_zero_and_off_are_exactly_the_old_request(self):
-    for params in (C4, dataclasses.replace(C4, urgent=False), C3):
+    for params in (C4, C4_OFF):
       _, rows = self.brake(params, 0.0)
       _, old = self.brake(dataclasses.replace(C4, urgent=False), 0.0)
       self.assertEqual([(r[1], r[2]["JerkLowerLimit"]) for r in rows], [(r[1], r[2]["JerkLowerLimit"]) for r in old])
@@ -195,7 +195,7 @@ class TestLaw(unittest.TestCase):
     self.assertLessEqual(out["JerkLowerLimit"], CAP)
 
   def test_the_copy_and_the_tuned_set_without_it_ignore_the_urgency(self):
-    for params in (DEFAULT_PARAMS, dataclasses.replace(C4, urgent=False), C3):
+    for params in (DEFAULT_PARAMS, C4_OFF):
       a, b = model(params), model(params)
       for i in range(80):
         kw = dict(net_max=-2.5 if 20 < i < 50 else math.inf) if params.net_mode else {}
@@ -358,7 +358,7 @@ class TestEveryPath(unittest.TestCase):
     worst_fall = 0.0
     n = 0
     for seed in range(14):
-      for params in (C4, C3):
+      for params in (C4, C4_OFF):
         rows = Scenes(seed).run(params)
         for k in range(1, len(rows)):
           val0, val1, jl, stop = rows[k - 1][0], rows[k][0], rows[k][1], rows[k][2]
@@ -398,15 +398,11 @@ class TestCardSide(unittest.TestCase):
     self.assertFalse(make_car("3", tune='{"net_mode": 2, "urgent": false}').CC.stock_acc.params.urgent)
     self.assertEqual(make_car("3", tune='{"urgent_jl": 3.0}').CC.stock_acc.params.urgent_jl, 3.0)
 
-  def test_controllers_1_2_and_3_never_have_it(self):
+  def test_controllers_1_and_2_never_have_it(self):
     self.assertFalse(make_car("1").CC.stock_acc.params.urgent)
     self.assertEqual(make_car("1").CC.stock_acc.params, DEFAULT_PARAMS)
-    self.assertFalse(make_car("2").CC.stock_acc.params.urgent)
-    with self.assertLogs("carlog", "INFO") as cm:
-      p = make_car("2", tune='{"urgent": true}').CC.stock_acc.params
-    self.assertFalse(p.urgent)
-    self.assertTrue(any(isinstance(r.msg, dict) and "controller 4 only" in r.msg.get("event", "") for r in cm.records))
-    self.assertEqual(make_car("2", tune='{"urgent": true}').CC.stock_acc.params, TUNED_PARAMS)
+    self.assertEqual(make_car("1", tune='{"urgent": true}').CC.stock_acc.params, DEFAULT_PARAMS)
+    self.assertIsNone(make_car("2", tune='{"urgent": true}').CC.stock_acc)  # the retired value: openpilot's own cruise
     self.assertIsNone(make_car("0").CC.stock_acc)
 
   def test_the_planner_bound_and_the_fall_reach_the_sent_request(self):
@@ -458,7 +454,7 @@ class TestCardSide(unittest.TestCase):
 
   def test_the_car_controller_hands_over_the_carcontrolsp_of_controller_4_only(self):
     sentinel = object()
-    for value, want in (("3", sentinel), ("2", None), ("1", None)):
+    for value, want in (("3", sentinel), ("1", None)):
       ci = make_car(value)
       ci.CC.frame = 1
       ci.CC.lead_one = ci.CC.lead_two = None

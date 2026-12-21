@@ -6,9 +6,8 @@ Two parameter sets exist:
                   unless a major problem shows up (tests/test_stock_acc_freeze.py pins it and the bytes it sends). One change since the
                   freeze (user decision 12-18): law version 5, hard braking as firm as the car's own unit (hard_brake_v5 below; the
                   freeze test's expected data was made again for it, and only the hard-braking moments differ).
-  TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 2, controller 3): the same classes with this set. All tuning goes here
-                  and in the new parameters of StockAccParams.
-  Controller 4 (HyundaiStockLikeAcc = 3) runs TUNED_PARAMS and the live tuning with net_mode forced to 2 (controller.py).
+  TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 3, controller 4): the same classes with this set and the live tuning. All
+                  tuning goes here and in the new parameters of StockAccParams.
 
 RULE for every tuning feature: it is a new field of StockAccParams whose DEFAULT_PARAMS value switches the feature off, so that the
 code path of the copy stays what it was (identity, None, 0, off). TUNED_PARAMS then turns it on. A feature that cannot be written
@@ -167,20 +166,13 @@ class StockAccParams:
   rel_jerk: float = 0.0
   rel_time: float = 1.0
   deadband: float = 0.0
-  # item 6, the network's own command (CC.actuators.accel, openpilot's planner): net_mode 0 off, 1 brake-side gate, 2 plain minimum.
-  # Mode 1: the planner's request is one more upper bound on aReqRaw (before the law's ramp, so the hand-over keeps the ramp's jerk limits)
-  # while the gate is on. The gate turns on when the request is below net_on_a and no lead is in view (net_lead_gate: the target of this
-  # controller, or a camera lead that its fused selector is building up; the comma camera's raw leadOne / leadTwo status counts only
-  # without the fused selector or after it failed; False = no lead condition), and turns off above net_off_a (net_off_a >= net_on_a
-  # + 0.05). Once on it is latched: a lead that appears after the brake began does not end it. Only the brake side acts: the planner's
-  # request is a bound while it is the gate's, never a floor, so the controller is never weaker than without it. This keeps what only the
-  # network does (a slow-down for a curve, a red light, a stop sign). Mode 2: the bound is always the planner's request (the literal minimum).
+  # item 6, the network's own command (CC.actuators.accel, openpilot's planner): net_mode 0 off (the copy), 2 plain minimum (controller 4;
+  # the value 1 is retired). Mode 2: the planner's request is always one more upper bound on aReqRaw (before the law's ramp, so the hand-over
+  # keeps the ramp's jerk limits): the literal minimum. It is a bound, never a floor, so the controller is never weaker than without it. This
+  # keeps what only the network does (a slow-down for a curve, a red light, a stop sign).
   # net_stop_hold: while the planner is in its stopping state (v < 0.3 m/s), StopReq is set below stopreq_v with no target and a request
   # below 0, and released when the planner leaves stopping and the request is above 0.05, or on gas.
   net_mode: int = 0
-  net_on_a: float = -0.30
-  net_off_a: float = -0.10
-  net_lead_gate: bool = True
   net_stop_hold: bool = False
   # item 7, the car's limit for the falling request (12-19, user's decision: margin below the car's own unit, whose highest JerkLowerLimit
   # in a hard brake is 4.3, and openpilot's own 5.0): jerk_lower_max > 0 caps every JerkLowerLimit that the law reports AND the real fall rate
@@ -191,7 +183,7 @@ class StockAccParams:
   # CarControlSP.urgency u (0 to 1) from the model's hardest planned braking. While u > 0 and the request falls below 0, the lower jerk limit is
   # the table's value raised toward urgent_jl by u (jl = table + u x (urgent_jl - table)); u = 1 gives urgent_jl (at most jerk_lower_max).
   # urgent = False: u is not read at all. Controller 4 starts with it on (controller.py); the live tune key "urgent": false is the kill switch
-  # (the planner reads the same key: it does not lower the request and sends u = 0). Controllers 2 and 3 never get it (controller.py forces it off).
+  # (the planner reads the same key: it does not lower the request and sends u = 0). Controller 2 never gets it (controller.py).
   urgent: bool = False
   urgent_jl: float = 4.0  # m/s^3
 
@@ -212,7 +204,7 @@ class StockAccParams:
   band_fade: float = 0.25
   band_enter_s: float = 2.0
 
-  # item 10, softer light braking at bar 4 (controller 3 and 4, the tuned set only; user decision of 12-20, option "B" of untracked/stockacc_build/decel_band).
+  # item 10, softer light braking at bar 4 (controller 4, the tuned set only; user decision of 12-20, option "B" of untracked/stockacc_build/decel_band).
   # decel_soft is the master switch (the live tune key "decel_soft": false turns the whole item off). brk_k (per bar, 0 = off, bars 1-3 always 0):
   # a braking request b (= -request) lighter than 1.5 m/s^2 is lowered to b (1 - brk_k w s(b)), s = 1 up to 0.8, falling to 0 at 1.5. brk_jl (per bar, 0 = off,
   # bars 1-3 always 0): the highest rate of fall of the request (m/s^3) while the law's own request is lighter than 0.6 m/s^2 of braking, lowered toward this
@@ -264,7 +256,7 @@ TUNED_PARAMS = replace(
   # (60 ms) while the request is above 0, the request falls to 0 within 0.25 s (rate = level / 0.25, 6 m/s^3 from 1.5; the field says 5.0 at most).
   # Closed loop (28 braking scenes, 8-24 m/s): the request crosses 0 no later than before the raised cap (+0.02 s at most, in 1 scene); the 3 frames
   # cost 0.4 m of minimum gap on average against a lift-off at once (worst scene 0.7 m). Replay of 2.5 h of law frames (1.8 h with long control;
-  # untracked/stockacc_build/accel_start/dip_an.py): a demand below -0.5 with a positive request began 13 times with controller 3's net bound and
+  # untracked/stockacc_build/accel_start/dip_an.py): a demand below -0.5 with a positive request began 13 times with the gated net bound and
   # 13 times in the law's own request; a brake (request below -0.3 within 3 s) followed in 11 and 9. The rest: one 1-frame dip (filtered), dips of
   # 20 and 30 frames (0.4 and 0.6 s) with no brake after them, and two long demands where the request stayed above -0.3. No dip of 2 to 19 frames
   # was recorded; the shortest brake lasted 30 frames.
@@ -291,11 +283,8 @@ TUNED_PARAMS = replace(
   rel_jerk=0.5,
   rel_time=2.0,
   deadband=0.0,  # built but off: its felt benefit is nil and the car approaches a slower lead slightly slower with it (0.09 was tested)
-  # item 6, the network's own command: the brake-side gate with the lead condition and the network's stop hold
-  net_mode=1,
-  net_on_a=-0.30,
-  net_off_a=-0.10,
-  net_lead_gate=True,
+  # item 6, the network's own command: the plain minimum with the planner's request, and the network's stop hold
+  net_mode=2,
   net_stop_hold=True,
   # item 7: no JerkLowerLimit and no fall of the request above 4.0 m/s^3 (user decision 12-19: margin below the car's own 4.3). The jerk table's
   # own highest value is 3.7. Urgent braking (item 8) stays off here: controller.py turns it on for controller 4 only.
@@ -315,7 +304,7 @@ TUNED_PARAMS = replace(
 )
 
 
-# *** live tuning (controller 3 only) ***
+# *** live tuning (controller 4 only) ***
 # The param HyundaiStockAccTune holds a JSON object, for example {"speed_profile": "B", "accel_max": 1.5}. At card start its keys
 # replace the fields of TUNED_PARAMS. A key that is not in TUNABLE, has the wrong type or lies outside its range is ignored (the
 # built-in value stays) with one error line that names the key. Nothing here can fault the car. The copy (controller 2) never reads it.
@@ -494,14 +483,9 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "rel_time": _float(1.0, 3.0),  # the easing of a brake that the law still asks for takes at least this long; never below 1 s
   "deadband": _float(0.0, 0.15),  # 0 = off; 0.15 is about two 0.5 mph steps of the speed control (positive requests only)
   "comfort_max": _float(0.0, 1.26),
-  # item 6: the network's own command. net_mode 0 off, 1 brake-side gate, 2 plain minimum with the planner's request
-  "net_mode": _int(0, 2),
-  "net_on_a": _float(-1.5, -0.1),
-  "net_off_a": _float(-0.6, 0.0),  # also at least net_on_a + 0.05 (checked on the pair below)
-  "net_lead_gate": _bool(),
+  # item 6: the network's own command (net_mode is not tunable: controller 4 always takes the plain minimum)
   "net_stop_hold": _bool(),
-  # item 7 / 8: jerk_lower_max is not tunable (the 4.0 limit is a rule, not a tuning). urgent is the kill switch of controller 4's urgent braking;
-  # for the controllers 2 and 3 it is read and then forced off (controller.py)
+  # item 7 / 8: jerk_lower_max is not tunable (the 4.0 limit is a rule, not a tuning). urgent is the kill switch of controller 4's urgent braking
   "urgent": _bool(),
   "urgent_jl": _float(1.0, 4.0),
   # item 9: the band's limits per bar (bars 2-4), the fade outside the band, the time to fade the limits in
@@ -514,6 +498,11 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "brk_k": _bar4_tuple(0.0, 0.5),
   "brk_jl": _bar4_tuple(0.2, 1.0),
 }
+
+
+# keys that an older live tune can hold and that no longer exist or are no longer tunable (the brake-side gate of item 6 was removed on 12-21;
+# a device has {"net_mode": 2} stored): each is ignored with one info line, the other keys of the tune apply
+RETIRED_KEYS = ("net_mode", "net_on_a", "net_off_a", "net_lead_gate")
 
 
 # keys of the live tune that only the planner reads (controller 4's stop-point target and early braking, stock_acc_stop_target.py in the
@@ -578,6 +567,9 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
   valid = {f.name for f in fields(base)}
   changes = {}
   for key, value in tune.items():
+    if key in RETIRED_KEYS:
+      carlog.info({"event": "stock-like cruise tune key retired, ignored", "key": key})
+      continue
     if key in PLANNER_KEYS:
       try:
         PLANNER_KEYS[key](value)
@@ -593,11 +585,4 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
       changes[key] = check(value)
     except Exception as e:  # a huge int raises OverflowError in math.isfinite
       carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e) if isinstance(e, ValueError) else type(e).__name__})
-  if changes and ("net_on_a" in changes or "net_off_a" in changes):
-    on, off = changes.get("net_on_a", base.net_on_a), changes.get("net_off_a", base.net_off_a)
-    if off < on + 0.05 - 1e-9:  # the pair must keep a hysteresis of 0.05 m/s^2: both are ignored (the built-in pair stays)
-      for key in ("net_on_a", "net_off_a"):
-        changes.pop(key, None)
-      carlog.error({"event": "stock-like cruise tune ignored", "key": "net_on_a/net_off_a",
-                    "reason": f"net_off_a {off} is below net_on_a {on} + 0.05"})
   return replace(base, **changes) if changes else base

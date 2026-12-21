@@ -1,5 +1,5 @@
 """
-Item 9 of the tuned controllers: extra smoothness inside the tolerance band of bars 3 and 4 (controller 4's following distances), on the rise side only.
+Item 9 of the tuned controller: extra smoothness inside the tolerance band of bars 3 and 4 (controller 4's following distances), on the rise side only.
 The band limits the positive request (band_cap) and its rate of rise (band_ju, which also slows the release of a brake). Nothing in it can make a
 braking request smaller or slow the fall of the request (user decision of 12-20). Design and numbers: untracked/stockacc_build/smooth_band/DESIGN.md.
 

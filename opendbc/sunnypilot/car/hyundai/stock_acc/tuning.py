@@ -1,5 +1,5 @@
 """
-Tuning of the control law for the tuned controller (controller 3): gradual acceleration, early gentle braking, soft stop, smoothness.
+Tuning of the control law for the tuned controller (controller 4): gradual acceleration, early gentle braking, soft stop, smoothness.
 Every function returns the neutral value (inf, 0.0, the input) while its fields of StockAccParams are at their DEFAULT_PARAMS value
 (off), so the copy's path of the law is unchanged.
 """

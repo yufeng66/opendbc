@@ -1,5 +1,5 @@
 """
-Tests of the camera fusion of the tuned cruise (controller 3): stock_acc/fusion.py, its parameters, and its reach through the car
+Tests of the camera fusion of the tuned cruise (controller 4): stock_acc/fusion.py, its parameters, and its reach through the car
 controller. The frozen copy (controller 2) must ignore CarControlSP.leadOne entirely.
 """
 import dataclasses
@@ -18,7 +18,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, CamObject,
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import CAM_INLANE, StockTargetSelector, Target, TargetSource
 from opendbc.sunnypilot.car.hyundai.tests import test_stock_acc_freeze as freeze
-from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
+from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car, unbound
 
 T0 = 1_000_000_000_000
 MS = 1_000_000
@@ -499,7 +499,7 @@ class TestReviewFixes(unittest.TestCase):
     self.assertTrue(r.sel.failed)
 
   def test_an_exception_does_not_fault_the_mode(self):
-    ci = make_car("2")
+    ci = make_car("3")
     acc = ci.CC.stock_acc
     with mock.patch.object(FusedTargetSelector, "_fuse", side_effect=RuntimeError("boom")), self.assertLogs("carlog", "ERROR"):
       acc._select(RadarFrame(t_nanos=T0, tracks=()), Ego(v_ego=25.0), Cruise())
@@ -585,7 +585,7 @@ class TestRadarMeasuresCamerasConfirm(unittest.TestCase):
     self.assertFalse(any(t.track_id == 3 for t in out))
 
   def test_a_car_camera_object_outside_the_lane_does_not_confirm(self):
-    # the radar selector takes the track with any car camera object that matches it; controller 3 wants the in-lane object
+    # the radar selector takes the track with any car camera object that matches it; the fused selector wants the in-lane object
     cams = [cam_obj(40.0, y=0.2, v=-10.0, status=0x23)]
     self.assertTrue(Run(fused=False).run(15, tracks=[self.stopped()], cams=cams, v=10.0)[-1].present)
     self.assertFalse(any(t.present for t in Run().run(30, tracks=[self.stopped()], cams=cams, v=10.0)))
@@ -1073,7 +1073,7 @@ class TestSecondReview(unittest.TestCase):
     self.assertEqual(out[-1].track_id, 11)
 
   def test_the_veto_is_off_below_3_m_s_and_on_above(self):
-    # a standing track that the car camera shows only as not in the lane (0x23): the copy follows it; controller 3 follows it too at
+    # a standing track that the car camera shows only as not in the lane (0x23): the copy follows it; the fused selector follows it too at
     # standstill and creeping, and drops it from 3 m/s
     for v, expect in ((0.0, True), (1.5, True), (2.9, True), (3.0, True), (3.25, True), (3.35, False), (3.5, False), (12.0, False)):  # on above 3.3 m/s
       with self.subTest(v=v):
@@ -1494,9 +1494,12 @@ class TestThroughTheCarController(unittest.TestCase):
   """the comma camera's lead reaches the selector through CarControlSP.leadOne; the copy ignores it"""
 
   def run_window(self, mode, name, lead_fn=None, tune=None):
-    """the freeze window `name` through the car interface in `mode`, with CarControlSP.leadOne from lead_fn(step)"""
+    """the freeze window `name` through the car interface in `mode`, with CarControlSP.leadOne from lead_fn(step). In mode 3 the planner's
+    request never binds (unbound): what is tested is the fused selector's target, not the minimum with the planner's request"""
     data = np.load(freeze.INPUTS)
     steps = freeze.window_steps(data, name)
+    if mode == "3":
+      steps = unbound(steps)
     counter = [0]
     orig = _CCSP
 
@@ -1529,9 +1532,9 @@ class TestThroughTheCarController(unittest.TestCase):
     # (the car camera's object is injected: the window has none)
     copy = self.run_window("1", "notarget")
     with mock.patch.object(FusedTargetSelector, "_car_objects", staticmethod(lambda cam, ego: [cam_obj(58.0, v=-8.0)])):
-      tuned = self.run_window("2", "notarget", lambda k: lead_cc_sp(60.0 - 0.01 * k, v=-8.0))
+      tuned = self.run_window("3", "notarget", lambda k: lead_cc_sp(60.0 - 0.01 * k, v=-8.0))
     with mock.patch.object(FusedTargetSelector, "_car_objects", staticmethod(lambda cam, ego: [])):
-      alone = self.run_window("2", "notarget", lambda k: lead_cc_sp(60.0 - 0.01 * k, v=-8.0))
+      alone = self.run_window("3", "notarget", lambda k: lead_cc_sp(60.0 - 0.01 * k, v=-8.0))
     col = freeze.STATE_COLS.index("t_present")
     self.assertEqual(copy["states"][:, col].max(), 0.0)
     self.assertGreater(tuned["states"][:, col].max(), 0.0)
@@ -1541,7 +1544,7 @@ class TestThroughTheCarController(unittest.TestCase):
     self.assertEqual(alone["states"][:, col].max(), 0.0)  # the comma camera alone is not followed
 
   def test_the_tuned_controller_stores_the_lead_reference(self):
-    ci = make_car("2")
+    ci = make_car("3")
     ci.CC.lead_one = lead_cc_sp(30.0).leadOne
     with mock.patch.object(ci.CC.stock_acc, "step"):
       ci.CC.update_stock_acc(None, None)
@@ -1549,7 +1552,7 @@ class TestThroughTheCarController(unittest.TestCase):
     self.assertIsInstance(ci.CC.stock_acc.selector, FusedTargetSelector)
 
   def test_an_unreadable_lead_never_faults_the_mode(self):
-    ci = make_car("2")
+    ci = make_car("3")
     acc = ci.CC.stock_acc
     acc.lead_ref = object()
     self.assertFalse(read_comma_lead(acc.lead_ref).present)
@@ -1557,7 +1560,7 @@ class TestThroughTheCarController(unittest.TestCase):
 
   def test_the_cluster_follows_the_fused_target(self):
     with mock.patch.object(FusedTargetSelector, "_car_objects", staticmethod(lambda cam, ego: [cam_obj(58.0, v=-8.0)])):
-      tuned = self.run_window("2", "notarget", lambda k: lead_cc_sp(60.0 - 0.01 * k, v=-8.0))
+      tuned = self.run_window("3", "notarget", lambda k: lead_cc_sp(60.0 - 0.01 * k, v=-8.0))
     i = freeze.STATE_COLS.index("t_present")
     j = freeze.STATE_COLS.index("t_d_rel")
     k = int(np.flatnonzero(tuned["states"][:, i] > 0)[-1])

@@ -1,5 +1,5 @@
 """
-Item 10 of the tuned controllers: softer LIGHT braking at bar 4 (option "B", user decision of 12-20). Two parts, both for bar 4 only:
+Item 10 of the tuned controller (controller 4): softer LIGHT braking at bar 4 (option "B", user decision of 12-20). Two parts, both for bar 4 only:
   - a braking request lighter than 1.5 m/s^2 is lowered by up to brk_k = 30 % (in full up to 0.8, fading out to nothing at 1.5);
   - while the law's own request is lighter than 0.6 m/s^2 of braking, the rate of fall of the request is lowered toward brk_jl = 0.30 m/s^3.
 Both follow one weight that is 1 while the car sits close to the bar's reference distance and nothing asks for more braking, and 0 at once on any sign
@@ -30,7 +30,7 @@ from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
 
 M = S.MPH
 DT = S.DT
-C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)  # controller 4 as it runs (item 10 on)
+C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 as it runs (item 10 on)
 OFF = dataclasses.replace(C4, decel_soft=False)                   # the same without item 10
 V = 29.0                                                          # 65 mph
 (LO, HI), REF = edges(V, 4)
@@ -154,8 +154,8 @@ class TestParams(unittest.TestCase):
       self.assertIn(key, {f.name for f in dataclasses.fields(TUNED_PARAMS)})
 
   def test_the_cards_set(self):
-    """controller 4 and 3 start with the item on, the kill switch turns it off, controller 2 never has it (and never reads the tune)"""
-    for mode in ("2", "3"):
+    """controller 4 starts with the item on, the kill switch turns it off, controller 2 never has it (and never reads the tune)"""
+    for mode in ("3",):
       p = make_car(mode).CC.stock_acc.params
       self.assertEqual((p.decel_soft, p.brk_k, p.brk_jl), (True, (0.0, 0.0, 0.0, 0.3), (0.0, 0.0, 0.0, 0.3)), mode)
       self.assertFalse(make_car(mode, tune='{"decel_soft": false}').CC.stock_acc.params.decel_soft, mode)

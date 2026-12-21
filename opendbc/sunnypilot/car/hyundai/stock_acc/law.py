@@ -67,7 +67,7 @@ LAUNCH_STAND_V = 0.5            # m/s: a climb that begins below this speed is a
 LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends) when the target is this far below it
 # m/s^3: the highest JerkLowerLimit the field carries during a lift-off (openpilot's own long sends 5.0 on every frame; the car's cruise unit
 # sends up to 4.3 in a hard brake and 5.0 at rest; 10.0 only in its first start-up frames)
-LIFT_JL_REPORT_MAX = 5.0  # (the tuned controllers have StockAccParams.jerk_lower_max = 4.0 instead: then both the report and the fall are capped at that)
+LIFT_JL_REPORT_MAX = 5.0  # (the tuned controller has StockAccParams.jerk_lower_max = 4.0 instead: then both the report and the fall are capped at that)
 NEED_HOLD_N = round(TN.BRK_NEED_HOLD_S / DT)  # steps
 LAG_EPS = 0.005                 # m/s^2: item 10's lag (the sent request above or below the one it follows) smaller than this is none
 LIFT_HYST = 0.1                 # m/s^2: a running lift-off holds while the need is below accel_liftoff_need - this (no flip-flop at the threshold)
@@ -385,7 +385,7 @@ class StockAccel:
     ax_valid (not in the reference; True = the reference): the ESP12 acceleration is valid (LONG_ACCEL_STAT / _DIAG clear); False, or ax at
     or below AX_INVALID, switches the version 5 term off until HARD_AX_HOLD_S after the value is valid again. The rest of the law is not
     touched (ax goes into the filter as before).
-    net_max (not in the reference; inf = the reference): item 6's bound, openpilot's request while the controller's gate is on. It is a
+    net_max (not in the reference; inf = the reference): item 6's bound, openpilot's request (net_mode 2). It is a
     minimum with the law's request BEFORE item 4's soft-stop floor (the result is max(min(request, net_max), floor), still not above the
     request without the bound, max(request, floor)), so the soft stop's ease before a hold is kept; raw_max is applied after the floor.
     net_stop (not in the reference; False = the reference): the planner is in its stopping state (item 6, StockAccParams.net_stop_hold).
@@ -726,7 +726,7 @@ class AccLaw(ABC):
              net_bound: float = math.inf, urgency: float = 0.0) -> AccOutput:
     """t: CAN time in s. Called once per sent cruise frame (50 Hz), engaged or not. raw_upper: upper bound on aReqRaw before
     the law's ramp (shaping.raw_upper_bound). net_stop: the planner is in its stopping state and item 6's stop hold is on. net_bound:
-    item 6's bound (the planner's request while the gate is on), applied before the soft stop's floor. urgency: item 8 (urgent braking), 0 to 1."""
+    item 6's bound (the planner's request), applied before the soft stop's floor. urgency: item 8 (urgent braking), 0 to 1."""
 
   def reset(self) -> None:
     """Clear the ramp state. Called whenever the shaping step forced the request to zero (not longActive, or gas pressed)."""
@@ -778,9 +778,9 @@ class StockLikeLaw(AccLaw):
                         hard_brake=params.hard_brake_v5, tune=None if params == DEFAULT_PARAMS else params)
     self.model = build()
     # item 6 (net_mode on): a second model of the same law that gets the same inputs and none of the network's bound (and no network
-    # stop hold): controller 3 without item 6. The law's ramp has jerk limits that depend on the sign of its own request, so a request
+    # stop hold): the tuned law without item 6. The law's ramp has jerk limits that depend on the sign of its own request, so a request
     # that a bound lowered can rise or fall at another rate than the unbounded one, and for some frames end up above it. The output is
-    # the lower of the two ramps' values: never above controller 3 without the bound, and the minimum of two jerk-limited ramps is
+    # the lower of the two ramps' values: never above the tuned law without the bound, and the minimum of two jerk-limited ramps is
     # jerk-limited (no step when the lower one changes sides)
     self.shadow = build() if params.net_mode else None
     # item 10 (softer light braking at bar 4): a twin of the pair (main + shadow) WITHOUT it, fed the same inputs. The softened ramp of the pair above
@@ -849,7 +849,7 @@ class StockLikeLaw(AccLaw):
         # The network hold ended in this step (the planner left stopping and the request is above RESTART_A, or gas). The second model's
         # hold, if it has one, is a target hold that was set while the network held (a car pulled up within 8 m and left): with no
         # target it would last until gas and keep the car stopped at the green light. It ends too. This is the one place where the
-        # output can be above controller 3 alone (which keeps that hold); a target that is still there and keeps the request below
+        # output can be above the tuned law alone (which keeps that hold); a target that is still there and keeps the request below
         # RESTART_A keeps the main model's hold, so no release toward it.
         sh.stopreq = False
       s = sh.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
@@ -918,10 +918,10 @@ class StockLikeLaw(AccLaw):
 
   @staticmethod
   def _lower_of(o: dict, s: dict) -> dict:
-    """o: the output of the model with the network's bound, s: of the second model (controller 3 without it). A stop hold of o is the
+    """o: the output of the model with the network's bound, s: of the second model (the tuned law without it). A stop hold of o is the
     output as it is (StopReq, request 0: the car's hold at a stop). Otherwise the request is the lower of the two ramps' values; the jerk
     limit fields are the larger of the two (either ramp may have made the step), the rest is o's. A hold of s alone (a target hold) is
-    kept, except where update() ended it because the network's hold ended (the one exception to never weaker than controller 3 alone)."""
+    kept, except where update() ended it because the network's hold ended (the one exception to never weaker than the tuned law alone)."""
     if o['stopreq']:
       return o
     if s['stopreq']:

@@ -1,5 +1,5 @@
 """
-Tests of the tuning of the law for controller 3 (stock_acc/tuning.py): gradual acceleration (item 2), early gentle braking
+Tests of the tuning of the law for controller 4 (stock_acc/tuning.py): gradual acceleration (item 2), early gentle braking
 (item 3), soft stop (item 4). The copy's own identity is the freeze test's job; here: every feature is neutral when off, and each
 one is bounded as designed.
 """

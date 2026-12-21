@@ -1,6 +1,6 @@
 """
-Tests of the three-way switch (HyundaiStockLikeAcc 0 / 1 / 2), the parameter set of the tuned controller (controller 3) and its live
-tuning (HyundaiStockAccTune). The frozen copy (controller 2) is pinned by test_stock_acc_freeze.py.
+Tests of the three-way switch (HyundaiStockLikeAcc 0 / 1 / 3; the retired 2 reads as 0), the parameter set of the tuned controller
+(controller 4) and its live tuning (HyundaiStockAccTune). The frozen copy (controller 2) is pinned by test_stock_acc_freeze.py.
 """
 import dataclasses
 import json
@@ -13,7 +13,7 @@ from opendbc.car import gen_empty_fingerprint
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.hyundai.values import CAR
 from opendbc.sunnypilot.car.hyundai.stock_acc import controller as stock_controller
-from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_mode, stock_like_acc_tuned
+from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_mode, stock_like_acc_model
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc import law as stock_law
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
@@ -25,6 +25,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
 PALISADE = CAR.HYUNDAI_PALISADE_2023
+C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 as it starts without a tune (urgent braking on, controller.py)
 
 
 def make_car(mode, tune=None, alpha_long=True, radar_tracks=RadarType.FULL_RADAR, radar_frames=True):
@@ -42,50 +43,64 @@ def make_car(mode, tune=None, alpha_long=True, radar_tracks=RadarType.FULL_RADAR
   return CarInterface(CP, CP_SP)
 
 
-# the tuning of the law (items 2-4) at its off value, as a live tune: the tuned controller then sends the copy's bytes
+# the tuning of the law (items 2-4) at its off value, as a live tune: the tuned controller then sends the copy's bytes (with a planner
+# request that never binds: unbound() below; item 6, the minimum with the planner's request, is not tunable)
 TUNING_OFF = {"accel_ju_scale": 1.0, "accel_snap": 0.0, "accel_cap": [], "accel_start_jerk": [], "accel_launch_v": 0.0,
               "accel_launch_snap": 0.0, "accel_liftoff_s": 0.0, "accel_liftoff_need": 0.0,
               "accel_liftoff_n": 1, "ant_k": 0.0, "ant_start": 0.25, "ant_jerk": 0.7,
               "ant_hold_s": 0.0, "stop_end_a": 0.0, "stop_hi_a": 1.4, "stop_soft_v": 3.0, "stop_d_floor": 3.0, "stop_lag_s": 0.5,
-              "stop_plan": 1.2, "stop_ref_shift": 0.0, "stop_shift_v": 3.0, "rel_jerk": 0.0, "deadband": 0.0, "net_mode": 0,
+              "stop_plan": 1.2, "stop_ref_shift": 0.0, "stop_shift_v": 3.0, "rel_jerk": 0.0, "deadband": 0.0,
               "net_stop_hold": False, "band_cap": [], "band_ju": []}
+
+
+def unbound(steps):
+  """the freeze test's window steps with a planner request (CarControl.actuators.accel) above accel_max: controller 4's minimum with it never
+  binds, so its output is the tuned law's own (no window has the driver-monitoring escalation, which reads the request too)"""
+  out = []
+  for t, packets, row in steps:
+    assert not row[8]
+    row = np.array(row, copy=True)
+    row[4] = 4.0
+    out.append((t, packets, row))
+  return out
 
 
 class TestSwitch(unittest.TestCase):
   def test_mode_of_a_param_value(self):
-    for value, mode in (("0", 0), ("1", 1), ("2", 2), (0, 0), (1, 1), (2, 2), (False, 0), (True, 1), (b"1", 1), (b"2", 2), (None, 0),
+    # the retired value 2 (it was the tuned controller without the planner's minimum) reads as 0: openpilot's own cruise
+    for value, mode in (("0", 0), ("1", 1), ("2", 0), (0, 0), (1, 1), (2, 0), (False, 0), (True, 1), (b"1", 1), (b"2", 0), (None, 0),
                         ("", 0), ("x", 0), ("3", 3), ("-1", 0), (3, 3), (1.0, 1), ("1.5", 0), ("4", 0), (4, 0), (b"3", 3), ("junk", 0), (3.0, 3)):
       with self.subTest(value=value):
         self.assertEqual(stock_like_acc_mode(value), mode)
 
   def test_flags(self):
-    for value, copy, tuned in (("0", False, False), ("1", True, False), ("2", True, True), ("3", True, True), ("7", False, False)):
+    for value, copy, tuned in (("0", False, False), ("1", True, False), ("2", False, False), ("3", True, True), ("7", False, False)):
       with self.subTest(value=value):
-        ci = make_car(value)
+        ci = make_car(value, tune='{"accel_max": 1.0}')
         self.assertEqual(stock_like_acc_enabled(ci.CP, ci.CP_SP), copy)
-        self.assertEqual(stock_like_acc_tuned(ci.CP, ci.CP_SP), tuned)
+        self.assertEqual(stock_like_acc_model(ci.CP, ci.CP_SP), tuned)
         self.assertEqual(ci.CC.stock_acc is not None, copy)
-        self.assertEqual(bool(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_TUNED), tuned)
+        self.assertEqual(bool(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC), copy)
+        self.assertEqual(bool(ci.CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL), tuned)
+        self.assertFalse(ci.CP_SP.flags & 2 ** 29)  # the bit of the removed tuned-only flag stays free
+        self.assertEqual(get_live_tune() is not None, tuned)
         if copy:
-          # controller 4 (value 3) is controller 3 with net_mode 2 (test_stock_acc_model.py)
-          expected = (dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True) if value == "3"
-                      else TUNED_PARAMS if tuned else DEFAULT_PARAMS)
-          self.assertEqual(ci.CC.stock_acc.params, expected)
+          self.assertEqual(ci.CC.stock_acc.params, apply_live_tune(C4, '{"accel_max": 1.0}') if tuned else DEFAULT_PARAMS)
 
   def test_the_same_conditions_for_both_modes(self):
-    for mode in ("1", "2", "3"):
+    for mode in ("1", "3"):
       for kw in (dict(alpha_long=False), dict(radar_tracks=RadarType.LEAD_ONLY), dict(radar_tracks=RadarType.OFF), dict(radar_frames=False)):
         with self.subTest(mode=mode, **kw):
           ci = make_car(mode, **kw)
           self.assertFalse(stock_like_acc_enabled(ci.CP, ci.CP_SP))
-          self.assertFalse(stock_like_acc_tuned(ci.CP, ci.CP_SP))
+          self.assertFalse(stock_like_acc_model(ci.CP, ci.CP_SP))
           self.assertIsNone(ci.CC.stock_acc)
 
   def test_a_stored_bool_one_is_the_copy(self):
     # the param was a bool ("1" / "0" in the file); read as an int it is the same text
     ci = make_car(str(int(True)))
     self.assertTrue(stock_like_acc_enabled(ci.CP, ci.CP_SP))
-    self.assertFalse(stock_like_acc_tuned(ci.CP, ci.CP_SP))
+    self.assertFalse(stock_like_acc_model(ci.CP, ci.CP_SP))
 
   def test_the_copy_never_gets_the_live_tuning(self):
     ci = make_car("1", tune='{"accel_max": 1.0}')
@@ -93,7 +108,10 @@ class TestSwitch(unittest.TestCase):
     self.assertEqual(ci.CC.stock_acc.params, DEFAULT_PARAMS)
     ci = make_car("0", tune='{"accel_max": 1.0}')
     self.assertIsNone(get_live_tune())
-    ci = make_car("2", tune='{"accel_max": 1.0}')
+    ci = make_car("2", tune='{"accel_max": 1.0}')  # the retired value: openpilot's own cruise, no tune
+    self.assertIsNone(get_live_tune())
+    self.assertIsNone(ci.CC.stock_acc)
+    ci = make_car("3", tune='{"accel_max": 1.0}')
     self.assertEqual(get_live_tune(), '{"accel_max": 1.0}')
     self.assertEqual(ci.CC.stock_acc.params.accel_max, 1.0)
     make_car("1", tune='{"accel_max": 1.0}')
@@ -107,11 +125,11 @@ class TestSwitch(unittest.TestCase):
   def test_start_log_names_the_controller_and_its_set(self):
     with self.assertLogs("carlog", "INFO") as cm:
       make_car("1")
-      make_car("2", tune='{"accel_max": 1.0}')
+      make_car("3", tune='{"accel_max": 1.0}')
     starts = [r.msg for r in cm.records if isinstance(r.msg, dict) and r.msg.get("event") == "stock-like cruise start"]
-    self.assertEqual([s["controller"] for s in starts], ["copy", "tuned"])
+    self.assertEqual([s["controller"] for s in starts], ["copy", "tuned+model"])
     self.assertEqual(starts[0]["params"], dataclasses.asdict(DEFAULT_PARAMS))
-    self.assertEqual(starts[1]["params"], dataclasses.asdict(apply_live_tune(TUNED_PARAMS, '{"accel_max": 1.0}')))
+    self.assertEqual(starts[1]["params"], dataclasses.asdict(apply_live_tune(C4, '{"accel_max": 1.0}')))
     self.assertEqual(starts[1]["params"]["accel_max"], 1.0)
 
 
@@ -135,33 +153,33 @@ class TestTunedSet(unittest.TestCase):
     p = TUNED_PARAMS  # the soft stop is pinned: a shift of 3.0 stopped far back
     self.assertEqual((p.stop_ref_shift, p.stop_d_floor, p.stop_lag_s, p.stop_plan), (1.0, 3.0, 0.65, 1.8))
 
-  def test_controller_3_with_every_tuning_off_sends_the_bytes_of_the_copy(self):
-    # the freeze test's windows with the tuned controller, its tuning fields set to their off values by the live tuning: same
-    # cruise frames, targets and state as the stored copy
+  def test_controller_4_with_every_tuning_off_sends_the_bytes_of_the_copy(self):
+    # the freeze test's windows with the tuned controller, its tuning fields set to their off values by the live tuning and a planner
+    # request that never binds: same cruise frames, targets and state as the stored copy
     data = np.load(freeze.INPUTS)
     expected = freeze.load_expected()
     off = json.dumps({"gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False, **TUNING_OFF})
-    with mock.patch.object(freeze, "make_car", lambda: make_car("2", tune=off)):
+    with mock.patch.object(freeze, "make_car", lambda: make_car("3", tune=off)):
       for name in freeze.WINDOWS:
-        out = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
+        out = freeze.pack_output(freeze.run_window(unbound(freeze.window_steps(data, name))))
         for key, arr in out.items():
           self.assertTrue(np.array_equal(arr, expected[f"{name}_{key}"], equal_nan=True), f"{name}.{key}")
 
   def test_live_tune_hard_brake_v5_off_gives_the_frames_of_version_4(self):
-    # controller 3 with every tuning off and {"hard_brake_v5": false}: the cruise frames, targets and state of the copy with the term off
+    # controller 4 with every tuning off, no planner bound and {"hard_brake_v5": false}: the cruise frames, targets and state of the copy with the term off
     # (version 4, the copy as it was frozen); the stored data of the freeze test is version 5, so the windows with hard braking differ from it
     data = np.load(freeze.INPUTS)
     expected = freeze.load_expected()
     v4 = dataclasses.replace(DEFAULT_PARAMS, hard_brake_v5=False)
     off = json.dumps({"hard_brake_v5": False, "gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False, **TUNING_OFF})
     self.assertFalse(apply_live_tune(TUNED_PARAMS, off).hard_brake_v5)
-    ci = make_car("2", tune=off)
+    ci = make_car("3", tune=off)
     self.assertFalse(ci.CC.stock_acc.law.model.hard_brake)
-    self.assertFalse(make_car("2", tune='{"hard_brake_v5": false}').CC.stock_acc.law.model.hard_brake)
-    self.assertTrue(make_car("2").CC.stock_acc.law.model.hard_brake)
+    self.assertFalse(make_car("3", tune='{"hard_brake_v5": false}').CC.stock_acc.law.model.hard_brake)
+    self.assertTrue(make_car("3").CC.stock_acc.law.model.hard_brake)
 
     def tuned_off():
-      return make_car("2", tune=off)
+      return make_car("3", tune=off)
 
     def copy_v4():
       with mock.patch.object(stock_controller, "DEFAULT_PARAMS", v4), mock.patch.object(stock_law, "DEFAULT_PARAMS", v4):
@@ -169,9 +187,9 @@ class TestTunedSet(unittest.TestCase):
     differs = []
     for name in freeze.WINDOWS:
       with mock.patch.object(freeze, "make_car", tuned_off):
-        a = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
+        a = freeze.pack_output(freeze.run_window(unbound(freeze.window_steps(data, name))))
       with mock.patch.object(freeze, "make_car", copy_v4):
-        b = freeze.pack_output(freeze.run_window(freeze.window_steps(data, name)))
+        b = freeze.pack_output(freeze.run_window(unbound(freeze.window_steps(data, name))))
       for key, arr in a.items():
         self.assertTrue(np.array_equal(arr, b[key], equal_nan=True), f"{name}.{key}")
       if not all(np.array_equal(arr, expected[f"{name}_{key}"], equal_nan=True) for key, arr in a.items()):
@@ -351,13 +369,13 @@ class TestLiveTune(unittest.TestCase):
         self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS)
         self.assertEqual(len(cm.records), 1)
 
-  def test_a_bad_text_in_mode_2_starts_the_car_with_the_tuned_set(self):
+  def test_a_bad_text_in_mode_3_starts_the_car_with_the_tuned_set(self):
     for text in ('{"accel_max": %s}' % ("9" * 400), "[" * 50000):
       with self.subTest(text=text[:30]), self.assertLogs("carlog", "ERROR"):
-        ci = make_car("2", tune=text)
-      self.assertEqual(ci.CC.stock_acc.params, TUNED_PARAMS)
+        ci = make_car("3", tune=text)
+      self.assertEqual(ci.CC.stock_acc.params, C4)
       data = np.load(freeze.INPUTS)
-      with mock.patch.object(freeze, "make_car", lambda t=text: make_car("2", tune=t)):
+      with mock.patch.object(freeze, "make_car", lambda t=text: make_car("3", tune=t)):
         res = freeze.run_window(freeze.window_steps(data, "follow")[:300])
       self.assertEqual(res["states"][:, freeze.STATE_COLS.index("faulted")].max(), 0.0)
       self.assertGreater(len(res["scc"]), 100)
@@ -365,8 +383,8 @@ class TestLiveTune(unittest.TestCase):
   def test_a_failing_apply_live_tune_does_not_stop_the_start(self):
     with mock.patch("opendbc.sunnypilot.car.hyundai.stock_acc.controller.apply_live_tune", side_effect=RuntimeError("x")), \
          self.assertLogs("carlog", "ERROR"):
-      ci = make_car("2", tune="{}")
-    self.assertEqual(ci.CC.stock_acc.params, TUNED_PARAMS)
+      ci = make_car("3", tune="{}")
+    self.assertEqual(ci.CC.stock_acc.params, C4)
 
   def test_broken_text(self):
     for text in ("{", "not json", "[1, 2]", "3", '"x"', "null", b"\xff\xfe", '{"a": 1,}'):
@@ -398,7 +416,7 @@ class TestLiveTune(unittest.TestCase):
     for text in ('{"accel_max": 99, "x": 1}', "{", '{"accel_max": NaN}', "[]", '{"speed_profile": "Z"}'):
       with self.subTest(text=text):
         data = np.load(freeze.INPUTS)
-        with mock.patch.object(freeze, "make_car", lambda t=text: make_car("2", tune=t)):
+        with mock.patch.object(freeze, "make_car", lambda t=text: make_car("3", tune=t)):
           steps = freeze.window_steps(data, "follow")[:300]
           res = freeze.run_window(steps)
         self.assertEqual(res["states"][:, freeze.STATE_COLS.index("faulted")].max(), 0.0)
@@ -406,15 +424,15 @@ class TestLiveTune(unittest.TestCase):
 
   def test_a_tune_changes_the_frames_of_the_tuned_controller_only(self):
     data = np.load(freeze.INPUTS)
-    steps = freeze.window_steps(data, "follow")
-    # the tuned controller's other tuning off: it is the copy but for the tune under test
+    steps = unbound(freeze.window_steps(data, "follow"))
+    # the tuned controller's other tuning off (and no planner bound): it is the copy but for the tune under test
     off = '"gap_mix": %s, "gap3_profile": "auto", "fuse_cameras": false, %s' % (json.dumps(IDENTITY), json.dumps(TUNING_OFF)[1:-1])
     tuned_text = '{"accel_max": 0.2, %s}' % off
     outs = {}
-    for mode, tune in (("1", tuned_text), ("2", tuned_text), ("2", "{%s}" % off)):
+    for mode, tune in (("1", tuned_text), ("3", tuned_text), ("3", "{%s}" % off)):
       with mock.patch.object(freeze, "make_car", lambda m=mode, t=tune: make_car(m, tune=t)):
         outs[(mode, tune)] = freeze.run_window(steps)
-    copy, tuned, plain = outs[("1", tuned_text)], outs[("2", tuned_text)], outs[("2", "{%s}" % off)]
+    copy, tuned, plain = outs[("1", tuned_text)], outs[("3", tuned_text)], outs[("3", "{%s}" % off)]
     col = freeze.STATE_COLS.index("a_req_value")
     self.assertTrue(np.array_equal(copy["states"], plain["states"]))
     self.assertEqual(copy["scc"], plain["scc"])

@@ -1,5 +1,5 @@
 """
-Tests of item 5 of the tuned controller (controller 3), smoothness: the soft release of the brake (rel_jerk) and the dead band of the
+Tests of item 5 of the tuned controller (controller 4), smoothness: the soft release of the brake (rel_jerk) and the dead band of the
 speed control (deadband). Rules: both levers are off in the copy; neither makes braking weaker or later than the law's own ramp (the soft release only
 keeps the brake on longer; the dead band only zeroes small positive requests of the plain speed control).
 """

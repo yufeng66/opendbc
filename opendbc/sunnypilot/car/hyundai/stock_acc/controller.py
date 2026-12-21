@@ -17,37 +17,31 @@ SCC12 StopReq and ACC_ObjDist_Ref (the reference distance); SCC14 ObjStatus (0 n
 StockAccParams.cluster_from_selector (on) also the cluster fields SCC12 ACC_ObjDist, SCC14 ACC_ObjRelSpd and ObjValid from
 the selector's held target. Every other field is today's.
 
-Camera fusion (controller 3 only, StockAccParams.fuse_cameras; fusion.py): the selector is a FusedTargetSelector, which also takes the
+Camera fusion (controller 4 only, StockAccParams.fuse_cameras; fusion.py): the selector is a FusedTargetSelector, which also takes the
 comma camera's lead (CarControlSP.leadOne, a reference stored by the car controller step and read in the after-send step) and the car
 camera's in-lane object as leads. The radar measures; a standing radar track is followed only while a camera confirms it
 (StockAccParams.fuse_stand_confirm). The copy never stores or reads the lead.
 
-The network's own command (item 6, controller 3 only, StockAccParams.net_mode; CarControl.actuators.accel is openpilot's planner request):
-mode 1, the brake-side gate. At every law step the gate turns on when the planner's request is below net_on_a and no lead is in view
-(this controller's own target, or a camera lead that its selector is building up; with the fused selector the comma camera's raw
-leadOne / leadTwo status does not count: a lead that controller 3 refuses does not block the planner's braking. A selector without the
-fused part, or a failed one, falls back to the raw status), and turns off above net_off_a or when longitudinal control is
-not active; a lead that appears after it turned on does not end it (latch). While it is on, the request is one more upper bound on
-aReqRaw (the law's net_max, before item 4's soft-stop floor and before the ramp). So the mode only ever lowers the request, never raises it, and the hand-over
-follows the ramp's jerk limits. Mode 2 is the plain minimum. A planner request that is NaN or inf is no bound (logged once). With
-net_stop_hold the planner's stopping state (longControlState) also sets the stop hold without a target (law.py). The copy (net_mode 0)
-never reads any of it, and never stores the second lead.
-Controller 4 (HyundaiStockLikeAcc = 3, flag STOCK_LIKE_ACC_MODEL) is controller 3 with net_mode forced to 2 (whatever the live tuning says); in
-that mode the planner's request is its cruise law alone, or, while its model gate is open (the model plans a stop, a curve or slow
-traffic), the lower of the cruise law and the driving model's request (longitudinal_planner.py, stock_acc_model_gate.py), so the car runs
-the lower of controller 3's request and the planner's. In the car code nothing else differs; the planner side is in longitudinal_planner.py.
+The network's own command (item 6, controller 4 only, StockAccParams.net_mode = 2; CarControl.actuators.accel is openpilot's planner request):
+at every law step the planner's request is one more upper bound on aReqRaw (the law's net_max, before item 4's soft-stop floor and before the
+ramp), the plain minimum. So it only ever lowers the request, never raises it, and the hand-over follows the ramp's jerk limits. A planner
+request that is NaN or inf is no bound (logged once). With net_stop_hold the planner's stopping state (longControlState) also sets the stop
+hold without a target (law.py). The copy (net_mode 0) never reads any of it.
+Controller 4 is HyundaiStockLikeAcc = 3 (flag STOCK_LIKE_ACC_MODEL). The planner's request is its cruise law alone, or, while its model gate is
+open (the model plans a stop, a curve or slow traffic), the lower of the cruise law and the driving model's request (longitudinal_planner.py,
+stock_acc_model_gate.py), so the car runs the lower of the tuned law's request and the planner's. The planner side is in longitudinal_planner.py.
 Urgent braking (item 8, controller 4 only, StockAccParams.urgent; planner side: stock_acc_urgency.py): the planner reads the driving model's
 hardest planned braking and, when it is hard, lowers its request toward the model's own and sends the urgency u (0 to 1) as
 LongitudinalPlanSP.urgency -> CarControlSP.urgency. Here u only makes the fall of the request below 0 faster (law.py: the lower jerk limit,
 at most urgent_jl = 4.0 m/s^3). The planner's lowered request reaches the law as the net bound (before the ramp), as any other. The live tune
-key "urgent": false switches the whole rule off (the planner reads the same key). Controllers 2 and 3 never read u.
-Tolerance band (item 9, the tuned controllers' bars 3 and 4, StockAccParams.band_*): while the following distance is closer to the bar's own reference
+key "urgent": false switches the whole rule off (the planner reads the same key). Controller 2 never reads u.
+Tolerance band (item 9, the tuned controller's bars 3 and 4, StockAccParams.band_*): while the following distance is closer to the bar's own reference
 than to the neighbouring bars' (and no sign of a need for more is there: closing, a braking lead, urgency, a lower bound from the network or the
 anticipation), the positive request is capped (band_cap) and its rate of rise is lower (band_ju; this also slows the release of a brake). The weight
 of the limits rises over band_enter_s and falls at once. There is no limit on the braking side: the band does not act on it directly (through the
 carried ramp state a later release can differ slightly).
 Live tune keys: band_cap, band_ju (lists of 4, one per bar; [] = off), band_fade, band_enter_s. Design: untracked/stockacc_build/smooth_band/DESIGN.md.
-Softer light braking (item 10, the tuned controllers' bar 4 only, StockAccParams.decel_soft / brk_k / brk_jl; user decision of 12-20, option "B"):
+Softer light braking (item 10, the tuned controller's bar 4 only, StockAccParams.decel_soft / brk_k / brk_jl; user decision of 12-20, option "B"):
 while the following distance is close to bar 4's reference and nothing asks for more braking (the same kind of weight as the band's, with its own
 thresholds: tuning.py brake_weight), a braking request of the law lighter than 1.5 m/s^2 is lowered by up to 30 % (in full up to 0.8), and while the
 law's own request is lighter than 0.6 m/s^2 of braking its rate of fall is lowered toward 0.30 m/s^3. The network's request and the anticipation are
@@ -55,12 +49,10 @@ never softened, and the fall limit is not on while one of them (or the mode's bo
 brakes hard, a fast closing, a request from the network that brakes more: the weight is 0 at once. Bars 1-3, the copy (controller 2) and braking
 deeper than 1.5 m/s^2 are as without it. Live tune keys: decel_soft (false = the whole item off, the kill switch), brk_k, brk_jl (lists of 4: bars 1-3
 must be 0). Design and numbers: untracked/stockacc_build/decel_build/DESIGN.md.
-Never weaker than controller 3 without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
+Never weaker than the tuned law without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
 on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
-set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; controller 3 alone would keep it
+set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; the tuned law alone would keep it
 until gas. A target that is still there and keeps the request below 0.05 keeps the hold.
-Accepted behavior: when the driver lowers the set speed below the car's speed, openpilot's own cruise request is up to -0.5 m/s^2; with no
-lead in view that is below net_on_a and the gate takes it (as it takes any network slow-down without a lead).
 
 Faults, two classes:
   - software fault: an exception anywhere in the mode (also while building it at card start), a NaN or inf. Latched until
@@ -104,7 +96,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData, CanLeadData, LeadData
 from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalState
-from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_model, stock_like_acc_tuned
+from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_model
 from opendbc.sunnypilot.car.hyundai.stock_acc.fusion import FusedTargetSelector, read_comma_lead
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
@@ -114,15 +106,6 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTarg
 
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
-NET_LOG_MIN_S = 1.0  # a gate that goes on is logged at most once per this many seconds of CAN time (a gate that goes off is always logged)
-
-
-def _lead_in_view(ref) -> bool:
-  """CarControlSP.leadOne / leadTwo status. A lead that cannot be read (never stored, no status) counts as in view: the gate then stays off."""
-  try:
-    return bool(ref.status)
-  except Exception:
-    return True
 
 
 def object_gap(d_rel: float, present: bool) -> int:
@@ -153,17 +136,12 @@ class StockLikeAcc:
     # the comma camera's lead (CarControlSP.leadOne) as the car controller step of the latest card step saw it: a reference only
     # (read in the after-send step, on a radar cycle). Only the fused selector (params.fuse_cameras) reads it; the copy never does.
     self.lead_ref = None
-    self.lead_two_ref = None  # the same for CarControlSP.leadTwo; stored and read by the gate of net_mode 1 only
-    self.net_on = False  # item 6: the gate is on
-    self.net_bound = math.inf  # the bound the gate gave the latest law step
+    self.net_bound = math.inf  # item 6: the bound the planner's request gave the latest law step
     self.net_stop = False  # the planner is in its stopping state (and net_stop_hold is on)
     self.urgency_ref = None  # item 8: CarControlSP as the car controller step saw it (a reference only; read in the same step, at the law's 50 Hz)
     self.urgency = 0.0  # item 8: the urgency the latest law step used
     self._urgency_missing = False  # CarControlSP has no urgency field (logged once, then not read again)
     self._net_nan_logged = False
-    self._net_log_t = -math.inf  # CAN time of the latest gate line
-    self._net_logged_on = False  # the gate state that the latest line named
-    self._net_edges = 0  # gate changes since the latest line
     self.cruise = Cruise()  # cruise state of the latest car controller step
     # the step's inputs kept by update() for update_after_send(): (can packets, CarState, car state of the step, self.cruise as
     # it was when update() ran, i.e. before this step's car controller step; the selector reads that one)
@@ -299,8 +277,8 @@ class StockLikeAcc:
       raw_upper = raw_upper_bound(p, radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation),
                                   planner_accel=float(CC.actuators.accel))
       if p.net_mode:
-        # item 6: the law gets the planner's stopping state and the gate's bound (its second model is controller 3 without the item)
-        net_bound = max(self._net_gate(t, CC, ego), p.accel_min)
+        # item 6: the law gets the planner's stopping state and its request as a bound (its second model is the tuned law without the item)
+        net_bound = max(self._net_gate(CC), p.accel_min)
         if p.urgent:  # item 8: controller 4 only
           self.urgency = self._read_urgency()
           out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound, urgency=self.urgency)
@@ -331,64 +309,21 @@ class StockLikeAcc:
       return 0.0
     return min(u, 1.0) if u > 0.0 else 0.0  # (NaN is not above 0)
 
-  def _net_gate(self, t: float, CC, ego: Ego) -> float:
-    """Item 6, net_mode 1 and 2, at every law step: the bound on aReqRaw from the planner's request (math.inf = none), and self.net_stop."""
+  def _net_gate(self, CC) -> float:
+    """Item 6 (net_mode 2), at every law step: the bound on aReqRaw from the planner's request (math.inf = none), and self.net_stop."""
     p = self.params
     a_net = float(CC.actuators.accel)
     self.net_stop = False
-    if not math.isfinite(a_net):  # no bound, no stop hold (once in the log); the gate falls
+    if not math.isfinite(a_net):  # no bound, no stop hold (once in the log)
       if not self._net_nan_logged:
         self._net_nan_logged = True
         carlog.error({"event": "stock-like cruise net command not finite", "a_net": a_net})
-      self._net_edge(t, False, a_net, ego.v_ego)
       self.net_bound = math.inf
       return math.inf
-    long_active = bool(CC.longActive)
-    if p.net_stop_hold and long_active and CC.actuators.longControlState == LongCtrlState.stopping:
+    if p.net_stop_hold and bool(CC.longActive) and CC.actuators.longControlState == LongCtrlState.stopping:
       self.net_stop = True
-    if p.net_mode == 2:  # the plain minimum
-      self.net_bound = a_net
-      return a_net
-    lead = self._lead_in_view_for_gate()
-    on = self.net_on
-    if not long_active or a_net > p.net_off_a:
-      on = False
-    elif a_net < p.net_on_a and not (p.net_lead_gate and lead):
-      on = True
-    self._net_edge(t, on, a_net, ego.v_ego, lead)
-    self.net_bound = a_net if on else math.inf
-    return self.net_bound
-
-  def _lead_in_view_for_gate(self) -> bool:
-    """controller 3 has a target, or its fused selector a candidate that is not taken yet (a refused comma lead is none of them). Without the
-    fused part of the selector (the copy's selector, or the fusion failed): the comma camera's own leadOne / leadTwo status, as before"""
-    if self.target.present:
-      return True
-    # (while the radar is stale the selector is not called: `pending` keeps its last value, and the target above is none)
-    sel = self.selector
-    pending = getattr(sel, 'pending', None)
-    if pending is None or getattr(sel, 'failed', False):
-      return _lead_in_view(self.lead_ref) or _lead_in_view(self.lead_two_ref)
-    return bool(pending)
-
-  def _net_edge(self, t: float, on: bool, a_net: float, v: float, lead: bool = False) -> None:
-    """Called at every law step with the gate's new state. A line names the gate's state when it differs from the last line's. A gate that
-    goes off is always logged at once; one that goes on is logged at most once per NET_LOG_MIN_S (a gate that flips in between is logged
-    at the first step after the limit, if it is still in another state than the last line says). So the log never stays on 'on' while the
-    gate is off, and never on 'off' for more than NET_LOG_MIN_S while it is on. 'edges' counts the gate's changes since the last line."""
-    if on != self.net_on:
-      self.net_on = on
-      self._net_edges += 1
-    if self.net_on == self._net_logged_on:
-      self._net_edges = 0  # flipped and flipped back inside the limit: the last line is right
-      return
-    if self.net_on and t - self._net_log_t < NET_LOG_MIN_S:
-      return
-    carlog.info({"event": "stock-like cruise net gate", "on": self.net_on, "a_net": a_net, "v": v, "lead_in_view": lead,
-                 "target": self.target.present, "net_stop": self.net_stop, "edges": self._net_edges})
-    self._net_logged_on = self.net_on
-    self._net_log_t = t
-    self._net_edges = 0
+    self.net_bound = a_net  # the plain minimum
+    return a_net
 
   def _update_input_fault(self, t_nanos: int, radar: RadarFrame, cam: CamFrame, engaged: bool) -> None:
     p = self.params
@@ -456,31 +391,22 @@ class StockLikeAccCarController:
   def __init__(self, CP, CP_SP):
     self.stock_acc: StockLikeAcc | None = None
     if stock_like_acc_enabled(CP, CP_SP):
-      # controller 2 (the frozen copy) runs DEFAULT_PARAMS; controller 3 (the tuned one) runs TUNED_PARAMS with the live tuning
-      # (HyundaiStockAccTune). One target selector and one law per card start (the law keeps the gap-level changes of the drive)
-      tuned = stock_like_acc_tuned(CP, CP_SP)
+      # controller 2 (the frozen copy) runs DEFAULT_PARAMS; controller 4 (the tuned one) runs TUNED_PARAMS with the live tuning
+      # (HyundaiStockAccTune) and the plain minimum of its own request and the planner's request (net_mode 2: in this mode the planner's
+      # request is the cruise law, lowered by the driving model's request only while the planner's model gate is open, see
+      # longitudinal_planner.py). One target selector and one law per card start (the law keeps the gap-level changes of the drive)
       model = stock_like_acc_model(CP, CP_SP)
       params = DEFAULT_PARAMS
-      if tuned:
+      if model:
+        # controller 4 starts with urgent braking on (the tune's "urgent": false turns it off); controller 2 never has it
+        base = dataclasses.replace(TUNED_PARAMS, urgent=True)
         try:
-          # controller 4 starts with urgent braking on (the tune's "urgent": false turns it off); controllers 2 and 3 never have it
-          base = dataclasses.replace(TUNED_PARAMS, urgent=True) if model else TUNED_PARAMS
           params = apply_live_tune(base, get_live_tune())
         except Exception:  # apply_live_tune does not raise; the car must start whatever happens
           carlog.exception("stock-like cruise: live tuning failed")
           params = base
-      if model:
-        # controller 4: controller 3 with the plain minimum of its own request and the planner's request (in this mode the cruise law,
-        # lowered by the driving model's request only while the planner's model gate is open, see longitudinal_planner.py); the tune
-        # cannot choose another net_mode
-        if params.net_mode != 2:
-          carlog.info({"event": "stock-like cruise model mode: net_mode forced to 2", "net_mode_in_tune": params.net_mode})
-          params = dataclasses.replace(params, net_mode=2)
-      elif params.urgent:  # the tune cannot give controller 3 the urgent rule: its net_mode 1 gate would turn the planner's bound off with a lead in view
-        carlog.info({"event": "stock-like cruise urgent braking is for controller 4 only: forced off"})
-        params = dataclasses.replace(params, urgent=False)
       # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
-      carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "tuned" if tuned else "copy",
+      carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "copy",
                    "params": dataclasses.asdict(params)})
       self.stock_acc = StockLikeAcc(CP, params=params)
 
@@ -495,10 +421,8 @@ class StockLikeAccCarController:
     if acc is not None:
       if acc.params.urgent:
         acc.urgency_ref = CC_SP
-      if acc.params.fuse_cameras or acc.params.net_mode:
-        acc.lead_ref = self.lead_one  # the comma camera's lead: stored here, read after sendcan (the gate of item 6 reads it in the next step)
-      if acc.params.net_mode:
-        acc.lead_two_ref = self.lead_two
+      if acc.params.fuse_cameras:
+        acc.lead_ref = self.lead_one  # the comma camera's lead: stored here, read after sendcan by the fused selector
       acc.step(CC, CS, run_law=self.frame % 2 == 0)
 
   def stock_acc_frame_data(self) -> tuple[LeadData, LongitudinalState, int | None, float | None]:

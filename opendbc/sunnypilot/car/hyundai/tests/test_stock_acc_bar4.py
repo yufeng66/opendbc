@@ -1,5 +1,5 @@
 """
-Bar 4 of the stock-like cruise (HyundaiStockLikeAcc 1-3), the car side: the law reads bar 4 as the car's level 4, the cruise frame sends the SCC12
+Bar 4 of the stock-like cruise (HyundaiStockLikeAcc 1 or 3), the car side: the law reads bar 4 as the car's level 4, the cruise frame sends the SCC12
 TauGapSet (bits 37-40, 4 bits) as the car's own cruise does, bar + 5 = 6, 7, 8, 9 for bars 1-4, and the emulated radar's 0x398 frame carries the same
 bar in its gap field (byte 5 = 0x45 | bar << 3, as the car's own radar sends it): the pair is always (n, n + 5). Bar 4 is sent only while the
 stock-like cruise drives (not faulted): else both frames say bar 3.
