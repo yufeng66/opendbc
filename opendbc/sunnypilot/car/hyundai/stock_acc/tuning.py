@@ -143,6 +143,8 @@ BRK_Q_ON, BRK_Q_OFF = 2.0, 4.0             # closing need / braking floor (as BA
 BRK_AL_ON, BRK_AL_OFF = -1.0, -2.0         # lead acceleration: full weight of the softening above the first, none below the second
 BRK_JL_AL_ON, BRK_JL_AL_OFF = -1.5, -3.0   # the same for the weight of the fall-rate limit
 BRK_ENTER_S = 2.0                          # s: the weights rise over this time and fall at once
+BRK_WIRE_JL = 0.5                          # m/s^3: the lowest JerkLowerLimit sent while the fall-rate limit acts (the fall itself stays slower)
+BRK_CATCH_JL = 4.0                         # m/s^3: how fast the sent request closes its lag behind the request without item 10 when a real need ends it
 
 
 def band_value(t: tuple[float, ...], bar: int) -> float:
@@ -240,6 +242,22 @@ def brake_weight(p: StockAccParams, d: float, rel: float, v: float, al: float, u
   if other < 0.0:
     w = min(w, 1.0 - (raw_law - other - BAND_OTHER_LO) / (BAND_OTHER_HI - BAND_OTHER_LO))
   return min(max(w, 0.0), 1.0)
+
+
+def brake_need(p: StockAccParams, bar: int, d: float, rel: float, al: float, urgency: float, lo: float, raw_law: float, other: float) -> bool:
+  """A real need for braking has ended item 10 (the car then has to be where the law without it would be): the weights of every part of the item that
+  is on are 0 by a sign of a need, not by the gap or the speed. The signs: any urgency, a closing speed of BRK_Q_OFF or more, a lead that brakes
+  by al_off or more (BRK_AL_OFF for the softening, BRK_JL_AL_OFF for the fall-rate limit), a network request or an anticipation (other) that
+  asks for BAND_OTHER_HI more braking than the law. A value that is not a finite number is a need (the weights are 0 then too)."""
+  if not all(math.isfinite(x) for x in (d, rel, al, urgency, lo, raw_law)) or math.isnan(other) or other == -math.inf:
+    return True
+  if urgency > 0.0:
+    return True
+  closing = max(-rel, 0.0) > 0.0 and max(-rel, 0.0) ** 2 / (2.0 * max(d - lo, 1.0)) / BAND_Q_FLOOR >= BRK_Q_OFF
+  bound = other < 0.0 and raw_law - other >= BAND_OTHER_HI
+  soft = band_value(p.brk_k, bar) > 0.0
+  fall = band_value(p.brk_jl, bar) > 0.0
+  return (soft or fall) and (not soft or closing or bound or al <= BRK_AL_OFF) and (not fall or closing or bound or al <= BRK_JL_AL_OFF)
 
 
 def brake_soften(p: StockAccParams, bar: int, w: float, raw: float) -> float:

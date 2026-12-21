@@ -53,7 +53,7 @@ StockLikeLaw adapts StockAccel to the mode (AccLaw interface): it runs once per 
 import math
 from abc import ABC, abstractmethod
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law_fit import FIT
@@ -68,6 +68,7 @@ LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends
 # m/s^3: the highest JerkLowerLimit the field carries during a lift-off (openpilot's own long sends 5.0 on every frame; the car's cruise unit
 # sends up to 4.3 in a hard brake and 5.0 at rest; 10.0 only in its first start-up frames)
 LIFT_JL_REPORT_MAX = 5.0  # (the tuned controllers have StockAccParams.jerk_lower_max = 4.0 instead: then both the report and the fall are capped at that)
+LAG_EPS = 0.005                 # m/s^2: item 10's lag (the sent request above or below the one it follows) smaller than this is none
 LIFT_HYST = 0.1                 # m/s^2: a running lift-off holds while the need is below accel_liftoff_need - this (no flip-flop at the threshold)
 MPH = 0.44704
 
@@ -322,6 +323,9 @@ class StockAccel:
     self.band_w = 0.0                         # tuning item 9: the weight of the tolerance band's limits (0 = off, 1 = in full)
     self.brk_w = 0.0                          # tuning item 10: the weight of the softer light braking (0 = off, 1 = in full)
     self.brkjl_w = 0.0                        # tuning item 10: the weight of the lower rate of fall while the braking is light
+    self.brk_soft = False                     # tuning item 10: it acts at this step (a weight above 0)
+    self.brk_need = False                     # tuning item 10: a real need for braking ends it (urgency, a closing or braking lead, a binding bound)
+    self.brk_fall = False                     # tuning item 10: its lower rate of fall acted on the lower jerk limit of this step
 
   def _input_stage(self, target, d, rel):
     """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames; with INPUT_QUANTIZE cut to the
@@ -463,6 +467,7 @@ class StockAccel:
       wbk = 0.0
       wjl = 0.0
       soft_bar = TN.soft_on(tn, band_bar)  # item 10 (bar 4 only)
+      need = False
       if target and band_bar and (TN.band_on(tn, band_bar) or soft_bar) and len(self.vl_hist) == AL_WINDOW + 1 and self.engaged_prev:
         # item 9: inside the tolerance band of the bar (closer to this bar's reference distance than to the neighbours') the law's small positive
         # requests are limited in size (here) and in rate of rise (at the ramp below). The weight bw is 1 in the band, 0 on any sign of a need for more.
@@ -480,6 +485,7 @@ class StockAccel:
         if TN.band_on(tn, band_bar):
           bw = TN.band_weight(tn, d, rel, v, al, urgency, lo_e, ref, hi_e, raw_law0, other)
         if soft_bar:
+          need = TN.brake_need(tn, band_bar, d, rel, al, urgency, lo_e, raw_law0, other)
           if TN.band_value(tn.brk_k, band_bar) > 0.0:
             wbk = TN.brake_weight(tn, d, rel, v, al, urgency, lo_e, ref, hi_e, raw_law0, other)
           if TN.fall_limit(tn, band_bar) > 0.0:
@@ -507,6 +513,10 @@ class StockAccel:
         if a_ant < raw:
           raw, raw_np = a_ant, False
           self.ant_active = True
+      # item 10's real need (the law without it is the one to follow): urgency, the gates of a closing or braking lead (above), a network bound or an
+      # anticipation that is not above the softened law's request
+      self.brk_soft = self.brk_w > 0.0 or self.brkjl_w > 0.0  # item 10 acts at this step (the weights, not the switch and the bar alone)
+      self.brk_need = soft_bar and (need or (urgency > 0.0 and tn.urgent) or net_max <= raw_law or a_ant <= raw_law)
       lift_need = min(raw_pre_soft, net_max, raw_max)  # the law's own demand (net bound and the mode's bound included), without the anticipation
       # (and without item 10's softening: a real need to brake is counted in full)
       if net_max < raw:
@@ -537,6 +547,8 @@ class StockAccel:
       self.band_w = 0.0
       self.brk_w = 0.0
       self.brkjl_w = 0.0
+      self.brk_need = False
+      self.brk_fall = False
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -581,7 +593,7 @@ class StockAccel:
         ju, jl = self._jerks(raw_law, v, followed)  # the jerk tables of the law's own request: they differ at the sign of raw
         if urg:
           jl = _urgent_jl(jl, raw_law, self.areq, urgency, tn.urgent_jl)
-      if self.ant_active and raw > -1.2 and raw_law >= self.areq:  # only while the law alone would not be falling: never slower than the law
+      if self.ant_active and raw > -1.2 and raw_pre_soft >= self.areq:  # only while the law alone would not be falling: never slower than the law
         jl = min(jl, tn.ant_jerk)
       if tn.jerk_lower_max > 0.0 and jl > tn.jerk_lower_max:
         jl = tn.jerk_lower_max  # item 7: no lower jerk limit above the cap, so no fall above it either
@@ -605,12 +617,15 @@ class StockAccel:
         ju = round(ju * tn.accel_ju_scale, 2)
       if raw > self.areq and self.areq < 0.0 and not soft_stop:  # item 5: soft release (not in item 4's release before a stop)
         ju = min(ju, TN.release_rate(tn, -max(self.rel_peak, -self.areq), raw, target))
-      if self.brkjl_w > 0.0 and own_binds and not self.lift and not self.stopreq and not urg:
+      self.brk_fall = False
+      if self.brkjl_w > 0.0 and own_binds and not self.lift and not self.stopreq and not urg and self.areq <= 0.0:
         # item 10: a lower rate of fall while the law's own request is light braking. Not while the network's bound, the anticipation, the mode's bound
-        # or the soft stop is the request, not in a lift-off (a real need to brake while the request is above 0), a stop hold or urgent braking
+        # or the soft stop is the request, not while the request is still above 0 (a lift-off, or the way down to 0: the table's rate), not in a stop
+        # hold or urgent braking
         bjl = TN.fall_limit(tn, band_bar)
         if 0.0 < bjl < jl and raw > -TN.BRK_JL_HI:
           jl = round(jl + self.brkjl_w * (bjl - jl), 2)
+          self.brk_fall = True
       if self.band_w > 0.0:  # item 9: the band's lower rate of rise (also of a brake's release: it keeps the brake on a little longer)
         bju = TN.band_value(tn.band_ju, band_bar)
         if bju > 0.0 and bju < ju:
@@ -678,6 +693,8 @@ class StockAccel:
     if self.lift:
       jl = min(jl, max(LIFT_JL_REPORT_MAX, jl_tab))  # the REPORTED field stays within the values already sent on this car; the fall itself used the full rate
       # (with jerk_lower_max > 0 this changes nothing: jl was capped before the ramp, so the report is the fall)
+    if self.brk_fall:
+      jl = max(jl, TN.BRK_WIRE_JL)  # the car's own lowest JerkLowerLimit is sent; the request's own fall (the internal jl above) is slower
     out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
                ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(self.stopreq))
     return out
@@ -753,7 +770,7 @@ class StockLikeLaw(AccLaw):
     if len(params.gap_mix) != 4 or any(len(r) != 4 or min(r) < 0.0 or abs(sum(r) - 1.0) > 0.01 for r in params.gap_mix):
       raise ValueError(f"gap_mix is not 4 rows of 4 weights that sum to 1: {params.gap_mix!r}")
 
-    def build():
+    def build(params=params):
       return StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
                         hold_without_target=params.hold_without_target,
                         gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix,  # identity: the copy's own path
@@ -765,6 +782,18 @@ class StockLikeLaw(AccLaw):
     # the lower of the two ramps' values: never above controller 3 without the bound, and the minimum of two jerk-limited ramps is
     # jerk-limited (no step when the lower one changes sides)
     self.shadow = build() if params.net_mode else None
+    # item 10 (softer light braking at bar 4): a twin of the pair (main + shadow) WITHOUT it, fed the same inputs. The softened ramp of the pair above
+    # carries a state that is lighter than the law's own, so a real need that ends item 10 (urgency, a binding network bound or anticipation, a
+    # closing or braking lead) or its end (another bar, a gate of the gap or the speed) would find the request lighter than the law without it.
+    # _follow() makes the sent request catch up with the twin's.
+    self.twin = self.twin_shadow = None
+    self.params = params
+    if params.decel_soft and any(x > 0.0 for x in params.brk_k + params.brk_jl):
+      twin_params = replace(params, decel_soft=False)
+      self.twin = build(twin_params)
+      self.twin_shadow = build(twin_params) if params.net_mode else None
+    self.y_prev: float | None = None  # the request sent at the last step (None: not engaged, or a stop hold)
+    self.b_prev = self.u_prev = 0.0   # the last step's request of the pair with item 10 and of the twin
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 
@@ -774,11 +803,12 @@ class StockLikeLaw(AccLaw):
     second one falls toward its own, higher request at the same raised rate, so the lower of the two ramps is the first one's)"""
     m = self.model
     sh = self.shadow
+    tw = self.twin
     if not cruise.main_on:
-      if m.engaged_prev:
-        m.reset()
-      if sh is not None and sh.engaged_prev:
-        sh.reset()
+      for x in (m, sh, tw, self.twin_shadow):
+        if x is not None and x.engaged_prev:
+          x.reset()
+      self.y_prev = None
       self.last = None
       return MAIN_OFF_OUTPUT
     gap = cruise.gap
@@ -791,6 +821,21 @@ class StockLikeLaw(AccLaw):
       gap = self.DEFAULT_GAP
       default_gap = True
     vset_mph = cruise.set_speed_mph if cruise.set_speed_valid else ego.v_cluster_mph
+    o = self._pair(m, sh, target, ego, cruise, vset_mph, gap, raw_upper, net_stop, net_bound, urgency)
+    if tw is not None:
+      ou = self._pair(tw, self.twin_shadow, target, ego, cruise, vset_mph, gap, raw_upper, net_stop, net_bound, urgency)
+      o = self._follow(o, ou, ego, cruise)
+    if default_gap:
+      for x in (m, sh, tw, self.twin_shadow):
+        if x is not None:
+          x.prev_gap = 0  # the stand-in level is not a level of the drive: the next valid level is no change
+    self.last = o
+    return AccOutput(a_req_raw=o['aReqRaw'], a_req_value=o['aReqValue'], jerk_upper=o['JerkUpperLimit'], jerk_lower=o['JerkLowerLimit'],
+                     comfort_upper=o['ComfortBandUpper'], comfort_lower=o['ComfortBandLower'], stop_req=bool(o['stopreq']),
+                     status=o['status'], ref_distance=o['ref'])
+
+  def _pair(self, m, sh, target, ego, cruise, vset_mph, gap, raw_upper, net_stop, net_bound, urgency) -> dict:
+    """one model (with the network's bound) and its second model (without it, if net_mode): the output of the pair"""
     was_net_hold = m.net_hold
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                  vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
@@ -808,14 +853,53 @@ class StockLikeLaw(AccLaw):
                     vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
                     gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, urgency=urgency)
       o = self._lower_of(o, s)
-    if default_gap:
-      m.prev_gap = 0  # the stand-in level is not a level of the drive: the next valid level is no change
-      if sh is not None:
-        sh.prev_gap = 0
-    self.last = o
-    return AccOutput(a_req_raw=o['aReqRaw'], a_req_value=o['aReqValue'], jerk_upper=o['JerkUpperLimit'], jerk_lower=o['JerkLowerLimit'],
-                     comfort_upper=o['ComfortBandUpper'], comfort_lower=o['ComfortBandLower'], stop_req=bool(o['stopreq']),
-                     status=o['status'], ref_distance=o['ref'])
+    return o
+
+  def _follow(self, o: dict, ou: dict, ego: Ego, cruise: Cruise) -> dict:
+    """item 10: the request sent. o: the pair with item 10, ou: the twin's (the same law without it). The pair's request while item 10 is on for this
+    bar and nothing needs more braking; where a real need ends item 10 (urgency, a binding network bound or anticipation, a closing or braking lead:
+    brk_need) the request of the twin, and where it ends for another reason (the bar is not 4, a gate of the gap or the speed) the twin's too. The
+    sent request is above its target (the lag) for a while after item 10 ends: it falls toward the target, at most BRK_CATCH_JL (4.0, the cap of every
+    lower jerk limit) on a need, at most the table's lower jerk limit (the twin's) otherwise, and the JerkLowerLimit sent says so; a request that is below
+    its target (a need ended and the pair's request is lighter) rises toward it at the upper jerk limit. With no lag the sent request is the pair's (item
+    10 on) or the twin's (off), as it is: bit for bit. A stop hold, gas and no engagement clear it."""
+    m, sh = self.model, self.shadow
+    soft = m.brk_soft
+    need = m.brk_need or (sh is not None and sh.brk_need)
+    b, u = o['aReqValue'], ou['aReqValue']
+    b0, u0 = self.b_prev, self.u_prev
+    self.b_prev, self.u_prev = b, u
+    base = o if soft else ou  # the whole output of the frame, but the request: the pair's while item 10 is on, else the twin's
+    if need:
+      base = ou if u <= b else o  # (the lower request of the two, with its own target and jerk fields)
+    if o['stopreq'] or ou['stopreq'] or ego.gas_pressed or not cruise.enabled:
+      self.y_prev = None
+      return base
+    if need:
+      x, x0 = min(b, u), min(b0, u0)
+    elif soft:
+      x, x0 = b, b0
+    else:
+      x, x0 = u, u0
+    y0 = self.y_prev
+    lag = 0.0 if y0 is None else y0 - x0
+    rate = 0.0
+    if lag > LAG_EPS:  # sent above the target: it falls toward it
+      rate = max(TN.BRK_CATCH_JL if need else 0.0, o['JerkLowerLimit'], ou['JerkLowerLimit'])
+      yv = max(x, y0 - rate * DT)
+    elif lag < -LAG_EPS:  # sent below the target: it rises toward it at the upper jerk limit
+      yv = min(x, y0 + max(o['JerkUpperLimit'], ou['JerkUpperLimit']) * DT)
+    else:
+      yv = x
+    self.y_prev = yv  # (not rounded: a rise of less than 0.005 a frame would never move a rounded value)
+    y = round(yv, 2)
+    if y == base['aReqValue'] and rate == 0.0:
+      return base
+    out = dict(base)
+    out.update(aReqValue=y, JerkLowerLimit=max(o['JerkLowerLimit'], ou['JerkLowerLimit'], rate), JerkUpperLimit=max(o['JerkUpperLimit'], ou['JerkUpperLimit']))
+    if need:
+      out['aReqRaw'] = min(o['aReqRaw'], ou['aReqRaw'])
+    return out
 
   @staticmethod
   def _lower_of(o: dict, s: dict) -> dict:
@@ -837,22 +921,26 @@ class StockLikeLaw(AccLaw):
   def reset(self) -> None:
     # the ramp only: the model's filters and the gap-change memory stay (the reference zeroes the ramp itself on gas and when
     # not engaged; this covers the frames where openpilot is engaged but its longitudinal control is not active)
-    m = self.model
-    m.areq = 0.0
-    m.jr = 0.0
-    m.lift = False
-    m.lift_n = 0
-    m.rising_prev = False
-    m.launch = False
-    m.areq_np = False
-    m.rel_peak = 0.0
-    m.band_w = 0.0
-    m.brk_w = 0.0
-    m.brkjl_w = 0.0
-    m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
-    m.net_hold = False
-    m = self.shadow
-    if m is not None:
+    self.y_prev = None
+    for m in (self.model, self.twin):
+      if m is None:
+        continue
+      m.areq = 0.0
+      m.jr = 0.0
+      m.lift = False
+      m.lift_n = 0
+      m.rising_prev = False
+      m.launch = False
+      m.areq_np = False
+      m.rel_peak = 0.0
+      m.band_w = 0.0
+      m.brk_w = 0.0
+      m.brkjl_w = 0.0
+      m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
+      m.net_hold = False
+    for m in (self.shadow, self.twin_shadow):
+      if m is None:
+        continue
       m.areq = 0.0
       m.jr = 0.0
       m.lift = False
