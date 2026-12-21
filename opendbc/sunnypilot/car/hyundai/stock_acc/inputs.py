@@ -81,12 +81,6 @@ class RadarTrack:
   state_raw: int
   state_alt: int
   track_quality: int
-  # not decoded (RADAR_SIGNALS): 0 here, kept for the study tools
-  coast_age: int = 0
-  rcs: int = 0
-  rel_accel: float = 0.0  # m/s^2
-  rel_lat_speed: float = 0.0  # m/s
-  object_id: int = 0
   missed: int = 0  # radar cycles in a row this slot's frame did not arrive and the track was carried (RADAR_CARRY_CYCLES)
 
 

@@ -163,7 +163,6 @@ class TestInputs(unittest.TestCase):
     self.assertAlmostEqual(t0.v_rel, -2.5, places=2)
     self.assertEqual((t0.track_quality, t0.age, t0.motion_state, t0.state, t0.lane_flag), (90, 20, 2, 3, 0))
     # signals the mode does not decode (RADAR_SIGNALS) stay 0
-    self.assertEqual((t0.rel_accel, t0.rel_lat_speed, t0.rcs, t0.object_id), (0.0, 0.0, 0, 0))
     self.assertEqual({"CHECKSUM", "COUNTER"} | {f"{p}_{n}" for p in (1, 2) for n in SLOT_LAYOUT}, RADAR_SIGNALS)
     self.assertTrue({"CHECKSUM", "COUNTER"} <= RADAR_SIGNALS)
 
@@ -367,8 +366,7 @@ class TestShaping(unittest.TestCase):
 
 def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True, slot=None):
   return RadarTrack(slot=tid % 32 if slot is None else slot, track_id=tid, valid=valid, d_rel=d, y_rel=y, v_rel=v, motion_state=motion,
-                    lane_flag=lane, age=10, state=3 if valid else 1, state_raw=3 if valid else 1, state_alt=0, track_quality=q,
-                    coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0)
+                    lane_flag=lane, age=10, state=3 if valid else 1, state_raw=3 if valid else 1, state_alt=0, track_quality=q)
 
 
 def cam_obj(d, y=0.0, v=0.0, status=0x23, slot=1):
@@ -819,7 +817,7 @@ class TestTargetParity(unittest.TestCase):
       tracks = tuple(RadarTrack(slot=int(z["r_slot"][k]), track_id=int(z["r_tid"][k]), valid=True, d_rel=float(radar_d[k]),
                                 y_rel=float(radar_y[k]), v_rel=float(radar_v[k]), motion_state=int(z["r_mo"][k]),
                                 lane_flag=int(z["r_ns4"][k]), age=0, state=3, state_raw=3, state_alt=0,
-                                track_quality=int(z["r_q"][k]), coast_age=0, rcs=0, rel_accel=0.0, rel_lat_speed=0.0, object_id=0)
+                                track_quality=int(z["r_q"][k]))
                      for k in range(r_off[i], r_off[i + 1]))
       cam = tuple(cam_obj(int(z["c_d"][k]) * CAMERA_DIST_SCALE + CAMERA_DIST_OFFSET, int(z["c_y"][k]) * CAMERA_LAT_SCALE,
                           int(z["c_vr"][k]) * CAMERA_VREL_SCALE + CAMERA_VREL_OFFSET, status=int(z["c_st"][k]))
