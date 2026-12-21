@@ -20,7 +20,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 MODEL_PARAMS = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 starts with urgent braking on (item 8)
-DEVICE_TUNE = '{"net_mode": 2}'  # the live tune stored on the car since controller 4 was installed (net_mode is a retired key now)
+DEVICE_TUNE = '{"net_mode": 2}'  # the live tune stored on the car since controller 4 was installed (net_mode is not tunable any more)
 
 
 class TestSwitchAndFlags(unittest.TestCase):
@@ -103,11 +103,11 @@ class TestParams(unittest.TestCase):
     self.assertIsNone(get_live_tune())
 
   def test_the_stored_device_tune_is_ignored_with_one_line_and_no_fault(self):
-    # the exact text stored on the car: no error line, one info line, the built-in set, and the car drives a window without a fault
-    with self.assertNoLogs("carlog", "ERROR"), self.assertLogs("carlog", "INFO") as cm:
+    # the exact text stored on the car: one error line that names the key, the built-in set, and the car drives a window without a fault
+    with self.assertLogs("carlog", "INFO") as cm:
       ci = make_car("3", tune=DEVICE_TUNE)
-    retired = [r.msg for r in cm.records if isinstance(r.msg, dict) and r.msg.get("event") == "stock-like cruise tune key retired, ignored"]
-    self.assertEqual(retired, [{"event": "stock-like cruise tune key retired, ignored", "key": "net_mode"}])
+    ignored = [r.msg for r in cm.records if isinstance(r.msg, dict) and r.msg.get("event") == "stock-like cruise tune ignored"]
+    self.assertEqual(ignored, [{"event": "stock-like cruise tune ignored", "key": "net_mode", "reason": "not tunable"}])
     starts = [r.msg for r in cm.records if isinstance(r.msg, dict) and r.msg.get("event") == "stock-like cruise start"]
     self.assertEqual([s["controller"] for s in starts], ["tuned+model"])
     self.assertEqual(starts[0]["params"]["net_mode"], 2)
@@ -120,7 +120,7 @@ class TestParams(unittest.TestCase):
     self.assertEqual(res["states"][:, freeze.STATE_COLS.index("faulted")].max(), 0.0)
     self.assertGreater(len(res["scc"]), 100)
 
-  def test_a_retired_key_does_not_drop_the_other_keys(self):
+  def test_a_key_that_is_ignored_does_not_drop_the_other_keys(self):
     for text in ('{"net_mode": 2, "accel_max": 1.0, "urgent": false}', '{"accel_max": 1.0, "net_mode": 1, "net_on_a": -0.5, "urgent": false}',
                  '{"net_lead_gate": false, "accel_max": 1.0, "net_off_a": 0.0, "urgent": false}'):
       with self.subTest(text=text):

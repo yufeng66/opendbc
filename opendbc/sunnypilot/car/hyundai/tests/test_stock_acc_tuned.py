@@ -49,7 +49,7 @@ TUNING_OFF = {"accel_ju_scale": 1.0, "accel_snap": 0.0, "accel_cap": [], "accel_
               "accel_launch_snap": 0.0, "accel_liftoff_s": 0.0, "accel_liftoff_need": 0.0,
               "accel_liftoff_n": 1, "ant_k": 0.0, "ant_start": 0.25, "ant_jerk": 0.7,
               "ant_hold_s": 0.0, "stop_end_a": 0.0, "stop_hi_a": 1.4, "stop_soft_v": 3.0, "stop_d_floor": 3.0, "stop_lag_s": 0.5,
-              "stop_plan": 1.2, "stop_ref_shift": 0.0, "stop_shift_v": 3.0, "rel_jerk": 0.0, "deadband": 0.0,
+              "stop_plan": 1.2, "stop_ref_shift": 0.0, "stop_shift_v": 3.0, "rel_jerk": 0.0,
               "net_stop_hold": False, "band_cap": [], "band_ju": []}
 
 
@@ -326,7 +326,6 @@ class TestLiveTune(unittest.TestCase):
       "unknown": ({"nope": 1}, "nope"),
       "not tunable": ({"radar_stale_s": 5.0}, "radar_stale_s"),
       "not tunable 2": ({"radar_fault_s": 9.0}, "radar_fault_s"),
-      "not tunable 3": ({"radar_empty_fault_s": 1.0}, "radar_empty_fault_s"),
       "wrong type": ({"accel_max": "1.0"}, "accel_max"),
       "bool for a number": ({"accel_max": True}, "accel_max"),
       "null": ({"accel_max": None}, "accel_max"),
@@ -380,12 +379,6 @@ class TestLiveTune(unittest.TestCase):
       self.assertEqual(res["states"][:, freeze.STATE_COLS.index("faulted")].max(), 0.0)
       self.assertGreater(len(res["scc"]), 100)
 
-  def test_a_failing_apply_live_tune_does_not_stop_the_start(self):
-    with mock.patch("opendbc.sunnypilot.car.hyundai.stock_acc.controller.apply_live_tune", side_effect=RuntimeError("x")), \
-         self.assertLogs("carlog", "ERROR"):
-      ci = make_car("3", tune="{}")
-    self.assertEqual(ci.CC.stock_acc.params, C4)
-
   def test_broken_text(self):
     for text in ("{", "not json", "[1, 2]", "3", '"x"', "null", b"\xff\xfe", '{"a": 1,}'):
       with self.subTest(text=text):
@@ -408,8 +401,7 @@ class TestLiveTune(unittest.TestCase):
           if key == "gap_mix":
             for a, b in zip(checked, getattr(params, key), strict=True):
               self.assertTrue(np.allclose(a, b, rtol=0, atol=1e-12))
-    for key in ("radar_stale_s", "radar_fault_s", "input_recover_s", "radar_empty_fault_s", "radar_empty_cam_max_lat_m",
-                "radar_empty_cam_max_dist_m", "accel_min", "jerk_max"):
+    for key in ("radar_stale_s", "radar_fault_s", "input_recover_s", "accel_min", "jerk_max"):
       self.assertNotIn(key, TUNABLE)
 
   def test_the_car_never_faults_on_a_bad_tune(self):

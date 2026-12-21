@@ -30,11 +30,11 @@ class TestPlannerSwitches(unittest.TestCase):
       self.assertEqual(planner_switches_from_tune('{"stop_target": %s, "early_brake": %s}' % (bad, bad)), (True, True), bad)
 
   def test_the_card_side_accepts_the_keys_without_an_error_line(self):
-    for text in ('{"stop_target": false}', '{"early_brake": false}', '{"stop_target": true, "early_brake": false, "net_mode": 2}'):
+    for text in ('{"stop_target": false}', '{"early_brake": false}', '{"stop_target": true, "early_brake": false}'):
       with mock.patch.object(P.carlog, 'error') as err:
         out = apply_live_tune(C4, text)
       err.assert_not_called()
-      self.assertEqual(out, apply_live_tune(C4, '{"net_mode": 2}') if "net_mode" in text else C4)  # nothing of its own changes
+      self.assertEqual(out, C4)  # nothing of its own changes
 
   def test_a_wrong_type_is_one_error_line_and_changes_nothing(self):
     with mock.patch.object(P.carlog, 'error') as err:

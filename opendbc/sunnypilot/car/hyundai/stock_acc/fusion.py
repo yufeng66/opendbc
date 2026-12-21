@@ -51,12 +51,7 @@ quality or beyond the lateral gate is passed over (a second track on the same ca
 radar = True and PLACE_DY (1.5 m up to 50 m, 2.0 m from 100 m) for a vision-only lead, whose own lateral error is larger. The wait of a standing
 candidate at speed (STAND_TAKE_S, 0.6 s) bridges one missing cycle after STAND_MISS_GAP cycles with the candidate (a miss every 7 cycles or oftener
 still resets it), keeps down to STAND_FAST_V - STAND_FAST_HYST (no cliff at 20 m/s) and is STAND_TAKE3_S (0.3 s) where radar, comma camera and car
-camera all show the object. BEND_PATH_MARGIN is 2.0 m (the yaw rate lags a bend entry). bend_lead (StockAccParams): a lead on a MOVING radar
-track that radard matched (radar = True, modelProb 0.7 or more) may stand off the straight path by 1 m + d^2 / (2 * 150 m): the straight window
-and FUSE_MAX_Y do not apply to that pair, and only to the lead's OWN track (within 0.5 m laterally, max(1.5 m, 3 % of d) in distance and 1.5 m/s
-in speed of the lead). bend_lead is OFF in TUNED (eighth review: it has no bend direction, so on a straight road it takes a radar lead in another lane;
-it brings nothing at 000001e7 t 1882 once item 6 acts); it stays in TUNABLE for a live trial. `pending` tells the controller that a candidate is
-being built up (item 6's gate); the selector is not called while the radar is stale, so it keeps its last value then.
+camera all show the object. BEND_PATH_MARGIN is 2.0 m (the yaw rate lags a bend entry).
 
 Rules (parameters in StockAccParams, constants below):
   - Persistence: a lead is taken after fuse_take_s of continuous presence (the radar selector's own wait times T_IN / T_OUT do
@@ -135,9 +130,6 @@ PLACE_DY = (1.5, 2.0, 50.0, 100.0)  # m: the same for a vision-only lead (its y 
 #                         the cycles at 40-130 m): (dy at d <= d0, dy at d >= d1, d0, d1), linear between. Set from the measured |dy| of in-lane standing pairs
 #                         (review10 ydiff3: p90 1.06-1.8 m at 20-60 m, 2.3 m at 60-80 m) and capped below the 1.8 m of a parked car at the lane edge
 #                         (s_edge), which a bound of 1.5 m at 50 m and 2.0 m at 100 m still rejects up to 64 m
-BEND_LEAD_PROB = 0.7    # a lead on a moving radar track (radar = True) at this model probability or more may stand off the straight path (bend_lead)
-BEND_LEAD_R = 150.0     # m, ... by up to BEND_LEAD_Y0 + d^2 / (2 R): the offset a bend of this radius or wider makes at its distance
-BEND_LEAD_Y0 = 1.0      # m
 CONFIRM_MIN_S = 0.1     # s, a camera must confirm a standing radar track this long before it counts
 STAND_HARD_V = (3.0, 0.06)  # a camera's speed must be within max(a, b * d) of a standing radar track's speed to confirm it
 LOW_STATUS = 0x28       # the car camera's in-lane status at low ego speed (below about 7 m/s it never shows 0x2d): a confirmation only
@@ -248,7 +240,6 @@ class FusedTargetSelector(TargetSelector):
     self.t_last: float | None = None
     self.comma = _Stream()
     self.car = _Stream()
-    self.pending = False  # a camera lead is being built up (seen, not taken yet): the controller's gate on the planner's braking reads it
     self._lead_vals: tuple | None = None
     self._lead_changed_t = 0.0
     self._log_t = -1e9
@@ -277,14 +268,9 @@ class FusedTargetSelector(TargetSelector):
       return NO_COMMA_LEAD
     if not (1.0 < lead.d_rel < 300.0) or abs(lead.v_rel) >= FUSE_MAX_VREL:
       return NO_COMMA_LEAD
-    if abs(lead.y_rel) > FUSE_MAX_Y and not self._bend_lead(lead, lead.d_rel, lead.y_rel):
+    if abs(lead.y_rel) > FUSE_MAX_Y:
       return NO_COMMA_LEAD
     return lead
-
-  def _bend_lead(self, lead: CommaLead, d: float, y: float) -> bool:
-    """bend_lead: radard's lead (radar = True, a sure one) may stand off the straight path by the offset of a bend of radius BEND_LEAD_R or wider"""
-    return (self.params.bend_lead and lead.radar and lead.model_prob >= BEND_LEAD_PROB
-            and abs(y) <= BEND_LEAD_Y0 + d * d / (2.0 * BEND_LEAD_R))
 
   @staticmethod
   def _place_dy(lead: CommaLead) -> float:
@@ -311,12 +297,11 @@ class FusedTargetSelector(TargetSelector):
     return trk.lane_flag == LANE_FLAG_EGO and trk.track_quality >= p['Q_STAND'] and self._path_off(trk, curv) < p['W_IN']
 
   def _match(self, lead: CommaLead, dd_rule, tracks, ego, curv, hold: int | None, hold_v: float | None = None):
-    """the radar track at the comma lead's place (distance, lateral offset, speed) with the best score, or None. A standing track
-    only if the camera's own absolute speed looks standing; a moving track only inside the path's leave window (bend_lead: or, for a sure
-    radar lead, where a bend of radius BEND_LEAD_R or wider puts it). The track `hold` (the last match) fits a window HOLD_WIDEN times
-    wider and wins when it fits. A standing track: the best fitting ones are tried first (distance, lateral place, speed). A track outside
-    the ego lane that fits best ends the search (the lead is that car at the lane edge, not the clutter in the lane); an in-lane one of too
-    low a quality, or off the lead's own lateral place by more than _place_dy, is passed over."""
+    """the radar track at the comma lead's place (distance, lateral offset, speed) with the best score, or None. A standing track only if the camera's
+    own absolute speed looks standing; a moving track only inside the path's leave window. The track `hold` (the last match) fits a window HOLD_WIDEN
+    times wider and wins when it fits. A standing track: the best fitting ones are tried first (distance, lateral place, speed). A track outside the
+    ego lane that fits best ends the search (the lead is that car at the lane edge, not the clutter in the lane); an in-lane one of too low a quality,
+    or off the lead's own lateral place by more than _place_dy, is passed over."""
     d, y, v = lead.d_rel, lead.y_rel, lead.v_rel
     dd = max(dd_rule[0], dd_rule[1] * d)
     p = self.p
@@ -340,9 +325,8 @@ class FusedTargetSelector(TargetSelector):
           continue  # a standing track only for a camera lead that stands too, at the track's own speed
         stands.append((s, trk, w))
         continue
-      if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel and not (
-          self._bend_lead(lead, trk.d_rel, trk.y_rel) and e_y < 0.5 and e_d < max(1.5, 0.03 * d) and abs(trk.v_rel - v) < 1.5):
-        continue  # (bend_lead: only the lead's own track is exempt from the straight window, not a nearer one beside it)
+      if self._path_off(trk, curv) >= p['W_OUT'] + p['W_D_OUT'] * trk.d_rel:
+        continue
       if best_s is None or s < best_s:
         best, best_s = trk, s
     # the standing tracks, the best fit first. One that lies outside the ego lane (the radar's flag, the path) is the object: the lead is
@@ -384,8 +368,6 @@ class FusedTargetSelector(TargetSelector):
       return None
     dd_rule = COMMA_RADAR_DD if lead.radar else COMMA_VISION_DD
     trk = self._match(lead, dd_rule, tracks, ego, curv, self.comma.trk_id, self.comma.trk_v)
-    if trk is None and abs(lead.y_rel) > FUSE_MAX_Y:
-      return None  # off the straight path (bend_lead): only on a moving radar track
     if trk is not None:
       d, v, y, tid, src = trk.d_rel, trk.v_rel, trk.y_rel, trk.track_id, TargetSource.RADAR
       car = any(self._car_agrees(o, d, y) for o in cams)
@@ -752,7 +734,6 @@ class FusedTargetSelector(TargetSelector):
     comma_t = self._stream_step(self.comma, lead_cand, t, dt, ego, tracks, curv)
     car_cand = self._car_candidate(cams, tracks, lead_cand, ego, curv, t) if cams else None
     car_t = self._stream_step(self.car, car_cand, t, dt, ego, tracks, curv)
-    self.pending = any(st.t > 0.0 and st.gap <= FUSE_GAP_S for st in (self.comma, self.car))
 
     pick = base
     pick_name = 'radar' if base.present else 'none'

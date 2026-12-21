@@ -560,9 +560,9 @@ class TestAnticipationReference(unittest.TestCase):
     seen = []
     real = TN.anticipation
 
-    def spy(p, d, rel, v, al, ref_lead):
+    def spy(p, d, rel, v, ref_lead):
       seen.append((v, rel, ref_lead))
-      return real(p, d, rel, v, al, ref_lead)
+      return real(p, d, rel, v, ref_lead)
     with mock.patch.object(TN, "anticipation", spy):
       S.run(TUNED_PARAMS, lambda t: (ref * 1.4 + v0 * t - 1.5 * t, v0 - 1.5), 8.0, v0, gap=bar, set_mph=75.0)
     return seen

@@ -193,8 +193,7 @@ def load_expected():
 # off value is the copy's behavior, which the replay above proves byte for byte.
 PINNED_PARAMS = dict(
   radar_stale_s=0.3, radar_fault_s=1.0, input_recover_s=2.0, camera_stale_s=0.3, cluster_from_selector=True, speed_profile="A",
-  gap3_profile="auto", hold_without_target=True, radar_empty_fault_s=None, radar_empty_cam_max_lat_m=1.5,
-  radar_empty_cam_max_dist_m=80.0, accel_min=-3.5, accel_max=2.0, jerk_max=12.7, comfort_max=1.26)
+  gap3_profile="auto", hold_without_target=True, accel_min=-3.5, accel_max=2.0, jerk_max=12.7, comfort_max=1.26)
 
 
 class TestFreezeStockCopy(unittest.TestCase):

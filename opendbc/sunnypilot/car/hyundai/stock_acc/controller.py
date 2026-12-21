@@ -152,7 +152,6 @@ class StockLikeAcc:
     self.law_target: Target = NO_TARGET
     self.output = AccOutput()  # last shaped output
     self.radar_stale = True
-    self._radar_empty_since = 0  # CAN time the radar-empty condition began, 0 = not active
 
     self.lead_data: LeadData = self._lead_data(NO_TARGET)
     self.tuning = LongitudinalState()
@@ -258,9 +257,8 @@ class StockLikeAcc:
     t_nanos = self.inputs.t_nanos
     t = t_nanos * 1e-9
     radar: RadarFrame = self.inputs.radar_frame
-    cam: CamFrame = self.inputs.camera_frame
 
-    self._update_input_fault(t_nanos, radar, cam, bool(CC.enabled))
+    self._update_input_fault(t_nanos, radar, bool(CC.enabled))
     self.radar_stale = radar.health_age_s > p.radar_stale_s
 
     ego = Ego.from_car_state(CS)
@@ -278,12 +276,9 @@ class StockLikeAcc:
                                   planner_accel=float(CC.actuators.accel))
       if p.net_mode:
         # item 6: the law gets the planner's stopping state and its request as a bound (its second model is the tuned law without the item)
-        net_bound = max(self._net_gate(CC), p.accel_min)
-        if p.urgent:  # item 8: controller 4 only
-          self.urgency = self._read_urgency()
-          out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound, urgency=self.urgency)
-        else:
-          out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound)
+        net_bound = max(self._planner_bound(CC), p.accel_min)
+        self.urgency = self._read_urgency() if p.urgent else 0.0  # item 8 (the tune's "urgent": false turns it off)
+        out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound, urgency=self.urgency)
       else:
         out = self.law.update(t, self.law_target, ego, cruise, raw_upper)
       shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed))
@@ -309,7 +304,7 @@ class StockLikeAcc:
       return 0.0
     return min(u, 1.0) if u > 0.0 else 0.0  # (NaN is not above 0)
 
-  def _net_gate(self, CC) -> float:
+  def _planner_bound(self, CC) -> float:
     """Item 6 (net_mode 2), at every law step: the bound on aReqRaw from the planner's request (math.inf = none), and self.net_stop."""
     p = self.params
     a_net = float(CC.actuators.accel)
@@ -325,7 +320,7 @@ class StockLikeAcc:
     self.net_bound = a_net  # the plain minimum
     return a_net
 
-  def _update_input_fault(self, t_nanos: int, radar: RadarFrame, cam: CamFrame, engaged: bool) -> None:
+  def _update_input_fault(self, t_nanos: int, radar: RadarFrame, engaged: bool) -> None:
     p = self.params
     if not engaged:
       self._enabled_since = 0
@@ -341,20 +336,16 @@ class StockLikeAcc:
         reason = f"radar: frame 0x{radar.oldest_frame:x} without a valid arrival for {radar.frames_age_s:.2f} s"
       else:
         reason = f"radar: no complete track cycle for {radar.age_s:.2f} s"
-    empty = self._radar_empty(t_nanos, radar, cam)
-    empty_bad = engaged and p.radar_empty_fault_s is not None and empty and \
-                (t_nanos - self._radar_empty_since) * 1e-9 > p.radar_empty_fault_s
-    if radar_bad or empty_bad:
+    if radar_bad:
       if not self.input_fault:
-        self.input_fault_reason = reason if radar_bad else \
-          f"radar: no valid track for {p.radar_empty_fault_s} s while the camera reports an object ahead"
+        self.input_fault_reason = reason
         carlog.error({"event": "stock-like cruise input fault", "reason": self.input_fault_reason})
       self.input_fault = True
       self._healthy_since = 0
       return
     if not self.input_fault:
       return
-    healthy = radar.cycles > 0 and radar.health_age_s <= p.radar_stale_s and not (p.radar_empty_fault_s is not None and empty)
+    healthy = radar.cycles > 0 and radar.health_age_s <= p.radar_stale_s
     if not healthy:
       self._healthy_since = 0
     elif self._healthy_since == 0:
@@ -364,21 +355,6 @@ class StockLikeAcc:
       carlog.error({"event": "stock-like cruise input fault cleared", "reason": self.input_fault_reason})
       self.input_fault_reason = ""
       self._healthy_since = 0
-
-  def _radar_empty(self, t_nanos: int, radar: RadarFrame, cam: CamFrame) -> bool:
-    """the radar sends complete cycles without a valid track while the camera reports an object ahead (tracks since when)"""
-    p = self.params
-    if p.radar_empty_fault_s is None:
-      return False
-    radar_alive_empty = radar.health_age_s <= p.radar_stale_s and radar.n_valid == 0
-    cam_ahead = cam.age_s <= p.camera_stale_s and any(
-      abs(o.y_rel) <= p.radar_empty_cam_max_lat_m and 0.0 < o.d_rel <= p.radar_empty_cam_max_dist_m for o in cam.objects)
-    if not (radar_alive_empty and cam_ahead):
-      self._radar_empty_since = 0
-      return False
-    if self._radar_empty_since == 0:
-      self._radar_empty_since = t_nanos
-    return True
 
   def _lead_data(self, target: Target) -> LeadData:
     lead_cls = CanFdLeadData if self.CP.flags & HyundaiFlags.CANFD else CanLeadData
@@ -399,12 +375,7 @@ class StockLikeAccCarController:
       params = DEFAULT_PARAMS
       if model:
         # controller 4 starts with urgent braking on (the tune's "urgent": false turns it off); controller 2 never has it
-        base = dataclasses.replace(TUNED_PARAMS, urgent=True)
-        try:
-          params = apply_live_tune(base, get_live_tune())
-        except Exception:  # apply_live_tune does not raise; the car must start whatever happens
-          carlog.exception("stock-like cruise: live tuning failed")
-          params = base
+        params = apply_live_tune(dataclasses.replace(TUNED_PARAMS, urgent=True), get_live_tune())  # (never raises)
       # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
       carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "copy",
                    "params": dataclasses.asdict(params)})

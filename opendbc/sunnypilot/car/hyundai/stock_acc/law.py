@@ -458,10 +458,6 @@ class StockAccel:
       cap = TN.accel_cap(tn, v) if not followed else math.inf  # the cap acts in speed control only: no target, or the speed law is the lower
       if cap < raw:
         raw, raw_np = cap, False
-      if tn.deadband > 0.0:
-        db = TN.dead_band(tn, raw, a_s, a_d, target)
-        if db != raw:
-          raw, raw_np = db, False
       raw_law0 = raw  # the law's own request before the band's limits
       band_bar = int(gap_level) if 1 <= gap_level <= 4 else 0
       bw = 0.0
@@ -481,7 +477,7 @@ class StockAccel:
         lo_e, hi_e = TN.band_edges(ref_of(band_bar - 1) if band_bar > 1 else 0.0, ref, ref_of(band_bar + 1) if band_bar < 4 else 0.0, band_bar)
         other = net_max
         if tn.ant_k > 0.0 and len(self.vl_hist) * DT >= tn.ant_hold_s:
-          other = min(other, TN.anticipation(tn, d, rel, v, al, gap_policy(max(v + rel, 0.0), gap_level, p3, f) if self.gap_mix is None else
+          other = min(other, TN.anticipation(tn, d, rel, v, gap_policy(max(v + rel, 0.0), gap_level, p3, f) if self.gap_mix is None else
                                              gap_policy_mix(max(v + rel, 0.0), gap_level, self.gap_mix[band_bar - 1], p3, f)))
         if TN.band_on(tn, band_bar):
           bw = TN.band_weight(tn, d, rel, v, al, urgency, lo_e, ref, hi_e, raw_law0, other)
@@ -510,7 +506,7 @@ class StockAccel:
           ref_lead = gap_policy(max(v + rel, 0.0), gap_level, p3, f)
         else:
           ref_lead = gap_policy_mix(max(v + rel, 0.0), gap_level, self.gap_mix[int(gap_level) - 1], p3, f)
-        a_ant = TN.anticipation(tn, d, rel, v, al, ref_lead)
+        a_ant = TN.anticipation(tn, d, rel, v, ref_lead)
         if a_ant < raw:
           raw, raw_np = a_ant, False
           self.ant_active = True

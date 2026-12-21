@@ -16,10 +16,10 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNE
 MPH = 0.44704
 OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), accel_start_jerk=(), accel_launch_v=0.0, accel_launch_snap=0.0,
            accel_liftoff_s=0.0, accel_liftoff_need=0.0, accel_liftoff_n=1, ant_k=0.0,
-           stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0, deadband=0.0)
+           stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0)
 TUNED_OFF = dataclasses.replace(TUNED_PARAMS, **OFF)
 TUNED_PARAMS_RAMP = TUNED_PARAMS
-ITEMS_235_OFF = dataclasses.replace(TUNED_PARAMS, accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, rel_jerk=0.0, deadband=0.0)
+ITEMS_235_OFF = dataclasses.replace(TUNED_PARAMS, accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, rel_jerk=0.0)
 
 
 def model(params):
@@ -46,7 +46,7 @@ class TestOff(unittest.TestCase):
   def test_functions_neutral_when_off(self):
     p = DEFAULT_PARAMS
     self.assertEqual(TN.accel_cap(p, 20.0), math.inf)
-    self.assertEqual(TN.anticipation(p, 80.0, -8.0, 25.0, 0.0, 45.0), math.inf)
+    self.assertEqual(TN.anticipation(p, 80.0, -8.0, 25.0, 45.0), math.inf)
     self.assertEqual(TN.soft_stop_floor(p, 5.0, -2.0, 1.5, 0.85), -math.inf)
 
   def test_tuned_with_the_features_off_is_the_law_of_the_copy(self):
@@ -112,23 +112,23 @@ class TestAnticipation(unittest.TestCase):
 
   def test_zero_when_not_closing_or_far(self):
     p = TUNED_PARAMS
-    self.assertEqual(TN.anticipation(p, 60.0, 0.5, 25.0, 0.0, 40.0), math.inf)
-    self.assertEqual(TN.anticipation(p, 190.0, -1.0, 25.0, 0.0, 40.0), math.inf)  # need 0.003: no request
+    self.assertEqual(TN.anticipation(p, 60.0, 0.5, 25.0, 40.0), math.inf)
+    self.assertEqual(TN.anticipation(p, 190.0, -1.0, 25.0, 40.0), math.inf)  # need 0.003: no request
 
   def test_bounded_by_the_floor_and_fades_in(self):
     p = TUNED_PARAMS
-    self.assertGreaterEqual(TN.anticipation(p, 10.0, -20.0, 30.0, 0.0, 9.0), p.ant_floor)
+    self.assertGreaterEqual(TN.anticipation(p, 10.0, -20.0, 30.0, 9.0), p.ant_floor)
     prev = 0.0
     for need in [0.10 + 0.005 * i for i in range(80)]:
       c = 10.0
       s = c * c / (2 * need)  # d - ref_lead = s
-      a = TN.anticipation(p, s + 30.0, -c, 30.0, 0.0, 30.0)
+      a = TN.anticipation(p, s + 30.0, -c, 30.0, 30.0)
       a = 0.0 if a == math.inf else a
       self.assertLessEqual(a, prev + 1e-12)  # monotone: more need, not less braking
       prev = a
       if need < 0.10 + 1e-9:
         self.assertEqual(a, 0.0)
-    self.assertLess(abs(TN.anticipation(p, 30.0 + 10.0 * 10.0 / (2 * 0.101), -10.0, 30.0, 0.0, 30.0)), 0.01)  # no step at the start
+    self.assertLess(abs(TN.anticipation(p, 30.0 + 10.0 * 10.0 / (2 * 0.101), -10.0, 30.0, 30.0)), 0.01)  # no step at the start
 
 
 class TestNeverWeaker(unittest.TestCase):

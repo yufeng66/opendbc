@@ -62,11 +62,8 @@ class Rig:
       self.v = v
     acc.inputs.t_nanos = int(self.k * DT * 1e9) + 1_000_000_000
     acc.selector_target = target
-    # lead1 / lead2: a camera lead in view. With the fused selector it is a candidate that selector is building up (selector.pending), and the
-    # comma camera's raw status follows it; raw1 / raw2: the raw status alone (a lead that the selector refuses). Item 6 reads none of them.
+    # lead1 / raw1: the comma camera's lead status. Item 6 reads none of it.
     acc.lead_ref = SimpleNamespace(status=lead1 or raw1) if lead1_ref == "status" else lead1_ref
-    if hasattr(acc.selector, "pending"):
-      acc.selector.pending = bool(lead1 or lead2)
     CC = SimpleNamespace(enabled=True, longActive=long_active, driverMonitoringEscalation=dm,
                          actuators=SimpleNamespace(accel=accel, longControlState=lcs), cruiseControl=SimpleNamespace(override=False),
                          hudControl=SimpleNamespace(setSpeed=set_speed, leadDistanceBars=3))
@@ -111,7 +108,7 @@ class TestParams(unittest.TestCase):
     p = apply_live_tune(TUNED_PARAMS, '{"net_stop_hold": false, "net_mode": 2}')
     self.assertEqual((p.net_stop_hold, p.net_mode), (False, 2))
     for text in ('{"net_mode": 0}', '{"net_mode": 1}', '{"net_on_a": -0.5, "net_off_a": -0.2, "net_lead_gate": false}'):
-      self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS, text)  # retired keys: ignored
+      self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS, text)  # no longer tunable, or unknown: ignored
 
   def test_the_copy_never_reads_the_live_tune(self):
     from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car

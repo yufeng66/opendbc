@@ -14,8 +14,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNA
 from opendbc.sunnypilot.car.hyundai.tests import stock_acc_sim as sim
 
 MPH = 0.44704
-OFF5 = dict(rel_jerk=0.0, deadband=0.0)
-ONLY_REL = dataclasses.replace(TUNED_PARAMS, deadband=0.0)
+OFF5 = dict(rel_jerk=0.0)
+ONLY_REL = TUNED_PARAMS
 BEFORE = dataclasses.replace(TUNED_PARAMS, **OFF5)  # the tuned controller of items 1-4
 NO_REL = BEFORE
 
@@ -32,32 +32,26 @@ def step(m, **kw):
 
 class TestOff(unittest.TestCase):
   def test_fields_off_in_the_copy(self):
-    self.assertEqual((DEFAULT_PARAMS.rel_jerk, DEFAULT_PARAMS.deadband), (0.0, 0.0))
+    self.assertEqual(DEFAULT_PARAMS.rel_jerk, 0.0)
 
   def test_functions_neutral_when_off(self):
     self.assertEqual(TN.release_rate(DEFAULT_PARAMS, -1.0, -0.5, True), math.inf)
-    self.assertEqual(TN.dead_band(DEFAULT_PARAMS, 0.05, 0.05, 9.9, False), 0.05)
 
   def test_tuned_values_are_inside_the_live_tune_ranges(self):
-    for k in ("rel_jerk", "rel_time", "deadband"):
+    for k in ("rel_jerk", "rel_time"):
       self.assertIn(k, TUNABLE)
       TUNABLE[k](getattr(TUNED_PARAMS, k))
     # a live tune can turn each lever off, and rejects values outside the range
-    p = apply_live_tune(TUNED_PARAMS, '{"rel_jerk": 0, "deadband": 0}')
-    self.assertEqual((p.rel_jerk, p.deadband), (0.0, 0.0))
-    for bad in ('{"rel_jerk": -1}', '{"rel_jerk": 9}', '{"deadband": 0.6}', '{"rel_time": 0.1}'):
+    p = apply_live_tune(TUNED_PARAMS, '{"rel_jerk": 0}')
+    self.assertEqual(p.rel_jerk, 0.0)
+    for bad in ('{"rel_jerk": -1}', '{"rel_jerk": 9}', '{"rel_time": 0.1}'):
       self.assertEqual(apply_live_tune(TUNED_PARAMS, bad), TUNED_PARAMS)
-
-  def test_tuned_set_has_the_release_on_and_the_dead_band_off(self):
-    self.assertGreater(TUNED_PARAMS.rel_jerk, 0.0)
-    self.assertEqual(TUNED_PARAMS.deadband, 0.0)
-    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"deadband": 0.09}').deadband, 0.09)  # the user can turn it on live
 
   def test_levers_off_is_the_law_of_items_1_to_4(self):
     # the three levers off give the law a second instance without them gives: identical outputs on random inputs, and identical to the
     # tuned set of before when only they are switched off
     rng = random.Random(5)
-    a, b = model(BEFORE), model(dataclasses.replace(TUNED_PARAMS, rel_jerk=0.0, deadband=0.0, rel_time=3.0))
+    a, b = model(BEFORE), model(dataclasses.replace(TUNED_PARAMS, rel_jerk=0.0, rel_time=3.0))
     for _ in range(3000):
       kw = dict(v=rng.uniform(0, 35), ax=rng.uniform(-2, 2), gap_level=rng.choice((1, 2, 3, 4)), target=rng.random() < 0.8,
                 d=rng.uniform(3, 150), rel=rng.uniform(-12, 6))
@@ -181,71 +175,6 @@ class TestSoftRelease(unittest.TestCase):
     b = sim.run_stop(TUNED_PARAMS, ("", sim.scene_stop(15, 2.0), 15, 35.0, None), "keep")
     self.assertAlmostEqual(a["a_touch"], b["a_touch"], delta=0.05)
     self.assertAlmostEqual(a["gap_final"], b["gap_final"], delta=0.1)
-
-
-class TestDeadBand(unittest.TestCase):
-  P = dataclasses.replace(TUNED_PARAMS, rel_jerk=0.0, deadband=0.09)  # the dead band is off in the tuned set: switched on as a live tune would
-
-  def test_function(self):
-    p = self.P
-    self.assertEqual(TN.dead_band(p, 0.07, 0.07, 9.9, False), 0.0)  # no target
-    self.assertEqual(TN.dead_band(p, -0.08, -0.08, 9.9, False), -0.08)  # a brake is never touched
-    self.assertEqual(TN.dead_band(p, -0.02, -0.02, 9.9, False), -0.02)
-    self.assertEqual(TN.dead_band(p, 0.14, 0.14, 9.9, False), 0.14)  # outside
-    self.assertEqual(TN.dead_band(p, -0.14, -0.14, 9.9, False), -0.14)
-    self.assertEqual(TN.dead_band(p, 0.0, 0.0, 9.9, False), 0.0)
-    self.assertEqual(TN.dead_band(p, 0.07, 0.07, 0.4, True), 0.07)  # a followed target: distance control as low as the speed control
-    self.assertEqual(TN.dead_band(p, 0.0, 0.07, -0.2, True), 0.0)  # raw is not the speed control's value
-    self.assertEqual(TN.dead_band(p, -0.07, -0.07, 0.3, True), -0.07)  # a close lead: the distance control is not far above
-    self.assertEqual(TN.dead_band(p, 0.07, 0.07, 1.0, True), 0.0)  # a lead that asks for nothing
-
-  def test_only_inside_the_band_and_never_with_a_followed_target(self):
-    rng = random.Random(8)
-    a, b = model(BEFORE), model(self.P)
-    changed = 0
-    for kw in sum((random_drive(rng, 600, near_set=True) for _ in range(60)), []):
-      o1, o2 = step(a, **kw), step(b, **kw)
-      if o1["aReqRaw"] != o2["aReqRaw"]:
-        changed += 1
-        self.assertLess(o1["a_speed"], self.P.deadband)  # the value that changed is the speed control's, a small positive one
-        self.assertGreater(o1["a_speed"], 0.0)
-        self.assertEqual(o2["a_speed"], o1["a_speed"])
-        self.assertTrue(not kw["target"] or o1["a_dist"] >= o1["a_speed"] + TN.DEADBAND_CLEAR)
-        self.assertEqual(o2["aReqRaw"], 0.0)
-    self.assertGreater(changed, 50)
-    # braking is never touched: the new request is never above the old one where the old one brakes (the ramp state follows raw)
-    a, b = model(BEFORE), model(self.P)
-    for kw in sum((random_drive(rng, 600, near_set=True) for _ in range(60)), []):
-      o1, o2 = step(a, **kw), step(b, **kw)
-      if o1["aReqRaw"] < 0.0:
-        self.assertEqual(o1["aReqRaw"], o2["aReqRaw"])
-
-  def test_a_braking_lead_event_is_untouched(self):
-    # a closing lead: the distance control is below the speed control: the dead band is never in the way
-    n = 0
-    for rel in (-1.0, -3.0, -6.0):
-      for d in (20.0, 30.0, 45.0, 80.0):
-        a, b = model(BEFORE), model(self.P)
-        for _ in range(200):
-          kw = dict(v=25.0, vclu_mph=25.0 / MPH, vset_mph=25.0 / MPH + 0.4, target=True, d=d, rel=rel)
-          o1, o2 = step(a, **kw), step(b, **kw)
-          if o1["a_dist"] < o1["a_speed"] + TN.DEADBAND_CLEAR:  # not a lead that asks for nothing
-            n += 1
-            self.assertEqual(o1, o2)
-    self.assertGreater(n, 1000)
-
-  def test_speed_hold_stays_within_a_mile_per_hour(self):
-    # no lead, set speed 60 mph, ego starts 5 mph below it: it settles within 0.5 mph below and 1.1 mph above of the set speed
-    rec = sim.run(self.P, None, 60.0, 0.9 * 26.8, set_mph=60)
-    err = (rec["v"][int(40 / DT):] / MPH * 1.022 - 60.0)
-    self.assertGreater(err.min(), -1.1)
-    self.assertLess(err.max(), 1.1)
-    rec0 = sim.run(BEFORE, None, 60.0, 0.9 * 26.8, set_mph=60)
-
-    def flips(r):
-      a = r["areq"][int(20 / DT):]
-      return int(sum(1 for x, y in zip(a, a[1:], strict=False) if x * y < 0))
-    self.assertLessEqual(flips(rec), flips(rec0))
 
 
 if __name__ == "__main__":

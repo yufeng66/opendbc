@@ -46,13 +46,13 @@ def launch_weight(p: StockAccParams, v: float) -> float:
   return min(max((p.accel_launch_v + LAUNCH_FADE_V - v) / LAUNCH_FADE_V, 0.0), 1.0)
 
 
-def anticipation(p: StockAccParams, d: float, rel: float, v: float, al: float, ref_lead: float) -> float:
+def anticipation(p: StockAccParams, d: float, rel: float, v: float, ref_lead: float) -> float:
   """Item 3. Request that closes the gap to the reference distance of the lead's own speed with a constant deceleration:
-  need = c^2 / (2 s), c the closing speed (plus the lead's braking over ant_lead_accel_s), s = max(d - ref_lead, ant_dmin).
+  need = c^2 / (2 s), c the closing speed, s = max(d - ref_lead, ant_dmin).
   No request below ant_start, fading in up to twice that need. Returns inf when off or not closing. The caller takes min(law, this)."""
   if p.ant_k <= 0.0:
     return math.inf
-  c = -rel + max(-al, 0.0) * p.ant_lead_accel_s
+  c = -rel
   if c <= 0.0:
     return math.inf
   s = max(d - ref_lead, p.ant_dmin)
@@ -85,9 +85,6 @@ def ref_shift(p: StockAccParams, v_lead: float) -> float:
   return p.stop_ref_shift * (1.0 - max(v_lead, 0.0) / p.stop_shift_v)
 
 
-DEADBAND_CLEAR = 0.5  # m/s^2: the dead band needs the distance control at least this far above the speed control (or no target)
-
-
 REL_EASE_RAW = -0.3  # m/s^2: the law still asks for at least this much braking: the brake only eases
 REL_TIME_FREE = 1.0  # s: a release with no braking asked for any more (raw >= 0, or no target) ends within this time (a design bound)
 
@@ -103,19 +100,6 @@ def release_rate(p: StockAccParams, areq: float, raw: float, target: bool) -> fl
     return math.inf
   t = max(p.rel_time, REL_TIME_FREE) if target and raw < REL_EASE_RAW else REL_TIME_FREE
   return max(round(max(p.rel_jerk, -areq / t), 1), 0.1)  # never 0: the release always ends
-
-
-def dead_band(p: StockAccParams, raw: float, a_speed: float, a_dist: float, target: bool) -> float:
-  """Item 5, dead band of the speed control near the set speed, on the positive side only: a request of 0 to +deadband that the speed
-  control gave (raw == a_speed) becomes 0 when there is no target, or when the distance control is at least DEADBAND_CLEAR above the
-  speed control (a far lead that asks for nothing). Never with a target that the distance control follows or nearly follows, and a
-  negative request (a brake) is never touched: braking is exactly the law's. The car is then not asked to speed up by the last half
-  mile per hour below the set speed, and the request does not flip between +0.07 and -0.08 around it."""
-  if p.deadband <= 0.0 or raw != a_speed or not 0.0 < raw < p.deadband:
-    return raw
-  if target and a_dist < a_speed + DEADBAND_CLEAR:
-    return raw
-  return 0.0
 
 
 # ---- item 9: extra smoothness inside the tolerance band of a bar (law.py computes the edges; the rules are here) ----

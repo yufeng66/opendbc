@@ -1132,30 +1132,6 @@ class TestStockLikeAcc(unittest.TestCase):
     acc.update_inputs([(T0, [])])
     self.assertTrue(acc.faulted)
 
-  def test_radar_empty_check(self):
-    objs = {0: {"STATUS": 0x2D, "LONG_DIST_RAW": 600, "LAT_DIST_RAW": 2}}
-    for limit, expect in ((None, False), (0.5, True)):
-      with self.subTest(limit=limit):
-        acc = self.make(params=StockAccParams(radar_empty_fault_s=limit))
-        for k in range(15):  # 0.7 s, radar alive with no track, camera object ahead
-          acc.update_inputs([(T0 + k * 50 * MS, self.radar.cycle({}) + self.cam.frames(objs))])
-          acc.step(fake_cc(), fake_cs(), run_law=True)
-        self.assertEqual(acc.input_fault, expect)
-        self.assertFalse(acc.faulted)
-        if expect:  # an input fault: clears 2.0 s after the radar has a valid track again
-          for k in range(15, 70):
-            acc.update_inputs([(T0 + k * 50 * MS, self.radar.cycle({0: track(30.0)}) + self.cam.frames(objs))])
-            acc.step(fake_cc(enabled=False, long_active=False), fake_cs(), run_law=True)
-            self.assertEqual(acc.input_fault, k < 15 + 40, k)
-
-    # a valid radar track resets the timer
-    acc = self.make(params=StockAccParams(radar_empty_fault_s=0.5))
-    for k in range(30):
-      tracks = {0: track(30.0)} if k % 8 == 0 else {}
-      acc.update_inputs([(T0 + k * 50 * MS, self.radar.cycle(tracks) + self.cam.frames(objs))])
-      acc.step(fake_cc(), fake_cs(), run_law=True)
-    self.assertFalse(acc.acc_faulted)
-
   def test_start_failure_is_a_software_fault(self):
     import opendbc.sunnypilot.car.hyundai.stock_acc.controller as ctl
     orig = ctl.StockAccInputs

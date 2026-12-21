@@ -58,12 +58,6 @@ class StockAccParams:
   # moves off for, or longitudinal control inactive. Off: the reference law (the hold ends when the speed control asks to move).
   hold_without_target: bool = True
 
-  # "radar alive but empty": the radar sends complete cycles with zero valid tracks while the camera reports an object
-  # ahead, continuously for longer than radar_empty_fault_s while engaged -> input fault. None = check off.
-  radar_empty_fault_s: float | None = None
-  radar_empty_cam_max_lat_m: float = 1.5  # camera object counts as ahead within this lateral distance
-  radar_empty_cam_max_dist_m: float = 80.0  # and up to this distance
-
   # following distance (law.py gap_policy): per gap level of the driver (row 1-4) the weights over the car's own levels 1-4; the
   # reference distance is the weighted sum of the stock levels' reference distances at the speed (and level 3's profile). The
   # identity is the copy: every level is the stock level. Each row sums to 1.
@@ -91,9 +85,6 @@ class StockAccParams:
   # car camera object, slow or standing, in the lane); off = the copy's takes.
   fuse_keep_s: float = 1.5
   fuse_stand_confirm: bool = False
-  # bend_lead: a lead on a moving radar track that radard matched (radar = True, model probability 0.7 or more) is followed also where a bend
-  # puts it off the straight path (fusion.py BEND_LEAD_*); off = the straight window and the lateral limit of the copy. Off in TUNED too.
-  bend_lead: bool = False
 
   # --- tuning of the law (tuning.py); every field's DEFAULT_PARAMS value is off
   # item 2, gradual acceleration: accel_ju_scale multiplies the positive jerk limit while aReqValue >= 0; accel_snap (m/s^4) is the rate
@@ -131,14 +122,12 @@ class StockAccParams:
   accel_liftoff_n: int = 1
   # item 3, early gentle braking (anticipation): ant_k > 0 on. Request = -ant_k x the constant deceleration that closes the gap to the
   # reference distance of the lead's speed, from need ant_start up; deepest ant_floor; the distance left counts at least ant_dmin;
-  # ant_jerk: the lower jerk limit while this request is the lower one and above -1.2; ant_lead_accel_s: the lead's braking counts
-  # as extra closing speed over this time
+  # ant_jerk: the lower jerk limit while this request is the lower one and above -1.2
   ant_k: float = 0.0
   ant_start: float = 0.25
   ant_floor: float = -1.2
   ant_dmin: float = 8.0
   ant_jerk: float = 0.7
-  ant_lead_accel_s: float = 0.0
   ant_hold_s: float = 0.0
   # item 4, soft stop: stop_end_a > 0 on. While the car comes to a stop behind a standing target (target speed below stop_lead_v) below
   # stop_soft_v, the deepest braking falls linearly from stop_hi_a at stop_soft_v to stop_end_a at the StopReq speed (the release before the
@@ -161,11 +150,8 @@ class StockAccParams:
   # max(rel_jerk, depth / t) m/s^3, depth = the deepest request of this brake: the unit's own release limit (2.5-5 m/s^3 while the request
   # is still negative) is cut. t = rel_time s while a target is present and the law still asks for 0.3 m/s^2 of braking or more (the brake only
   # eases); t = 1 s otherwise (the lead is gone, or the law asks to accelerate): that release ends within 1 s. It only keeps the brake on longer.
-  # deadband > 0 on: near the set speed, a positive speed-control request below deadband m/s^2 (one 0.5 mph step is 0.07) becomes 0 when
-  # there is no target or the distance control asks for at least 0.5 m/s^2 more (never while a target is followed; a brake is never touched).
   rel_jerk: float = 0.0
   rel_time: float = 1.0
-  deadband: float = 0.0
   # item 6, the network's own command (CC.actuators.accel, openpilot's planner): net_mode 0 off (the copy), 2 plain minimum (controller 4;
   # the value 1 is retired). Mode 2: the planner's request is always one more upper bound on aReqRaw (before the law's ramp, so the hand-over
   # keeps the ramp's jerk limits): the literal minimum. It is a bound, never a floor, so the controller is never weaker than without it. This
@@ -241,7 +227,6 @@ TUNED_PARAMS = replace(
   fuse_far_take_m=200.0,
   fuse_keep_s=1.5,
   fuse_stand_confirm=True,
-  # bend_lead stays off (eighth review: no bend direction); a live tune {"bend_lead": true} tries it
   # item 2, gradual acceleration: lower positive jerk, an S-curve start, a cap on the request that falls with speed
   accel_ju_scale=0.75,
   accel_snap=0.6,
@@ -282,7 +267,6 @@ TUNED_PARAMS = replace(
   # item 5, smoothness
   rel_jerk=0.5,
   rel_time=2.0,
-  deadband=0.0,  # built but off: its felt benefit is nil and the car approaches a slower lead slightly slower with it (0.09 was tested)
   # item 6, the network's own command: the plain minimum with the planner's request, and the network's stop hold
   net_mode=2,
   net_stop_hold=True,
@@ -308,7 +292,7 @@ TUNED_PARAMS = replace(
 # The param HyundaiStockAccTune holds a JSON object, for example {"speed_profile": "B", "accel_max": 1.5}. At card start its keys
 # replace the fields of TUNED_PARAMS. A key that is not in TUNABLE, has the wrong type or lies outside its range is ignored (the
 # built-in value stays) with one error line that names the key. Nothing here can fault the car. The copy (controller 2) never reads it.
-# Not tunable: the radar and input fault timing (radar_stale_s, radar_fault_s, input_recover_s, radar_empty_*): they guard against a
+# Not tunable: the radar and input fault timing (radar_stale_s, radar_fault_s, input_recover_s): they guard against a
 # silent radar and change only with the code; accel_min and jerk_max (below).
 
 def _bool() -> Callable[[Any], bool]:
@@ -449,7 +433,6 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "fuse_far_sensors": _int(2, 3),
   "fuse_keep_s": _float(0.5, 3.0),
   "fuse_stand_confirm": _bool(),
-  "bend_lead": _bool(),
   # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and
   # leaves the law's ramp deeper than the output; braking changes come as their own features
   "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),
@@ -468,7 +451,6 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "ant_floor": _float(-1.5, -0.3),  # never below the law's own braking: the anticipation is only the minimum of the two
   "ant_dmin": _float(5.0, 20.0),
   "ant_jerk": _float(0.3, 1.0),
-  "ant_lead_accel_s": _float(0.0, 2.0),
   "ant_hold_s": _float(0.0, 0.5),  # the target history of the law is 0.5 s long: more would never be reached
   "stop_end_a": _float(0.0, 0.8),  # 0 = off
   "stop_hi_a": _float(1.4, 2.5),
@@ -481,7 +463,6 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "stop_shift_v": _float(1.5, 10.0),
   "rel_jerk": _any_of(_float(0.0, 0.0), _float(0.1, 3.0)),  # 0 = off, else 0.1 or more
   "rel_time": _float(1.0, 3.0),  # the easing of a brake that the law still asks for takes at least this long; never below 1 s
-  "deadband": _float(0.0, 0.15),  # 0 = off; 0.15 is about two 0.5 mph steps of the speed control (positive requests only)
   "comfort_max": _float(0.0, 1.26),
   # item 6: the network's own command (net_mode is not tunable: controller 4 always takes the plain minimum)
   "net_stop_hold": _bool(),
@@ -498,11 +479,6 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "brk_k": _bar4_tuple(0.0, 0.5),
   "brk_jl": _bar4_tuple(0.2, 1.0),
 }
-
-
-# keys that an older live tune can hold and that no longer exist or are no longer tunable (the brake-side gate of item 6 was removed on 12-21;
-# a device has {"net_mode": 2} stored): each is ignored with one info line, the other keys of the tune apply
-RETIRED_KEYS = ("net_mode", "net_on_a", "net_off_a", "net_lead_gate")
 
 
 # keys of the live tune that only the planner reads (controller 4's stop-point target and early braking, stock_acc_stop_target.py in the
@@ -567,9 +543,6 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
   valid = {f.name for f in fields(base)}
   changes = {}
   for key, value in tune.items():
-    if key in RETIRED_KEYS:
-      carlog.info({"event": "stock-like cruise tune key retired, ignored", "key": key})
-      continue
     if key in PLANNER_KEYS:
       try:
         PLANNER_KEYS[key](value)
