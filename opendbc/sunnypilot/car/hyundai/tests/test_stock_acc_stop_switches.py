@@ -108,30 +108,38 @@ class TestCurveDropKeys(unittest.TestCase):
 
 
 class TestCurveSpeedKeys(unittest.TestCase):
-  """the planner's curve speed rule: "curve_speed" (off by default), "curve_speed_lat", "curve_speed_cap", "curve_speed_jerk" (clamped by the planner)"""
+  """the planner's curve speed rule: "curve_speed" (off by default), "curve_speed_lat", "curve_speed_cap", "curve_speed_jerk",
+  "curve_speed_share", "curve_speed_tol" (clamped by the planner), "curve_speed_steer" (on by default)"""
 
   def test_defaults_are_off(self):
     for text in (None, "", b"", "{}", '{"net_mode": 2}', "not json", "[1, 2]", "null", "NaN", b"\xff\xfe", "{" * 5000):
-      self.assertEqual(curve_speed_from_tune(text), (False, 1.8, 2.0, 1.0, []), repr(text)[:40])
+      self.assertEqual(curve_speed_from_tune(text), (False, 1.8, 2.0, 1.0, 0.80, 0.10, True, []), repr(text)[:40])
 
   def test_values_clamps_and_wrong_types(self):
-    self.assertEqual(curve_speed_from_tune('{"curve_speed": true}'), (True, 1.8, 2.0, 1.0, []))
+    self.assertEqual(curve_speed_from_tune('{"curve_speed": true}'), (True, 1.8, 2.0, 1.0, 0.80, 0.10, True, []))
     self.assertEqual(curve_speed_from_tune(b'{"curve_speed": true, "curve_speed_lat": 2, "curve_speed_cap": 1.5, "curve_speed_jerk": 0.5}'),
-                     (True, 2.0, 1.5, 0.5, []))
-    on, lat, cap, jerk, problems = curve_speed_from_tune('{"curve_speed_lat": 9, "curve_speed_cap": 0.1, "curve_speed_jerk": %s}' % ("9" * 400))
+                     (True, 2.0, 1.5, 0.5, 0.80, 0.10, True, []))
+    on, lat, cap, jerk, *_, problems = curve_speed_from_tune('{"curve_speed_lat": 9, "curve_speed_cap": 0.1, "curve_speed_jerk": %s}' % ("9" * 400))
     self.assertEqual((on, lat, cap, jerk, len(problems)), (False, 2.4, 0.5, 1.5, 3))
-    on, lat, cap, jerk, problems = curve_speed_from_tune('{"curve_speed": 1, "curve_speed_lat": "2", "curve_speed_cap": true, "curve_speed_jerk": []}')
+    on, lat, cap, jerk, *_, problems = curve_speed_from_tune('{"curve_speed": 1, "curve_speed_lat": "2", "curve_speed_cap": true, "curve_speed_jerk": []}')
     self.assertEqual((on, lat, cap, jerk, len(problems)), (False, 1.8, 2.0, 1.0, 4))
+    for text, want in (('{"curve_speed_share": 0.9, "curve_speed_tol": 0, "curve_speed_steer": false}', (0.9, 0.0, False, 0)),
+                       ('{"curve_speed_share": 0.5, "curve_speed_tol": 0.3}', (0.60, 0.20, True, 2)),
+                       ('{"curve_speed_share": 1, "curve_speed_tol": -1}', (0.95, 0.0, True, 2)),
+                       ('{"curve_speed_share": "x", "curve_speed_tol": true, "curve_speed_steer": 0}', (0.80, 0.10, True, 3))):
+      *_, share, tol, steer, problems = curve_speed_from_tune(text)
+      self.assertEqual((share, tol, steer, len(problems)), want, text)
 
   def test_the_card_side(self):
-    for text in ('{"curve_speed": true}', '{"curve_speed": true, "curve_speed_lat": 2.0, "curve_speed_cap": 9, "curve_speed_jerk": 0.1}'):
+    for text in ('{"curve_speed": true}', '{"curve_speed": true, "curve_speed_lat": 2.0, "curve_speed_cap": 9, "curve_speed_jerk": 0.1}',
+                 '{"curve_speed_share": 0.1, "curve_speed_tol": 5, "curve_speed_steer": false}'):
       with mock.patch.object(P.carlog, 'error') as err:
         out = apply_live_tune(C4, text)
       err.assert_not_called()  # (out of range: the planner clamps and logs it)
       self.assertEqual(out, C4)  # the car controller's parameter set does not change
     with mock.patch.object(P.carlog, 'error') as err:
-      out = apply_live_tune(C4, '{"curve_speed": "yes", "curve_speed_lat": "x", "urgent": false}')
-    self.assertEqual(err.call_count, 2)
+      out = apply_live_tune(C4, '{"curve_speed": "yes", "curve_speed_lat": "x", "urgent": false, "curve_speed_steer": 1}')
+    self.assertEqual(err.call_count, 3)
     self.assertEqual(out, dataclasses.replace(C4, urgent=False))
 
 

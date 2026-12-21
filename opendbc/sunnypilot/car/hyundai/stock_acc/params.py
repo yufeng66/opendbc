@@ -497,6 +497,9 @@ PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "curve_speed_lat": _float(-math.inf, math.inf),
   "curve_speed_cap": _float(-math.inf, math.inf),
   "curve_speed_jerk": _float(-math.inf, math.inf),
+  "curve_speed_share": _float(-math.inf, math.inf),
+  "curve_speed_tol": _float(-math.inf, math.inf),
+  "curve_speed_steer": _bool(),  # false = the rule's one fixed limit curve_speed_lat, without the steering table and the allowance
 }
 
 # trigger 'curve drop' of the model gate: the defaults and the ranges that the planner clamps a tuned value to
@@ -548,32 +551,40 @@ def curve_drop_from_tune(text: str | bytes | None) -> tuple[bool, float, float, 
 
 
 # the curve speed rule: key -> (default, range the planner clamps a tuned value to). lat: the lateral acceleration allowed in a curve (m/s^2),
-# cap: the strongest braking the rule asks (m/s^2), jerk: the most its request changes (m/s^3)
+# cap: the strongest braking the rule asks (m/s^2), jerk: the most its request changes (m/s^3), share: the part of the car's steering (the learned
+# lateral acceleration factor at the speed) that a curve ahead may need, tol: the part more that the road right ahead (up to 0.5 s) may need
 # (the jerk stops at 1.5: the car controller lets a braking request fall at 1.0 m/s^3 down to 1.5 m/s^2 and at 1.4 to 1.9 below that, so a faster
 # planner request would only run ahead of the car)
-CURVE_SPEED_RANGES = {"curve_speed_lat": (1.8, (1.4, 2.4)), "curve_speed_cap": (2.0, (0.5, 2.5)), "curve_speed_jerk": (1.0, (0.5, 1.5))}
+CURVE_SPEED_RANGES = {"curve_speed_lat": (1.8, (1.4, 2.4)), "curve_speed_cap": (2.0, (0.5, 2.5)), "curve_speed_jerk": (1.0, (0.5, 1.5)),
+                      "curve_speed_share": (0.80, (0.60, 0.95)), "curve_speed_tol": (0.10, (0.0, 0.20))}
 
 
-def curve_speed_from_tune(text: str | bytes | None) -> tuple[bool, float, float, float, list[str]]:
-  """(on, lat, cap, jerk, problems) of the curve speed rule for this live-tune text: OFF unless the tune says {"curve_speed": true}; the numbers
+def curve_speed_from_tune(text: str | bytes | None) -> tuple[bool, float, float, float, float, float, bool, list[str]]:
+  """(on, lat, cap, jerk, share, tol, steer, problems) of the curve speed rule for this live-tune text: OFF unless the tune says
+  {"curve_speed": true}; steer (the limit by the steering table) is on unless the tune says {"curve_speed_steer": false}; the numbers
   as for curve_drop_from_tune (a number outside its range is clamped, a wrong type gives the default; problems names each). Never raises."""
-  on, problems = False, []
+  on, steer, problems = False, True, []
   out = {key: default for key, (default, _) in CURVE_SPEED_RANGES.items()}
   try:
     if isinstance(text, bytes):
       text = text.decode("utf-8", errors="replace")
     if text is None or not text.strip():
-      return on, *out.values(), problems
+      return on, *out.values(), steer, problems
     tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
   except Exception:  # an invalid tune: the defaults (the card's own check writes the error line for the whole text)
-    return on, *out.values(), problems
+    return on, *out.values(), steer, problems
   if not isinstance(tune, dict):
-    return on, *out.values(), problems
+    return on, *out.values(), steer, problems
   if "curve_speed" in tune:
     if isinstance(tune["curve_speed"], bool):
       on = tune["curve_speed"]
     else:
       problems.append("curve_speed: not true or false, default false")
+  if "curve_speed_steer" in tune:
+    if isinstance(tune["curve_speed_steer"], bool):
+      steer = tune["curve_speed_steer"]
+    else:
+      problems.append("curve_speed_steer: not true or false, default true")
   for key, (_, (lo, hi)) in CURVE_SPEED_RANGES.items():
     if key not in tune:
       continue
@@ -585,7 +596,7 @@ def curve_speed_from_tune(text: str | bytes | None) -> tuple[bool, float, float,
       problems.append(f"{key}: outside [{lo}, {hi}], clamped to {out[key]}")
     else:
       out[key] = float(v)
-  return on, out["curve_speed_lat"], out["curve_speed_cap"], out["curve_speed_jerk"], problems
+  return on, *out.values(), steer, problems
 
 
 def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:
