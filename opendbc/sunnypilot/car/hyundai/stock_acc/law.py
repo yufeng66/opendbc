@@ -450,8 +450,6 @@ class StockAccel:
     raw, raw_np = _max(raw, raw_np, floor, False)
     raw, raw_np = _min(raw, raw_np, _interp(v, f['amax_v'], f['amax']), False)
     self.ant_active = False
-    if tn is None and net_max < raw_max:
-      raw_max = net_max  # (the copy has no floor to keep: only the tuned controller runs item 6)
     soft_stop = False  # item 4's floor is in force: the car comes to a stop behind a standing target
     a_ant = math.inf
     if tn is not None:
