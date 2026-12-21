@@ -68,6 +68,7 @@ LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends
 # m/s^3: the highest JerkLowerLimit the field carries during a lift-off (openpilot's own long sends 5.0 on every frame; the car's cruise unit
 # sends up to 4.3 in a hard brake and 5.0 at rest; 10.0 only in its first start-up frames)
 LIFT_JL_REPORT_MAX = 5.0  # (the tuned controllers have StockAccParams.jerk_lower_max = 4.0 instead: then both the report and the fall are capped at that)
+NEED_HOLD_N = round(TN.BRK_NEED_HOLD_S / DT)  # steps
 LAG_EPS = 0.005                 # m/s^2: item 10's lag (the sent request above or below the one it follows) smaller than this is none
 LIFT_HYST = 0.1                 # m/s^2: a running lift-off holds while the need is below accel_liftoff_need - this (no flip-flop at the threshold)
 MPH = 0.44704
@@ -793,6 +794,7 @@ class StockLikeLaw(AccLaw):
       self.twin = build(twin_params)
       self.twin_shadow = build(twin_params) if params.net_mode else None
     self.y_prev: float | None = None  # the request sent at the last step (None: not engaged, or a stop hold)
+    self.need_hold = 0                # steps left of the hold of a need (TN.BRK_NEED_HOLD_S after its last true step)
     self.b_prev = self.u_prev = 0.0   # the last step's request of the pair with item 10 and of the twin
     self.last: dict | None = None  # the model's latest output (with a_speed, a_dist, al), None while the main switch is off
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
@@ -809,6 +811,7 @@ class StockLikeLaw(AccLaw):
         if x is not None and x.engaged_prev:
           x.reset()
       self.y_prev = None
+      self.need_hold = 0
       self.last = None
       return MAIN_OFF_OUTPUT
     gap = cruise.gap
@@ -862,10 +865,19 @@ class StockLikeLaw(AccLaw):
     sent request is above its target (the lag) for a while after item 10 ends: it falls toward the target, at most BRK_CATCH_JL (4.0, the cap of every
     lower jerk limit) on a need, at most the table's lower jerk limit (the twin's) otherwise, and the JerkLowerLimit sent says so; a request that is below
     its target (a need ended and the pair's request is lighter) rises toward it at the upper jerk limit. With no lag the sent request is the pair's (item
-    10 on) or the twin's (off), as it is: bit for bit. A stop hold, gas and no engagement clear it."""
+    10 on) or the twin's (off), as it is: bit for bit. A need holds for TN.BRK_NEED_HOLD_S after its last true step (item 10 stays off meanwhile: a sign
+    that flickers around its threshold does not release the request and catch it up again). The JerkUpperLimit sent always covers a rise (the larger of
+    the two limits, as the rise is allowed). A stop hold, gas and no engagement clear it and the hold."""
     m, sh = self.model, self.shadow
     soft = m.brk_soft
     need = m.brk_need or (sh is not None and sh.brk_need)
+    # the need holds for BRK_NEED_HOLD_S after its last true step: B stays off meanwhile (a sign that flickers around its threshold would otherwise
+    # end the need and start it again, with a catch-up step each time)
+    if need:
+      self.need_hold = NEED_HOLD_N
+    elif self.need_hold > 0:
+      self.need_hold -= 1
+      need = True
     b, u = o['aReqValue'], ou['aReqValue']
     b0, u0 = self.b_prev, self.u_prev
     self.b_prev, self.u_prev = b, u
@@ -874,6 +886,7 @@ class StockLikeLaw(AccLaw):
       base = ou if u <= b else o  # (the lower request of the two, with its own target and jerk fields)
     if o['stopreq'] or ou['stopreq'] or ego.gas_pressed or not cruise.enabled:
       self.y_prev = None
+      self.need_hold = 0
       return base
     if need:
       x, x0 = min(b, u), min(b0, u0)
@@ -884,16 +897,18 @@ class StockLikeLaw(AccLaw):
     y0 = self.y_prev
     lag = 0.0 if y0 is None else y0 - x0
     rate = 0.0
+    rose = False
     if lag > LAG_EPS:  # sent above the target: it falls toward it
       rate = max(TN.BRK_CATCH_JL if need else 0.0, o['JerkLowerLimit'], ou['JerkLowerLimit'])
       yv = max(x, y0 - rate * DT)
     elif lag < -LAG_EPS:  # sent below the target: it rises toward it at the upper jerk limit
       yv = min(x, y0 + max(o['JerkUpperLimit'], ou['JerkUpperLimit']) * DT)
+      rose = True
     else:
       yv = x
     self.y_prev = yv  # (not rounded: a rise of less than 0.005 a frame would never move a rounded value)
     y = round(yv, 2)
-    if y == base['aReqValue'] and rate == 0.0:
+    if y == base['aReqValue'] and rate == 0.0 and not rose:  # (a rise or a fall is told: the JerkUpperLimit / JerkLowerLimit sent cover it)
       return base
     out = dict(base)
     out.update(aReqValue=y, JerkLowerLimit=max(o['JerkLowerLimit'], ou['JerkLowerLimit'], rate), JerkUpperLimit=max(o['JerkUpperLimit'], ou['JerkUpperLimit']))
@@ -922,6 +937,7 @@ class StockLikeLaw(AccLaw):
     # the ramp only: the model's filters and the gap-change memory stay (the reference zeroes the ramp itself on gas and when
     # not engaged; this covers the frames where openpilot is engaged but its longitudinal control is not active)
     self.y_prev = None
+    self.need_hold = 0
     for m in (self.model, self.twin):
       if m is None:
         continue

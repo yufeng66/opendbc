@@ -628,10 +628,10 @@ def need_scene(params, kind, n=60):
       r.run(n, D, REL)
   elif kind == 'closing':
     r.run(n, D, -9.0)
-  elif kind == 'lead braking':  # a lead that brakes at 3 m/s^2: the closing speed grows by 0.06 a frame
+  elif kind in ('lead braking', 'hard lead'):  # a lead that brakes at 3 (or 2.5) m/s^2: the closing speed grows by 0.06 (0.05) a frame
     rel, d = REL, D
     for _ in range(n):
-      rel -= 3.0 * DT
+      rel -= (3.0 if kind == 'lead braking' else 2.5) * DT
       d += rel * DT
       r.run(1, d, rel)
   elif kind == 'bar':
@@ -670,6 +670,17 @@ class TestARealNeedEndsTheItem(unittest.TestCase):
     lag = col(on, 1, n0) - col(off, 1, n0)
     self.assertLessEqual(lag.max(), 0.3)
     self.assertLessEqual(np.abs(lag[40:]).max(), 0.011)
+
+  def test_a_hard_braking_lead_ends_the_item_when_the_fall_limit_cannot_act_anymore(self):
+    """review MEDIUM 1: a lead that brakes at 2.5 m/s^2 closes the softening's gate (below -2.0) long before the fall limit's (-3.0), but the fall limit
+    cannot act once the law's own request is deeper than 0.6: that is the end of the item, and of the lag (24 steps here; 74 without it)"""
+    on, off, n0 = self.pair('hard lead', 120)
+    lag = col(on, 1, n0) - col(off, 1, n0)
+    self.assertLessEqual(lag.max(), 0.3)
+    self.assertGreater(lag.max(), 0.2)                      # (the teeth: there was a lag)
+    k = np.flatnonzero(lag > 0.011)
+    self.assertLessEqual(int(k[-1]), 40)
+    self.assertTrue(on.law.model.brk_need)
 
   def test_the_catch_up_is_never_faster_than_the_urgent_rate_nor_than_the_jerk_limit_sent(self):
     for kind in self.IMMEDIATE + ('lead braking', 'bar', 'gap', 'speed'):
@@ -782,6 +793,20 @@ class TestARealNeedEndsTheItem(unittest.TestCase):
     self.assertTrue(TN.brake_need(only_jl, 4, 80.0, 0.0, -3.0, 0.0, 60.0, -0.4, math.inf))
     self.assertFalse(TN.brake_need(C4, 3, 80.0, 0.0, -9.0, 0.0, 60.0, -0.4, math.inf))  # nothing is on at bar 3: nothing to end
 
+  def test_the_fall_limit_that_cannot_act_does_not_hold_the_need_back(self):
+    """review MEDIUM 1: the fall limit acts only below 0.6 of braking (BRK_JL_HI): from there on its gate (the lead's acceleration -3.0) is not waited for"""
+    self.assertEqual(TN.BRK_JL_HI, 0.6)
+    args = lambda al, raw_law: (80.0, 0.0, al, 0.0, 60.0, raw_law, math.inf)  # noqa: E731
+    self.assertTrue(TN.brake_need(C4, 4, 80.0, 0.0, -2.5, 0.0, 60.0, -0.6, math.inf))   # the softening gate (-2.0) is closed, the request is at 0.6: need
+    self.assertTrue(TN.brake_need(C4, 4, *args(-2.5, -0.9)))
+    self.assertFalse(TN.brake_need(C4, 4, *args(-2.5, -0.59)))                              # still lighter than 0.6: the fall limit can act
+    self.assertFalse(TN.brake_need(C4, 4, *args(-1.5, -0.9)))                               # the softening's gate is open: the softening still acts
+    only_jl = dataclasses.replace(C4, brk_k=())
+    self.assertTrue(TN.brake_need(only_jl, 4, *args(0.0, -0.6)))
+    self.assertFalse(TN.brake_need(only_jl, 4, *args(0.0, -0.59)))
+    only_k = dataclasses.replace(C4, brk_jl=())
+    self.assertFalse(TN.brake_need(only_k, 4, *args(-1.5, -0.9)))                           # (the softening alone does not care for the fall limit)
+
 
 def Rig_off_scene():
   r = Rig(OFF)
@@ -849,14 +874,65 @@ class TestFollow(unittest.TestCase):
         out = self.follow(law, self.out(-0.3), self.out(-0.5))
       self.assertEqual(out['aReqValue'], expect)
 
-  def test_the_sent_request_rises_to_a_lighter_target_at_the_upper_jerk_limit(self):
-    law = self.law(soft=True, need=True)
-    self.follow(law, self.out(-0.3), self.out(-0.5))   # a need: -0.5 (the twin's) is sent
-    law.model.brk_need = False                         # the need ends: the pair's -0.3 is the target again, reached at the upper jerk limit
+  def need_ended(self, law):
+    """a law that has sent the twin's -0.5 on a need (the pair's request is -0.3): the need ends"""
+    law.model.brk_need = True
+    self.follow(law, self.out(-0.3), self.out(-0.5))
+    law.model.brk_need = False
+
+  def test_a_need_holds_for_0_3_s_and_then_the_request_rises_at_the_upper_jerk_limit(self):
+    law = self.law(soft=True)
+    self.need_ended(law)
+    self.assertEqual(TN.BRK_NEED_HOLD_S, 0.3)
+    for i in range(15):   # 0.3 s: B stays off
+      out = self.follow(law, self.out(-0.3, ju=0.5), self.out(-0.5, ju=0.3))
+      self.assertEqual(out['aReqValue'], -0.5, i)
     out = self.follow(law, self.out(-0.3, ju=0.5), self.out(-0.5, ju=0.3))
-    self.assertEqual(out['aReqValue'], -0.49)   # 0.5 m/s^3 * 0.02 s
+    self.assertEqual(out['aReqValue'], -0.49)   # 0.5 m/s^3 * 0.02 s: the need is over, the request rises toward the pair's
+    self.assertEqual(out['JerkUpperLimit'], 0.5)
     out = self.follow(law, self.out(-0.3, ju=0.5), self.out(-0.5, ju=0.3))
     self.assertEqual(out['aReqValue'], -0.48)
+
+  def test_a_need_that_flickers_does_not_release(self):
+    """the need is true every 5th step only: the request stays the twin's; without the hold it would rise 4 steps out of 5 and be caught up again"""
+    law = self.law(soft=True)
+    sent = []
+    for i in range(100):
+      law.model.brk_need = i % 5 == 0
+      sent.append(self.follow(law, self.out(-0.3, ju=0.5), self.out(-0.5, ju=0.3))['aReqValue'])
+    self.assertEqual(set(sent), {-0.5})
+
+  def test_the_hold_is_cleared_with_the_state(self):
+    for how in ('gas', 'cruise', 'stop', 'reset', 'main'):
+      law = self.law(soft=True)
+      self.need_ended(law)
+      self.assertGreater(law.need_hold, 0)
+      kw = {}
+      o = self.out(-0.3)
+      if how == 'gas':
+        kw['ego'] = Ego(v_ego=V, v_wheels_rear=V, gas_pressed=True)
+      elif how == 'cruise':
+        kw['cruise'] = Cruise(enabled=False, main_on=True)
+      elif how == 'stop':
+        o['stopreq'] = 1
+      if how == 'reset':
+        law.reset()
+      elif how == 'main':
+        law.update(0.0, NO_TARGET, Ego(v_ego=V, v_wheels_rear=V), Cruise(enabled=False, main_on=False))
+      else:
+        self.follow(law, o, self.out(-0.5), **kw)
+      self.assertEqual(law.need_hold, 0, how)
+
+  def test_the_told_upper_jerk_limit_covers_the_rise(self):
+    """review LOW 2: the rise is allowed the larger of the two upper limits, so that is what is told, also when the request reaches the pair's"""
+    law = self.law(soft=True)
+    self.need_ended(law)
+    for _ in range(15):
+      self.follow(law, self.out(-0.3, ju=0.5), self.out(-0.5, ju=0.3))
+    # the twin's limit is the larger one: the rise is 4.0 * 0.02 = 0.08 a step, and the pair's request is reached in this step
+    out = self.follow(law, self.out(-0.45, ju=0.3), self.out(-0.5, ju=4.0))
+    self.assertEqual(out['aReqValue'], -0.45)
+    self.assertEqual(out['JerkUpperLimit'], 4.0)
 
   def test_a_stop_hold_gas_or_no_engagement_clears_it_and_the_off_state_does_too(self):
     for kw in ({'ego': Ego(v_ego=V, v_wheels_rear=V, gas_pressed=True)}, {'cruise': Cruise(enabled=False, main_on=True)}):
@@ -878,6 +954,29 @@ class TestFollow(unittest.TestCase):
     self.assertIsNotNone(r.law.y_prev)
     r.law.update(0.0, NO_TARGET, Ego(v_ego=V, v_wheels_rear=V), Cruise(enabled=False, main_on=False))
     self.assertIsNone(r.law.y_prev)
+
+
+class TestTheTwinFollowsTheLawsLifeCycle(unittest.TestCase):
+  def test_the_main_switch_off_resets_all_four_models(self):
+    """review LOW 4: the twin and its shadow are reset with the main model and its shadow (the twin's ramp would carry over to the next start)"""
+    r = Rig(C4)
+    r.run(int(6.0 / DT), TestInTheLaw.D, TestInTheLaw.REL)
+    law = r.law
+    models = (law.model, law.shadow, law.twin, law.twin_shadow)
+    self.assertTrue(all(m is not None and m.areq != 0.0 and m.engaged_prev for m in models))
+    law.update(0.0, NO_TARGET, Ego(v_ego=V, v_wheels_rear=V), Cruise(enabled=False, main_on=False))
+    for m in models:
+      self.assertEqual((m.areq, m.brk_w, m.brkjl_w, m.band_w), (0.0, 0.0, 0.0, 0.0))
+
+  def test_the_stand_in_gap_level_is_no_gap_change_for_all_four_models(self):
+    law = StockLikeLaw(C4)
+    cr = Cruise(enabled=True, long_active=True, set_speed=75.0 * M, gap=0, main_on=True, set_speed_mph=75.0)
+    law.update(1000.0, Target(True, TargetSource.RADAR, 1, TestInTheLaw.D, TestInTheLaw.REL), Ego(v_ego=V, v_wheels_rear=V, v_cluster_mph=V / M), cr)
+    models = (law.model, law.shadow, law.twin, law.twin_shadow)
+    self.assertTrue(all(m is not None for m in models))
+    self.assertEqual([m.prev_gap for m in models], [0, 0, 0, 0])
+    self.assertEqual(law.last_gap, 0)
+    self.assertNotEqual(StockLikeLaw.DEFAULT_GAP, 0)
 
 
 class TestOnlyWithTheItemActing(unittest.TestCase):

@@ -145,6 +145,7 @@ BRK_JL_AL_ON, BRK_JL_AL_OFF = -1.5, -3.0   # the same for the weight of the fall
 BRK_ENTER_S = 2.0                          # s: the weights rise over this time and fall at once
 BRK_WIRE_JL = 0.5                          # m/s^3: the lowest JerkLowerLimit sent while the fall-rate limit acts (the fall itself stays slower)
 BRK_CATCH_JL = 4.0                         # m/s^3: how fast the sent request closes its lag behind the request without item 10 when a real need ends it
+BRK_NEED_HOLD_S = 0.3                      # s: a need holds this long after its last true step (a flicker of the signs does not release and catch up again)
 
 
 def band_value(t: tuple[float, ...], bar: int) -> float:
@@ -257,7 +258,10 @@ def brake_need(p: StockAccParams, bar: int, d: float, rel: float, al: float, urg
   bound = other < 0.0 and raw_law - other >= BAND_OTHER_HI
   soft = band_value(p.brk_k, bar) > 0.0
   fall = band_value(p.brk_jl, bar) > 0.0
-  return (soft or fall) and (not soft or closing or bound or al <= BRK_AL_OFF) and (not fall or closing or bound or al <= BRK_JL_AL_OFF)
+  # the fall-rate limit acts only while the law's own request is lighter than BRK_JL_HI of braking (law.py): from there on it cannot act, whatever the
+  # lead's acceleration says, and does not hold the need back (a lead that brakes hard has closed the softening's gate long before -3.0)
+  fall_cannot_act = -raw_law >= BRK_JL_HI
+  return (soft or fall) and (not soft or closing or bound or al <= BRK_AL_OFF) and (not fall or fall_cannot_act or closing or bound or al <= BRK_JL_AL_OFF)
 
 
 def brake_soften(p: StockAccParams, bar: int, w: float, raw: float) -> float:
