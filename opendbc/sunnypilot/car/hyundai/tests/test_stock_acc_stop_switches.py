@@ -1,14 +1,15 @@
 """
-The two planner-only keys of the live tune HyundaiStockAccTune: "stop_target" and "early_brake" (controller 4's stop-point target and gentle early
-braking, in the superproject's planner). The planner reads them with planner_switches_from_tune at its start. The card side must accept them
-without an error line (and without a change of its own parameters); a wrong type is an error line.
+The planner-only keys of the live tune HyundaiStockAccTune: "stop_target" and "early_brake" (controller 4's stop-point target and gentle early
+braking, in the superproject's planner), and the model gate's "curve_drop", "curve_drop_frac" and "curve_drop_lat". The planner reads them at
+its start (planner_switches_from_tune, curve_drop_from_tune). The card side must accept them without an error line (and without a change of its
+own parameters); a wrong type is an error line.
 """
 import dataclasses
 import unittest
 from unittest import mock
 
 from opendbc.sunnypilot.car.hyundai.stock_acc import params as P
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNED_PARAMS, apply_live_tune, planner_switches_from_tune, urgent_from_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNED_PARAMS, apply_live_tune, curve_drop_from_tune, planner_switches_from_tune, urgent_from_tune
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
 
@@ -52,6 +53,44 @@ class TestPlannerSwitches(unittest.TestCase):
     with mock.patch.object(P.carlog, 'error') as err:  # an unknown key is still an error line
       apply_live_tune(C4, '{"stop_targt": false}')
     self.assertEqual(err.call_count, 1)
+
+
+class TestCurveDropKeys(unittest.TestCase):
+  """the model gate's 'curve drop' keys (planner only): "curve_drop" (switch), "curve_drop_frac", "curve_drop_lat" (clamped by the planner)"""
+
+  def test_defaults(self):
+    for text in (None, "", b"", "{}", '{"net_mode": 2}', "not json", "[1, 2]", "null", "NaN", b"\xff\xfe", "{" * 5000):
+      self.assertEqual(curve_drop_from_tune(text), (True, 0.08, 2.2, []), repr(text)[:40])
+
+  def test_values(self):
+    self.assertEqual(curve_drop_from_tune('{"curve_drop": false}'), (False, 0.08, 2.2, []))
+    self.assertEqual(curve_drop_from_tune(b'{"curve_drop_frac": 0.1, "curve_drop_lat": 2}'), (True, 0.1, 2.0, []))
+    self.assertEqual(curve_drop_from_tune('{"curve_drop_frac": 0.03, "curve_drop_lat": 2.8}')[:3], (True, 0.03, 2.8))
+
+  def test_out_of_range_is_clamped_with_a_note(self):
+    on, frac, lat, problems = curve_drop_from_tune('{"curve_drop_frac": 0.5, "curve_drop_lat": 0.5}')
+    self.assertEqual((on, frac, lat), (True, 0.35, 1.2))
+    self.assertEqual(len(problems), 2)
+    on, frac, lat, problems = curve_drop_from_tune('{"curve_drop_frac": %s}' % ("9" * 400))  # a huge whole number
+    self.assertEqual((frac, len(problems)), (0.35, 1))
+    self.assertEqual(curve_drop_from_tune('{"curve_drop_frac": %s}' % ("9" * 5000)), (True, 0.08, 2.2, []))  # too long for json: invalid text
+
+  def test_a_wrong_type_is_the_default_with_a_note(self):
+    on, frac, lat, problems = curve_drop_from_tune('{"curve_drop": 0, "curve_drop_frac": "0.1", "curve_drop_lat": true}')
+    self.assertEqual((on, frac, lat), (True, 0.08, 2.2))
+    self.assertEqual(len(problems), 3)
+    self.assertEqual(curve_drop_from_tune('{"curve_drop_lat": NaN}')[:3], (True, 0.08, 2.2))  # NaN: the whole text is invalid JSON here
+
+  def test_the_card_side_accepts_the_keys_without_an_error_line(self):
+    for text in ('{"curve_drop": false}', '{"curve_drop_frac": 0.1, "curve_drop_lat": 2.0}', '{"curve_drop_frac": 0.9, "curve_drop_lat": 9}'):
+      with mock.patch.object(P.carlog, 'error') as err:
+        out = apply_live_tune(C4, text)
+      err.assert_not_called()  # (out of range: the planner clamps and logs it)
+      self.assertEqual(out, C4)
+    with mock.patch.object(P.carlog, 'error') as err:  # a wrong type is one line per key and changes nothing
+      out = apply_live_tune(C4, '{"curve_drop": 1, "curve_drop_frac": "x", "curve_drop_lat": %s, "urgent": false}' % ("9" * 400))
+    self.assertEqual(err.call_count, 3)
+    self.assertEqual(out, dataclasses.replace(C4, urgent=False))  # the other keys still work beside them
 
 
 if __name__ == "__main__":

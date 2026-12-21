@@ -486,7 +486,53 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
 PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "stop_target": _bool(),
   "early_brake": _bool(),
+  # controller 4's model gate, trigger 'curve drop' (stock_acc_model_gate.py in the superproject). Here only the type: the planner clamps a
+  # number outside its range (CURVE_DROP_*_RANGE) and writes the one log line for it
+  "curve_drop": _bool(),
+  "curve_drop_frac": _float(-math.inf, math.inf),
+  "curve_drop_lat": _float(-math.inf, math.inf),
 }
+
+# trigger 'curve drop' of the model gate: the defaults and the ranges that the planner clamps a tuned value to
+CURVE_DROP_FRAC = 0.08  # the planned drop below the car's speed must exceed this fraction of the speed (and at least 1.0 m/s) ...
+CURVE_DROP_LAT = 2.2    # m/s^2, ... while the model's path ahead predicts at least this lateral acceleration
+CURVE_DROP_FRAC_RANGE = (0.03, 0.35)
+CURVE_DROP_LAT_RANGE = (1.2, 2.8)
+
+
+def curve_drop_from_tune(text: str | bytes | None) -> tuple[bool, float, float, list[str]]:
+  """(on, frac, lat, problems) of the model gate's 'curve drop' trigger for this live-tune text: on with the defaults unless the tune says
+  otherwise. A number outside its range is clamped to it; a value of the wrong type, or a tune that is not a JSON object, gives the default.
+  problems names each key that was clamped or not readable (the planner logs them in one line). Never raises."""
+  on, frac, lat, problems = True, CURVE_DROP_FRAC, CURVE_DROP_LAT, []
+  try:
+    if isinstance(text, bytes):
+      text = text.decode("utf-8", errors="replace")
+    if text is None or not text.strip():
+      return on, frac, lat, problems
+    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+  except Exception:  # an invalid tune: the defaults (the card's own check writes the error line for the whole text)
+    return on, frac, lat, problems
+  if not isinstance(tune, dict):
+    return on, frac, lat, problems
+  if "curve_drop" in tune:
+    if isinstance(tune["curve_drop"], bool):
+      on = tune["curve_drop"]
+    else:
+      problems.append("curve_drop: not true or false, default true")
+  out = {"curve_drop_frac": frac, "curve_drop_lat": lat}
+  for key, (lo, hi) in (("curve_drop_frac", CURVE_DROP_FRAC_RANGE), ("curve_drop_lat", CURVE_DROP_LAT_RANGE)):
+    if key not in tune:
+      continue
+    v = tune[key]
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
+      problems.append(f"{key}: not a finite number, default {out[key]}")
+    elif not lo <= v <= hi:
+      out[key] = float(min(max(v, lo), hi))  # (a huge whole number compares without conversion)
+      problems.append(f"{key}: outside [{lo}, {hi}], clamped to {out[key]}")
+    else:
+      out[key] = float(v)
+  return on, out["curve_drop_frac"], out["curve_drop_lat"], problems
 
 
 def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:
@@ -546,8 +592,8 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
     if key in PLANNER_KEYS:
       try:
         PLANNER_KEYS[key](value)
-      except ValueError as e:
-        carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e)})
+      except Exception as e:  # a huge int raises OverflowError in math.isfinite (curve_drop_frac / curve_drop_lat)
+        carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e) if isinstance(e, ValueError) else type(e).__name__})
       continue
     check = TUNABLE.get(key)
     if check is None or key not in valid:
