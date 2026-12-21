@@ -2213,19 +2213,28 @@ class TestRadarDecoder(unittest.TestCase):
     self.assertGreater(n_carried, 0)
     self.assertLess(n_cycles, 60)
 
-  def test_frames_of_other_lengths(self):
+  def test_frames_of_other_lengths_are_skipped(self):
+    # the radar sends 32-byte frames only: a frame of another length (with a good checksum for its length or not) counts as a frame that
+    # did not arrive. The reference gets the same stream without those frames
     rng = np.random.default_rng(6)
-    steps = []
+    ref, new = ReferenceRadarTrackParser(self.CP), RadarTrackParser(self.CP)
+    n_odd = 0
     for k, (t, frames) in enumerate(self.cycles_stream(rng, 50)):
-      frames = list(frames)
+      odd, lost = list(frames), set()
       if k % 2 == 1:
         for i in rng.choice(16, 3, replace=False):
-          a, d, b = frames[int(i)]
+          a, d, b = odd[int(i)]
           n = int(rng.choice((8, 12, 16, 20, 24, 31, 33, 48, 64, 65, 70)))
           raw = (d + rng.integers(0, 256, 40, dtype=np.uint8).tobytes())[:n]
-          frames[int(i)] = (a, raw if rng.integers(0, 2) == 0 else fix_crc(a, raw), b)  # a good checksum for that length or not
-      steps.append([(t, frames)])
-    self.run_both(steps)
+          odd[int(i)] = (a, raw if rng.integers(0, 2) == 0 else fix_crc(a, raw), b)
+          lost.add(int(i))
+      ref.update([(t, [f for i, f in enumerate(frames) if i not in lost])])
+      new.update([(t, odd)])
+      n_odd += len(lost)
+      self.assertEqual((ref.frame, ref.cycles, list(ref.cycle_times)), (new.frame, new.cycles, list(new.cycle_times)), k)
+      self.assertEqual(ref.oldest_frame(), new.oldest_frame(), k)
+    self.assertEqual(n_odd, 75)
+    self.assertGreater(new.cycles, 20)
 
   def test_random_mix(self):
     # the faults above in one stream, packet splits and backlogs at random; also frames on another bus and other addresses

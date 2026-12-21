@@ -9,8 +9,7 @@ uses and nothing else, and it does it with the same results:
   - an accepted frame keeps its CAN time stamp and its bytes; the signals are cut out of the bytes later (RadarTrackParser, once
     per complete cycle, and only for the slots that hold a track), not for every frame that arrives.
 The CRC runs in C (binascii.crc_hqx; the CRC-16 of the radar frames is CRC-16/XMODEM, which is crc_hqx with start value 0).
-A frame whose length is not 32 bytes (the radar does not send one) takes the generic path: Signal.get_raw_value on the DBC's
-signals and hkg_can_fd_checksum, as the CANParser did.
+A frame whose length is not 32 bytes (the radar does not send one) is skipped.
 The tests (tests/test_stock_like_acc.py, TestRadarDecoder) hold the decoder equal to the CANParser path on frames with a bad
 checksum, a bad counter, a lost frame, a lost cycle and a backlog.
 """
@@ -18,10 +17,8 @@ from binascii import crc_hqx
 
 from opendbc.can.dbc import DBC
 from opendbc.car.carlog import carlog
-from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
 
 MAX_BAD_COUNTER = 5  # opendbc/can/parser.py
-MAX_FRAME_LEN = 64  # a longer frame is skipped by the CANParser
 FRAME_LEN = 32  # RADAR_210_21F.message_size
 SLOT_BYTES = 16  # the second slot of a frame starts 16 bytes (128 bits) after the first
 CRC_XOR_32 = 0x9F5B  # hkg_can_fd_checksum: end value for a 32-byte frame
@@ -55,8 +52,7 @@ class RadarFrameDecoder:
     self.count = count
     self.end_addr = start_addr + count - 1
     dbc = DBC(dbc_name)
-    self._sigs = []  # per address: the DBC's signals, for the generic path
-    for addr in range(start_addr, start_addr + count):
+    for addr in range(start_addr, start_addr + count):  # the byte positions below are fixed: they must equal the DBC's
       sigs = dbc.addr_to_msg[addr].sigs
       for prefix, shift in (("", 0), ("1_", 0), ("2_", 128)):
         for name, (start, size, little, signed, factor, offset) in (FRAME_LAYOUT if prefix == "" else SLOT_LAYOUT).items():
@@ -64,11 +60,10 @@ class RadarFrameDecoder:
           if (sig.start_bit, sig.size, sig.is_little_endian, sig.is_signed, sig.factor, sig.offset) != \
              (start + shift, size, little, signed, factor, offset):
             raise RuntimeError(f"radar DBC layout changed: {hex(addr)} {prefix + name}")
-      self._sigs.append(sigs)
-    self._long_factor = self._sigs[0]["1_LONG_DIST"].factor
-    self._lat_factor = self._sigs[0]["1_LAT_DIST"].factor
-    self._speed_factor = self._sigs[0]["1_REL_SPEED"].factor
-    self._max_counter = self._sigs[0]["COUNTER"].max_counter
+    self._long_factor = SLOT_LAYOUT["LONG_DIST"][4]
+    self._lat_factor = SLOT_LAYOUT["LAT_DIST"][4]
+    self._speed_factor = SLOT_LAYOUT["REL_SPEED"][4]
+    self._max_counter = sigs["COUNTER"].max_counter
     self._suffix = [bytes((addr & 0xFF, (addr >> 8) & 0xFF)) for addr in range(start_addr, start_addr + count)]
 
     self.ts = [0] * count  # CAN time of the latest accepted frame of each address, 0 = none yet
@@ -87,18 +82,11 @@ class RadarFrameDecoder:
       idx = addr - start
       if src != bus or not 0 <= idx < count:
         continue
-      n = len(dat)
-      if n > MAX_FRAME_LEN:
+      if len(dat) != FRAME_LEN:
         continue
-      if n == FRAME_LEN:
-        received = dat[0] | dat[1] << 8
-        expected = crc_hqx(self._suffix[idx], crc_hqx(dat[2:], 0)) ^ CRC_XOR_32
-        counter = dat[2]
-      else:
-        sigs = self._sigs[idx]
-        received = sigs["CHECKSUM"].get_raw_value(dat)
-        expected = hkg_can_fd_checksum(addr, sigs["CHECKSUM"], bytearray(dat))
-        counter = sigs["COUNTER"].get_raw_value(dat)
+      received = dat[0] | dat[1] << 8
+      expected = crc_hqx(self._suffix[idx], crc_hqx(dat[2:], 0)) ^ CRC_XOR_32
+      counter = dat[2]
       # the counter state moves for every frame, also one that fails its checksum (as MessageState.parse)
       fail = self._counter_fail[idx]
       if (self._counter[idx] + 1) % (self._max_counter + 1) != counter:
@@ -131,30 +119,18 @@ class RadarFrameDecoder:
   def slot_state(self, idx: int, slot: int) -> tuple[int, int]:
     """(STATE, STATE_ALT) of slot 0 or 1 of the latest accepted frame of address index idx"""
     dat = self.dat[idx]
-    if len(dat) == FRAME_LEN:
-      b = slot * SLOT_BYTES
-      return (dat[b + 6] >> 4) & 7, dat[b + 3] & 3
-    sigs, prefix = self._sigs[idx], f"{slot + 1}_"
-    return int(sigs[prefix + "STATE"].get_raw_value(dat)), int(sigs[prefix + "STATE_ALT"].get_raw_value(dat))
+    b = slot * SLOT_BYTES
+    return (dat[b + 6] >> 4) & 7, dat[b + 3] & 3
 
   def slot_values(self, idx: int, slot: int) -> tuple[float, float, float, int, int, int, int]:
     """(LONG_DIST, LAT_DIST, REL_SPEED, AGE, MOTION_STATE, NEW_SIGNAL_4, TRACK_QUALITY) of the slot, scaled as the CANParser"""
     dat = self.dat[idx]
-    if len(dat) == FRAME_LEN:
-      b = slot * SLOT_BYTES
-      lat = (dat[b + 9] >> 4) | dat[b + 10] << 4
-      speed = dat[b + 11] | (dat[b + 12] & 0x3F) << 8
-      if lat & 0x800:
-        lat -= 0x1000
-      if speed & 0x2000:
-        speed -= 0x4000
-      return ((dat[b + 8] | (dat[b + 9] & 0xF) << 8) * self._long_factor + 0.0, lat * self._lat_factor + 0.0,
-              speed * self._speed_factor + 0.0, dat[b + 5], (dat[b + 3] >> 3) & 7, dat[b + 12] >> 6, dat[b + 4] & 0x7F)
-    sigs, prefix = self._sigs[idx], f"{slot + 1}_"
-    raw = {name: sigs[prefix + name].get_raw_value(dat) for name in SLOT_LAYOUT}
-    for name in ("LAT_DIST", "REL_SPEED"):
-      size = SLOT_LAYOUT[name][1]
-      raw[name] -= ((raw[name] >> (size - 1)) & 1) * (1 << size)
-    return (raw["LONG_DIST"] * self._long_factor + 0.0, raw["LAT_DIST"] * self._lat_factor + 0.0,
-            raw["REL_SPEED"] * self._speed_factor + 0.0, raw["AGE"], raw["MOTION_STATE"], raw["NEW_SIGNAL_4"],
-            raw["TRACK_QUALITY"])
+    b = slot * SLOT_BYTES
+    lat = (dat[b + 9] >> 4) | dat[b + 10] << 4
+    speed = dat[b + 11] | (dat[b + 12] & 0x3F) << 8
+    if lat & 0x800:
+      lat -= 0x1000
+    if speed & 0x2000:
+      speed -= 0x4000
+    return ((dat[b + 8] | (dat[b + 9] & 0xF) << 8) * self._long_factor + 0.0, lat * self._lat_factor + 0.0,
+            speed * self._speed_factor + 0.0, dat[b + 5], (dat[b + 3] >> 3) & 7, dat[b + 12] >> 6, dat[b + 4] & 0x7F)
