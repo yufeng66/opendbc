@@ -491,6 +491,7 @@ PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "curve_drop": _bool(),
   "curve_drop_frac": _float(-math.inf, math.inf),
   "curve_drop_lat": _float(-math.inf, math.inf),
+  "curve_lat_only": _bool(),  # TEST mode: the curve drop trigger needs only the lateral acceleration (no planned drop)
 }
 
 # trigger 'curve drop' of the model gate: the defaults and the ranges that the planner clamps a tuned value to
@@ -500,26 +501,32 @@ CURVE_DROP_FRAC_RANGE = (0.03, 0.35)
 CURVE_DROP_LAT_RANGE = (1.2, 2.8)
 
 
-def curve_drop_from_tune(text: str | bytes | None) -> tuple[bool, float, float, list[str]]:
-  """(on, frac, lat, problems) of the model gate's 'curve drop' trigger for this live-tune text: on with the defaults unless the tune says
-  otherwise. A number outside its range is clamped to it; a value of the wrong type, or a tune that is not a JSON object, gives the default.
+def curve_drop_from_tune(text: str | bytes | None) -> tuple[bool, float, float, bool, list[str]]:
+  """(on, frac, lat, lat_only, problems) of the model gate's 'curve drop' trigger for this live-tune text: on with the defaults unless the tune
+  says otherwise; lat_only ("curve_lat_only", a test mode) is off unless the tune says true. A number outside its range is clamped to it; a value
+  of the wrong type, or a tune that is not a JSON object, gives the default.
   problems names each key that was clamped or not readable (the planner logs them in one line). Never raises."""
-  on, frac, lat, problems = True, CURVE_DROP_FRAC, CURVE_DROP_LAT, []
+  on, frac, lat, lat_only, problems = True, CURVE_DROP_FRAC, CURVE_DROP_LAT, False, []
   try:
     if isinstance(text, bytes):
       text = text.decode("utf-8", errors="replace")
     if text is None or not text.strip():
-      return on, frac, lat, problems
+      return on, frac, lat, lat_only, problems
     tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
   except Exception:  # an invalid tune: the defaults (the card's own check writes the error line for the whole text)
-    return on, frac, lat, problems
+    return on, frac, lat, lat_only, problems
   if not isinstance(tune, dict):
-    return on, frac, lat, problems
+    return on, frac, lat, lat_only, problems
   if "curve_drop" in tune:
     if isinstance(tune["curve_drop"], bool):
       on = tune["curve_drop"]
     else:
       problems.append("curve_drop: not true or false, default true")
+  if "curve_lat_only" in tune:
+    if isinstance(tune["curve_lat_only"], bool):
+      lat_only = tune["curve_lat_only"]
+    else:
+      problems.append("curve_lat_only: not true or false, default false")
   out = {"curve_drop_frac": frac, "curve_drop_lat": lat}
   for key, (lo, hi) in (("curve_drop_frac", CURVE_DROP_FRAC_RANGE), ("curve_drop_lat", CURVE_DROP_LAT_RANGE)):
     if key not in tune:
@@ -532,7 +539,7 @@ def curve_drop_from_tune(text: str | bytes | None) -> tuple[bool, float, float, 
       problems.append(f"{key}: outside [{lo}, {hi}], clamped to {out[key]}")
     else:
       out[key] = float(v)
-  return on, out["curve_drop_frac"], out["curve_drop_lat"], problems
+  return on, out["curve_drop_frac"], out["curve_drop_lat"], lat_only, problems
 
 
 def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:
