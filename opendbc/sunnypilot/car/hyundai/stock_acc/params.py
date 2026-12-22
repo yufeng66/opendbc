@@ -514,6 +514,8 @@ PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "stop_target": _bool(),
   "early_brake": _bool(),
   "urgent_release": _bool(),  # the hold and the slow rise after urgent braking (stock_acc_urgency.py); "urgent": false switches it off too
+  "glide": _bool(),  # the glide before a planned slowdown (stock_acc_glide.py in the superproject)
+  "glide_a": _float(0.2, 0.6),  # m/s^2, the level of the glide; a value outside the range gives the default GLIDE_A
   # controller 4's model gate, trigger 'curve drop' (stock_acc_model_gate.py in the superproject). Here only the type: the planner clamps a
   # number outside its range (CURVE_DROP_*_RANGE) and writes the one log line for it
   "curve_drop": _bool(),
@@ -529,6 +531,8 @@ PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "curve_speed_tol": _float(-math.inf, math.inf),
   "curve_speed_steer": _bool(),  # false = the rule's one fixed limit curve_speed_lat, without the steering table and the allowance
 }
+
+GLIDE_A = 0.30  # m/s^2, the level of the glide: about the car's own slowing with the pedals released
 
 # trigger 'curve drop' of the model gate: the defaults and the ranges that the planner clamps a tuned value to
 CURVE_DROP_FRAC = 0.08  # the planned drop below the car's speed must exceed this fraction of the speed (and at least 1.0 m/s) ...
@@ -639,6 +643,26 @@ def urgent_release_from_tune(text: str | bytes | None) -> bool:
   except Exception:  # an invalid tune: the default (the card's own check writes the error line for the whole text)
     return True
   return not (isinstance(tune, dict) and tune.get("urgent_release") is False)
+
+
+def glide_from_tune(text: str | bytes | None) -> tuple[bool, float]:
+  """(on, level in m/s^2) of the planner's glide before a planned slowdown (StockAccGlide) for this live-tune text: on unless the tune says
+  {"glide": false}, the level GLIDE_A unless it says {"glide_a": 0.2 to 0.6}. An invalid or missing tune or value gives the default. Never raises."""
+  try:
+    if isinstance(text, bytes):
+      text = text.decode("utf-8", errors="replace")
+    if text is None or not text.strip():
+      return True, GLIDE_A
+    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+  except Exception:  # an invalid tune: the default (the card's own check writes the error line for the whole text)
+    return True, GLIDE_A
+  if not isinstance(tune, dict):
+    return True, GLIDE_A
+  try:
+    level = PLANNER_KEYS["glide_a"](tune.get("glide_a", GLIDE_A))
+  except Exception:  # not a number, or outside the range (a huge whole number: OverflowError)
+    level = GLIDE_A
+  return tune.get("glide") is not False, level
 
 
 def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:

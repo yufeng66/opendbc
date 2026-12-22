@@ -10,7 +10,7 @@ from unittest import mock
 
 from opendbc.sunnypilot.car.hyundai.stock_acc import params as P
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNED_PARAMS, apply_live_tune, curve_drop_from_tune, curve_speed_from_tune, \
-  planner_switches_from_tune, urgent_from_tune
+  glide_from_tune, planner_switches_from_tune, urgent_from_tune
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
 
@@ -141,6 +141,27 @@ class TestCurveSpeedKeys(unittest.TestCase):
       out = apply_live_tune(C4, '{"curve_speed": "yes", "curve_speed_lat": "x", "urgent": false, "curve_speed_steer": 1}')
     self.assertEqual(err.call_count, 3)
     self.assertEqual(out, dataclasses.replace(C4, urgent=False))
+
+
+class TestGlideKeys(unittest.TestCase):
+  """the planner's glide before a planned slowdown: "glide" (on by default) and "glide_a" (0.2 to 0.6, else the default)"""
+
+  def test_the_reader(self):
+    for text in (None, "", b"", "{}", "not json", "[1, 2]", "null", "NaN", b"\xff\xfe", "{" * 5000, 5, '{"glide": 0}', '{"glide": "false"}',
+                 '{"glide_a": 0.19}', '{"glide_a": 0.61}', '{"glide_a": true}', '{"glide_a": "0.4"}', '{"glide_a": null}', '{"glide_a": NaN}',
+                 '{"glide_a": %s}' % ("9" * 400)):
+      self.assertEqual(glide_from_tune(text), (True, 0.30), repr(text)[:40])
+    self.assertEqual(glide_from_tune('{"glide": false, "net_mode": 2}'), (False, 0.30))
+    self.assertEqual(glide_from_tune(b'{"glide": true, "glide_a": 0.6}'), (True, 0.6))
+    self.assertEqual(glide_from_tune('{"glide": 1, "glide_a": 0.2}'), (True, 0.2))
+
+  def test_the_card_side(self):
+    with mock.patch.object(P.carlog, 'error') as err:
+      self.assertEqual(apply_live_tune(C4, '{"glide": false, "glide_a": 0.4}'), C4)  # the car controller's parameter set does not change
+    err.assert_not_called()
+    with mock.patch.object(P.carlog, 'error') as err:
+      self.assertEqual(apply_live_tune(C4, '{"glide": 1, "glide_a": 0.9}'), C4)
+    self.assertEqual(err.call_count, 2)
 
 
 if __name__ == "__main__":
