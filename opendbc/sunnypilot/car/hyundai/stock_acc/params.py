@@ -513,6 +513,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
 PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "stop_target": _bool(),
   "early_brake": _bool(),
+  "even_brake": _bool(),  # the even braking before a stop (stock_acc_stop_target.py, step 5); works only with "stop_target" and "early_brake" on
   "urgent_release": _bool(),  # the hold and the slow rise after urgent braking (stock_acc_urgency.py); "urgent": false switches it off too
   # controller 4's model gate, trigger 'curve drop' (stock_acc_model_gate.py in the superproject). Here only the type: the planner clamps a
   # number outside its range (CURVE_DROP_*_RANGE) and writes the one log line for it
@@ -639,6 +640,20 @@ def urgent_release_from_tune(text: str | bytes | None) -> bool:
   except Exception:  # an invalid tune: the default (the card's own check writes the error line for the whole text)
     return True
   return not (isinstance(tune, dict) and tune.get("urgent_release") is False)
+
+
+def even_brake_from_tune(text: str | bytes | None) -> bool:
+  """Whether the planner's stop-point module brakes evenly before a stop (stock_acc_stop_target.py, step 5) for this live-tune text: on unless the
+  tune says {"even_brake": false}. An invalid or missing tune, or a value that is not true / false, gives the default (on). Never raises."""
+  try:
+    if isinstance(text, bytes):
+      text = text.decode("utf-8", errors="replace")
+    if text is None or not text.strip():
+      return True
+    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+  except Exception:  # an invalid tune: the default (the card's own check writes the error line for the whole text)
+    return True
+  return not (isinstance(tune, dict) and tune.get("even_brake") is False)
 
 
 def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:
