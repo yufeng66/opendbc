@@ -49,6 +49,15 @@ never softened, and the fall limit is not on while one of them (or the mode's bo
 brakes hard, a fast closing, a request from the network that brakes more: the weight is 0 at once. Bars 1-3, the copy (controller 2) and braking
 deeper than 1.5 m/s^2 are as without it. Live tune keys: decel_soft (false = the whole item off, the kill switch), brk_k, brk_jl (lists of 4: bars 1-3
 must be 0). Design and numbers: untracked/stockacc_build/decel_build/DESIGN.md.
+Ease of a hard brake before a stop (item 11, the tuned controller only, StockAccParams.hard_ease_j / hard_ease_d; user decision of 12-21): once the
+request reached -3.0 m/s^2 behind a standing target (at or below 1.0 m/s) with the car below 8 m/s, the brake is let go from about 5 m/s on at a planned
+rate (hard_ease_j = 1.7 m/s^3, more where the speed left is short) instead of below 3 m/s at the table's 5.0. Above 3 m/s only the law's own request is
+eased: the planner's request (also the urgent one) stays the lower bound it is. Below 3 m/s the request is never above item 4's floor. It ends at the stop
+hold, when the target is gone or moves, on gas and on disengage. A stop with a lighter brake is as without it. Live tune keys: hard_ease_j (0 = off,
+the kill switch), hard_ease_d (the gap it aims at). Rules: tuning.py hard_ease. Numbers: untracked/c3x_logs_2026-12-21/analysis_smooth/design_C.
+The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
+acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its
+state. Live tune keys: release_start, raw_to_value (false = off, the kill switches).
 Never weaker than the tuned law without item 6 (law.py runs a second model of it and outputs the lower request), with one named exception:
 on the step where the network's stop hold ends (the planner left stopping, the request is above 0.05), a target hold that the second model
 set meanwhile (a car pulled up within 8 m and left) ends too, so the car moves off at the green light; the tuned law alone would keep it
@@ -101,7 +110,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.fusion import FusedTargetSelector,
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, StockAccParams, apply_live_tune
-from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound, shape_output
+from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import ReleaseStart, raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
 
 
@@ -151,6 +160,7 @@ class StockLikeAcc:
     # reported values)
     self.law_target: Target = NO_TARGET
     self.output = AccOutput()  # last shaped output
+    self.release_start = ReleaseStart() if params.release_start else None  # the start of aReqValue after an accelerator release
     self.radar_stale = True
 
     self.lead_data: LeadData = self._lead_data(NO_TARGET)
@@ -281,6 +291,9 @@ class StockLikeAcc:
         out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound, urgency=self.urgency)
       else:
         out = self.law.update(t, self.law_target, ego, cruise, raw_upper)
+      if self.release_start is not None:
+        out = self.release_start.update(out, enabled=bool(CC.enabled), long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed),
+                                        a_ego=ego.a_ego, v_ego=ego.v_ego)
       shaped, reset_ramp = shape_output(out, p, long_active=bool(CC.longActive), gas_pressed=bool(CS.out.gasPressed))
       if reset_ramp:
         self.law.reset()

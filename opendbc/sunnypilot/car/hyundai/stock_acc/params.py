@@ -202,6 +202,20 @@ class StockAccParams:
   brk_k: tuple[float, ...] = ()
   brk_jl: tuple[float, ...] = ()
 
+  # item 11, the ease of a HARD brake before a stop (the tuned set only; user decision of 12-21). hard_ease_j > 0 on: once the request reached -3.0 m/s^2
+  # behind a standing target (below 8 m/s), the brake is let go from a higher speed on and at a planned rate, not at the table's 5.0 m/s^3 below stop_soft_v.
+  # hard_ease_j: the rate (m/s^3) that the ease is planned with; hard_ease_d: the gap (m) it aims at. Above stop_soft_v only the law's own request is eased
+  # (never the planner's or the urgent rule's), below it the request is never above item 4's floor. Rules and constants: tuning.py hard_ease; numbers:
+  # untracked/c3x_logs_2026-12-21/analysis_smooth/design_C. It needs item 4 (stop_end_a > 0).
+  hard_ease_j: float = 0.0
+  hard_ease_d: float = 6.5
+
+  # the last step before the cruise frame (shaping.py; the tuned set only, decided 12-21). raw_to_value: the sent aReqRaw is never above the sent
+  # aReqValue (the car speeds up toward aReqRaw). release_start: after an accelerator release aReqValue continues from the car's own acceleration
+  # when the target is above 0. Each is its own kill switch (the live tune keys "raw_to_value", "release_start": false = off).
+  raw_to_value: bool = False
+  release_start: bool = False
+
   # limits of the cruise frame fields
   accel_min: float = CarControllerParams.ACCEL_MIN  # m/s^2, also the panda's limit for aReqRaw and aReqValue
   accel_max: float = CarControllerParams.ACCEL_MAX
@@ -285,6 +299,13 @@ TUNED_PARAMS = replace(
   decel_soft=True,
   brk_k=(0.0, 0.0, 0.0, 0.3),
   brk_jl=(0.0, 0.0, 0.0, 0.3),
+  # item 11: the ease of a hard brake before a stop, on (user decision of 12-21). 1.7: grid search of the study (the car's jerk comes out at 1.3 to 1.6
+  # times this rate); 6.5 m: the grid value whose stops end nearest to those without the item
+  hard_ease_j=1.7,
+  hard_ease_d=6.5,
+  # the last step before the cruise frame (shaping.py)
+  raw_to_value=True,
+  release_start=True,
 )
 
 
@@ -478,6 +499,12 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "decel_soft": _bool(),
   "brk_k": _bar4_tuple(0.0, 0.5),
   "brk_jl": _bar4_tuple(0.2, 1.0),
+  # item 11: the ease of a hard brake before a stop. hard_ease_j 0 is its kill switch
+  "hard_ease_j": _any_of(_float(0.0, 0.0), _float(1.0, 3.0)),
+  "hard_ease_d": _float(5.5, 7.5),
+  # the last step before the cruise frame (shaping.py): one kill switch each
+  "raw_to_value": _bool(),
+  "release_start": _bool(),
 }
 
 
@@ -486,6 +513,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
 PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
   "stop_target": _bool(),
   "early_brake": _bool(),
+  "urgent_release": _bool(),  # the hold and the slow rise after urgent braking (stock_acc_urgency.py); "urgent": false switches it off too
   # controller 4's model gate, trigger 'curve drop' (stock_acc_model_gate.py in the superproject). Here only the type: the planner clamps a
   # number outside its range (CURVE_DROP_*_RANGE) and writes the one log line for it
   "curve_drop": _bool(),
@@ -597,6 +625,20 @@ def curve_speed_from_tune(text: str | bytes | None) -> tuple[bool, float, float,
     else:
       out[key] = float(v)
   return on, *out.values(), steer, problems
+
+
+def urgent_release_from_tune(text: str | bytes | None) -> bool:
+  """Whether the planner holds the request after urgent braking (StockAccUrgentRelease) for this live-tune text: on unless the tune says
+  {"urgent_release": false}. An invalid or missing tune, or a value that is not true / false, gives the default (on). Never raises."""
+  try:
+    if isinstance(text, bytes):
+      text = text.decode("utf-8", errors="replace")
+    if text is None or not text.strip():
+      return True
+    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+  except Exception:  # an invalid tune: the default (the card's own check writes the error line for the whole text)
+    return True
+  return not (isinstance(tune, dict) and tune.get("urgent_release") is False)
 
 
 def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:

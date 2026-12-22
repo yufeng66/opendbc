@@ -318,6 +318,7 @@ class StockAccel:
     self.brk_soft = False                     # tuning item 10: it acts at this step (a weight above 0)
     self.brk_need = False                     # tuning item 10: a real need for braking ends it (urgency, a closing or braking lead, a binding bound)
     self.brk_fall = False                     # tuning item 10: its lower rate of fall acted on the lower jerk limit of this step
+    self.hard_armed = False                   # tuning item 11: a hard brake behind a standing target is on (the ease before the stop acts)
 
   def _input_stage(self, target, d, rel):
     """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames, then continuous through the
@@ -492,10 +493,21 @@ class StockAccel:
       self.brk_need = soft_bar and (need or (urgency > 0.0 and tn.urgent) or net_max <= raw_law or a_ant <= raw_law)
       lift_need = min(raw_pre_soft, net_max, raw_max)  # the law's own demand (net bound and the mode's bound included), without the anticipation
       # (and without item 10's softening: a real need to brake is counted in full)
+      # item 11: the ease of a hard brake before a stop. Armed by a request of -HARD_EASE_ARM or deeper behind a standing target at low speed, until the
+      # target is gone or moves, the stop hold, gas (or no engagement, reset)
+      hard = (tn.hard_ease_j > 0.0 and tn.stop_end_a > 0.0 and target and v + rel <= tn.stop_lead_v and v < TN.HARD_EASE_V and self.engaged_prev
+              and not self.stopreq and not gas and (self.hard_armed or self.areq <= -TN.HARD_EASE_ARM))
+      self.hard_armed = hard
+      if hard:
+        he, he_rate = TN.hard_ease(tn, d, rel, v, self.areq, tn.stopreq_v)
+        if v >= tn.stop_soft_v and raw < -he:  # only the law's own request (and the anticipation): the planner's bound comes after it, not eased
+          raw, raw_np = -he, False
       if net_max < raw:
         raw, raw_np = net_max, False
       if target and tn.stop_end_a > 0.0:
         fl = TN.soft_stop_floor(tn, d, rel, v, tn.stopreq_v)
+        if hard and fl > -math.inf:
+          fl = min(fl, -he)  # item 11 below stop_soft_v: never above item 4's floor
         soft_stop = fl > -math.inf
         if raw < fl:
           raw, raw_np = fl, False
@@ -522,6 +534,7 @@ class StockAccel:
       self.brkjl_w = 0.0
       self.brk_need = False
       self.brk_fall = False
+      self.hard_armed = False
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -551,6 +564,7 @@ class StockAccel:
       raw = 0.0
       raw_np = False
       self.ant_active = False
+      self.hard_armed = False
 
     ju, jl = self._jerks(raw, v, followed)
     urg = urgency > 0.0 and tn is not None and tn.urgent  # item 8
@@ -590,6 +604,8 @@ class StockAccel:
         ju = round(ju * tn.accel_ju_scale, 2)
       if raw > self.areq and self.areq < 0.0 and not soft_stop:  # item 5: soft release (not in item 4's release before a stop)
         ju = min(ju, TN.release_rate(tn, -max(self.rel_peak, -self.areq), raw, target))
+      if hard and raw > self.areq and self.areq < 0.0:
+        ju = min(ju, he_rate)  # item 11: the rate of the ease, in the ramp and in the JerkUpperLimit sent
       self.brk_fall = False
       if self.brkjl_w > 0.0 and own_binds and not self.lift and not self.stopreq and not urg and self.areq <= 0.0:
         # item 10: a lower rate of fall while the law's own request is light braking. Not while the network's bound, the anticipation, the mode's bound
@@ -824,6 +840,8 @@ class StockLikeLaw(AccLaw):
         # output can be above the tuned law alone (which keeps that hold); a target that is still there and keeps the request below
         # RESTART_A keeps the main model's hold, so no release toward it.
         sh.stopreq = False
+      # item 11: both models ease at its rate (the frame carries the larger JerkUpperLimit of the two: else the table's 5.0 of the second one)
+      sh.hard_armed = sh.hard_armed or m.hard_armed
       s = sh.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                     vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
                     gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, urgency=urgency)
@@ -924,6 +942,7 @@ class StockLikeLaw(AccLaw):
       m.band_w = 0.0
       m.brk_w = 0.0
       m.brkjl_w = 0.0
+      m.hard_armed = False
       m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
       m.net_hold = False
     for m in (self.shadow, self.twin_shadow):
@@ -940,4 +959,5 @@ class StockLikeLaw(AccLaw):
       m.band_w = 0.0
       m.brk_w = 0.0
       m.brkjl_w = 0.0
+      m.hard_armed = False
       m.stopreq = False

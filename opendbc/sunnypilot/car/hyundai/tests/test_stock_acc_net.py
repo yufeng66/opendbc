@@ -136,12 +136,12 @@ class TestBound(unittest.TestCase):
     self.assertFalse(r.out.stop_req)
 
   def test_mode_2_is_the_plain_minimum(self):
-    r = Rig(NET_MIN)
+    r = Rig(make_params(raw_to_value=False))  # (the law's aReqRaw is compared, not the one lowered to aReqValue)
     for a in (0.3, -0.05, -1.0, 1.5):
       r.step(accel=a, lead1=True, target=LEAD)
       self.assertEqual(r.acc.net_bound, a)
     # the raw request is the law's, lowered to the planner's request
-    free = Rig(NET_OFF)
+    free = Rig(dataclasses.replace(NET_OFF, raw_to_value=False))
     for a in (-1.0, 0.0, 0.5, 1.0, 1.9):
       with self.subTest(a=a):
         out = r.step(accel=a, v=20.0, set_speed=30.0)
@@ -302,7 +302,7 @@ class TestStopHold(unittest.TestCase):
     out = r.step(accel=0.5, lcs=LongCtrlState.pid, v=0.0)  # the planner starts: its request and the law ask to move
     self.assertFalse(out.stop_req)
     self.assertFalse(r.hold)
-    self.assertGreater(out.a_req_raw, RESTART_A)
+    self.assertGreater(r.acc.law.last['aReqRaw'], RESTART_A)  # the law's; the sent one rises with aReqValue (raw_to_value)
 
   def test_stays_while_the_planner_is_stopping(self):
     r = self.stopping_rig()
@@ -433,7 +433,7 @@ class TestScenes(unittest.TestCase):
     out = r.step(accel=0.5, lcs=LongCtrlState.pid, v=0.0)  # green: the planner starts
     self.assertFalse(out.stop_req)
     self.assertFalse(r.acc.law.shadow.stopreq)
-    self.assertGreater(out.a_req_raw, RESTART_A)
+    self.assertGreater(r.acc.law.last['aReqRaw'], RESTART_A)  # the law's; the sent one rises with aReqValue (raw_to_value)
     for _ in range(100):
       out = r.step(accel=0.5, lcs=LongCtrlState.pid, v=0.0)
       self.assertFalse(out.stop_req)

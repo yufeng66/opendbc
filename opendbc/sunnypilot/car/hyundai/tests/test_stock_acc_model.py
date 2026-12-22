@@ -139,9 +139,10 @@ class TestRequest(unittest.TestCase):
   """Controller 4 sends the lower of the tuned law's own request and the planner's (the model's) request."""
 
   def test_the_lower_of_the_tuned_law_and_the_planner(self):
-    r4 = Rig(make_car("3", tune='{"net_mode": 0}').CC.stock_acc.params)
+    # (raw_to_value off: the law's aReqRaw is compared, not the one lowered to aReqValue)
+    r4 = Rig(make_car("3", tune='{"net_mode": 0, "raw_to_value": false}').CC.stock_acc.params)
     self.assertEqual(r4.acc.params.net_mode, 2)
-    r3 = Rig(NET_OFF)  # the tuned law's own request (item 6 off)
+    r3 = Rig(dataclasses.replace(NET_OFF, raw_to_value=False))  # the tuned law's own request (item 6 off)
     for v, setv, a in ((20.0, 30.0, 1.0), (20.0, 30.0, -1.0), (20.0, 30.0, 1.9), (20.0, 30.0, 0.0), (15.0, 15.0, 0.3), (25.0, 20.0, -0.3),
                        (3.0, 30.0, -2.0)):
       with self.subTest(a=a, v=v):

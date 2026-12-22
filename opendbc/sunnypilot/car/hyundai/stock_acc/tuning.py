@@ -266,3 +266,33 @@ def brake_soften(p: StockAccParams, bar: int, w: float, raw: float) -> float:
 def fall_limit(p: StockAccParams, bar: int) -> float:
   """the rate of fall (m/s^3) that the weight of item 10 lowers jl toward: brk_jl at bar 4 while the master switch is on, else 0 (= none)"""
   return band_value(p.brk_jl, bar) if p.decel_soft and bar == BRK_BAR else 0.0
+
+
+# ---- item 11: the ease of a hard brake before a stop (the study: untracked/c3x_logs_2026-12-21/analysis_smooth/design_C) ----
+# m/s^2: a request this deep arms the item. The two harsh logged stops had -3.5, the deepest smooth logged stop had -2.84; stops that only just reached
+# -2.5 near 4 m/s ended harder with the item (analysis_smooth/build_C/touch.txt)
+HARD_EASE_ARM = 3.0
+HARD_EASE_V = 8.0       # m/s: never armed at or above this speed (the study's bound: the ease of a full brake starts near 5 m/s)
+HARD_EASE_LAG_S = 0.25  # s: the fitted delay plus lag of the car's brake response
+HARD_EASE_PLAN = 1.3    # the deceleration kept, over the constant one that stops at the gap (the room for a car that answers late; the study's grid)
+HARD_EASE_D_MIN = 4.5   # m: above stop_soft_v the brake keeps what a stop at this gap needs: it protects the tight stops
+HARD_EASE_RATE = 1.2    # the highest rate of the ease, over the constant one that ends it at the StopReq speed (the study)
+
+
+def hard_ease(p: StockAccParams, d: float, rel: float, v: float, areq: float, v_stopreq: float) -> tuple[float, float]:
+  """Item 11, while armed (law.py): (depth, rate). depth (m/s^2, > 0): the brake may ease to a request of -depth. It is the constant deceleration that
+  stops at the hard_ease_d gap, at least item 4's line (also used above stop_soft_v), at most what an ease at hard_ease_j can still take back before the
+  StopReq speed; above stop_soft_v never less than a stop at HARD_EASE_D_MIN needs. rate (m/s^3, to 0.1 like the jerk field): the highest rate of
+  rise of the request, hard_ease_j, or more where the speed left is too short for it."""
+  vc = max(-rel, 0.0)
+
+  def need(gap):
+    return HARD_EASE_PLAN * vc * vc / (2.0 * max(d - gap - HARD_EASE_LAG_S * vc, 0.3))
+  left = max(v + HARD_EASE_LAG_S * min(areq, 0.0) - v_stopreq, 0.0)  # the speed left for the ease once the car follows the request
+  cap_j = math.sqrt(p.stop_end_a ** 2 + 2.0 * p.hard_ease_j * left)
+  cap_0 = p.stop_end_a + (p.stop_hi_a - p.stop_end_a) * max(v - v_stopreq, 0.0) / (p.stop_soft_v - v_stopreq)
+  depth = min(max(need(p.hard_ease_d), cap_0), cap_j)
+  if v >= p.stop_soft_v:
+    depth = max(depth, need(HARD_EASE_D_MIN))
+  rate = max(p.hard_ease_j, HARD_EASE_RATE * (areq * areq - p.stop_end_a ** 2) / (2.0 * max(left, 0.2)))
+  return depth, round(rate, 1)
