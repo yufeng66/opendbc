@@ -17,7 +17,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_a
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, TUNABLE, TUNED_PARAMS, apply_live_tune, \
-                                                           curve_speed_from_tune
+                                                           planner_switches_from_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import Target, TargetSource
 from opendbc.sunnypilot.car.hyundai.tests import test_stock_acc_freeze as freeze
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
@@ -313,7 +313,7 @@ class TestLiveTune(unittest.TestCase):
     text = '{"curve_speed": true}'
     with self.assertNoLogs("carlog", "ERROR"):
       self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS)
-    self.assertEqual(curve_speed_from_tune(text), (True, 1.8, 2.0, 1.0, 0.80, 0.10, True, []))
+    self.assertIs(planner_switches_from_tune(text).curve_speed, True)
 
   def test_not_finite_numbers(self):
     for text in ('{"accel_max": NaN}', '{"accel_max": Infinity}', '{"accel_min": -Infinity}', '{"accel_max": 1e999}'):

@@ -15,7 +15,6 @@ that way is a change of the copy and needs the user's decision first. The field 
 the live tuning (HyundaiStockAccTune) can switch it off for the tuned controller. Numbers change only with the code (user decision 12-23).
 """
 import json
-import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
 from typing import Any
@@ -304,26 +303,15 @@ TUNED_PARAMS = replace(
 
 # *** live tuning (Stock+Model only) ***
 # The param HyundaiStockAccTune holds a JSON object, for example {"urgent": false, "ant_k": 0}. At card start its keys
-# replace the fields of TUNED_PARAMS. It can only switch a feature on or off: a key that is not in TUNABLE or has another value is ignored (the
-# built-in value stays) with one error line that names the key. Nothing here can fault the car. Stock Copy never reads it.
+# replace the fields of TUNED_PARAMS. It can only switch a feature on or off: a key that is not in TUNABLE (or in PLANNER_KEYS, the
+# planner's switches) or has another value is ignored (the built-in value stays) with one error line that names the key. Nothing here can fault the
+# car. Stock Copy never reads it.
 
 def _bool() -> Callable[[Any], bool]:
   def check(v):
     if not isinstance(v, bool):
       raise ValueError("not true or false")
     return v
-  return check
-
-
-def _float(lo: float, hi: float) -> Callable[[Any], float]:
-  def check(v):
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-      raise ValueError("not a number")
-    if not math.isfinite(v):
-      raise ValueError("not finite")
-    if not lo <= v <= hi:
-      raise ValueError(f"outside [{lo}, {hi}]")
-    return float(v)
   return check
 
 
@@ -364,184 +352,52 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
 }
 
 
-# keys of the live tune that only the planner reads (controller 4's stop-point target and early braking, stock_acc_stop_target.py in the
-# superproject): the card side checks their type (an error line for a wrong one) and changes nothing
-PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {
-  "stop_target": _bool(),
-  "early_brake": _bool(),
-  "urgent_release": _bool(),  # the hold and the slow rise after urgent braking (stock_acc_urgency.py); "urgent": false switches it off too
-  "glide": _bool(),  # the glide before a planned slowdown (stock_acc_glide.py in the superproject)
-  "glide_a": _float(0.2, 0.6),  # m/s^2, the level of the glide; a value outside the range gives the default GLIDE_A
-  # controller 4's model gate, trigger 'curve drop' (stock_acc_model_gate.py in the superproject). Here only the type: the planner clamps a
-  # number outside its range (CURVE_DROP_*_RANGE) and writes the one log line for it
-  "curve_drop": _bool(),
-  "curve_drop_frac": _float(-math.inf, math.inf),
-  "curve_drop_lat": _float(-math.inf, math.inf),
-  "curve_lat_only": _bool(),  # TEST mode: the curve drop trigger needs only the lateral acceleration (no planned drop)
-  # controller 4's curve speed rule (stock_acc_curve_speed.py in the superproject): type only, the planner clamps (CURVE_SPEED_RANGES)
-  "curve_speed": _bool(),
-  "curve_speed_lat": _float(-math.inf, math.inf),
-  "curve_speed_cap": _float(-math.inf, math.inf),
-  "curve_speed_jerk": _float(-math.inf, math.inf),
-  "curve_speed_share": _float(-math.inf, math.inf),
-  "curve_speed_tol": _float(-math.inf, math.inf),
-  "curve_speed_steer": _bool(),  # false = the rule's one fixed limit curve_speed_lat, without the steering table and the allowance
-}
-
-GLIDE_A = 0.30  # m/s^2, the level of the glide: about the car's own slowing with the pedals released
-
-# trigger 'curve drop' of the model gate: the defaults and the ranges that the planner clamps a tuned value to
-CURVE_DROP_FRAC = 0.08  # the planned drop below the car's speed must exceed this fraction of the speed (and at least 1.0 m/s) ...
-CURVE_DROP_LAT = 2.2    # m/s^2, ... while the model's path ahead predicts at least this lateral acceleration
-CURVE_DROP_FRAC_RANGE = (0.03, 0.35)
-CURVE_DROP_LAT_RANGE = (1.2, 2.8)
+@dataclass(frozen=True)
+class PlannerSwitches:
+  """The keys of the live tune that openpilot's planner reads in Stock+Model, with their defaults. Every key only switches a feature on or off; the
+  numbers of the features are constants in the superproject's stock_acc_*.py."""
+  urgent: bool = True          # urgent braking (stock_acc_urgency.py); the car controller reads this key too (TUNABLE)
+  urgent_release: bool = True  # the hold and the slow rise after urgent braking (the same file); "urgent": false switches it off too
+  stop_target: bool = True     # the stop-point target (stock_acc_stop_target.py)
+  early_brake: bool = True     # the gentle early braking (the same file)
+  curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
+  curve_speed: bool = False    # the curve speed rule (stock_acc_curve_speed.py)
+  glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
 
 
-def curve_drop_from_tune(text: str | bytes | None) -> tuple[bool, float, float, bool, list[str]]:
-  """(on, frac, lat, lat_only, problems) of the model gate's 'curve drop' trigger for this live-tune text: on with the defaults unless the tune
-  says otherwise; lat_only ("curve_lat_only", a test mode) is off unless the tune says true. A number outside its range is clamped to it; a value
-  of the wrong type, or a tune that is not a JSON object, gives the default.
-  problems names each key that was clamped or not readable (the planner logs them in one line). Never raises."""
-  on, frac, lat, lat_only, problems = True, CURVE_DROP_FRAC, CURVE_DROP_LAT, False, []
-  try:
-    if isinstance(text, bytes):
-      text = text.decode("utf-8", errors="replace")
-    if text is None or not text.strip():
-      return on, frac, lat, lat_only, problems
-    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-  except Exception:  # an invalid tune: the defaults (the card's own check writes the error line for the whole text)
-    return on, frac, lat, lat_only, problems
-  if not isinstance(tune, dict):
-    return on, frac, lat, lat_only, problems
-  if "curve_drop" in tune:
-    if isinstance(tune["curve_drop"], bool):
-      on = tune["curve_drop"]
-    else:
-      problems.append("curve_drop: not true or false, default true")
-  if "curve_lat_only" in tune:
-    if isinstance(tune["curve_lat_only"], bool):
-      lat_only = tune["curve_lat_only"]
-    else:
-      problems.append("curve_lat_only: not true or false, default false")
-  out = {"curve_drop_frac": frac, "curve_drop_lat": lat}
-  for key, (lo, hi) in (("curve_drop_frac", CURVE_DROP_FRAC_RANGE), ("curve_drop_lat", CURVE_DROP_LAT_RANGE)):
-    if key not in tune:
-      continue
-    v = tune[key]
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
-      problems.append(f"{key}: not a finite number, default {out[key]}")
-    elif not lo <= v <= hi:
-      out[key] = float(min(max(v, lo), hi))  # (a huge whole number compares without conversion)
-      problems.append(f"{key}: outside [{lo}, {hi}], clamped to {out[key]}")
-    else:
-      out[key] = float(v)
-  return on, out["curve_drop_frac"], out["curve_drop_lat"], lat_only, problems
+# the keys that only the planner reads: the car side checks their type (an error line for a wrong one) and changes nothing
+PLANNER_KEYS: dict[str, Callable[[Any], Any]] = {f.name: _bool() for f in fields(PlannerSwitches) if f.name not in TUNABLE}
 
 
-# the curve speed rule: key -> (default, range the planner clamps a tuned value to). lat: the lateral acceleration allowed in a curve (m/s^2),
-# cap: the strongest braking the rule asks (m/s^2), jerk: the most its request changes (m/s^3), share: the part of the car's steering (the learned
-# lateral acceleration factor at the speed) that a curve ahead may need, tol: the part more that the road right ahead (up to 0.5 s) may need
-# (the jerk stops at 1.5: the car controller lets a braking request fall at 1.0 m/s^3 down to 1.5 m/s^2 and at 1.4 to 1.9 below that, so a faster
-# planner request would only run ahead of the car)
-CURVE_SPEED_RANGES = {"curve_speed_lat": (1.8, (1.4, 2.4)), "curve_speed_cap": (2.0, (0.5, 2.5)), "curve_speed_jerk": (1.0, (0.5, 1.5)),
-                      "curve_speed_share": (0.80, (0.60, 0.95)), "curve_speed_tol": (0.10, (0.0, 0.20))}
-
-
-def curve_speed_from_tune(text: str | bytes | None) -> tuple[bool, float, float, float, float, float, bool, list[str]]:
-  """(on, lat, cap, jerk, share, tol, steer, problems) of the curve speed rule for this live-tune text: OFF unless the tune says
-  {"curve_speed": true}; steer (the limit by the steering table) is on unless the tune says {"curve_speed_steer": false}; the numbers
-  as for curve_drop_from_tune (a number outside its range is clamped, a wrong type gives the default; problems names each). Never raises."""
-  on, steer, problems = False, True, []
-  out = {key: default for key, (default, _) in CURVE_SPEED_RANGES.items()}
-  try:
-    if isinstance(text, bytes):
-      text = text.decode("utf-8", errors="replace")
-    if text is None or not text.strip():
-      return on, *out.values(), steer, problems
-    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-  except Exception:  # an invalid tune: the defaults (the card's own check writes the error line for the whole text)
-    return on, *out.values(), steer, problems
-  if not isinstance(tune, dict):
-    return on, *out.values(), steer, problems
-  if "curve_speed" in tune:
-    if isinstance(tune["curve_speed"], bool):
-      on = tune["curve_speed"]
-    else:
-      problems.append("curve_speed: not true or false, default false")
-  if "curve_speed_steer" in tune:
-    if isinstance(tune["curve_speed_steer"], bool):
-      steer = tune["curve_speed_steer"]
-    else:
-      problems.append("curve_speed_steer: not true or false, default true")
-  for key, (_, (lo, hi)) in CURVE_SPEED_RANGES.items():
-    if key not in tune:
-      continue
-    v = tune[key]
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
-      problems.append(f"{key}: not a finite number, default {out[key]}")
-    elif not lo <= v <= hi:
-      out[key] = float(min(max(v, lo), hi))  # (a huge whole number compares without conversion)
-      problems.append(f"{key}: outside [{lo}, {hi}], clamped to {out[key]}")
-    else:
-      out[key] = float(v)
-  return on, *out.values(), steer, problems
-
-
-def urgent_release_from_tune(text: str | bytes | None) -> bool:
-  """Whether the planner holds the request after urgent braking (StockAccUrgentRelease) for this live-tune text: on unless the tune says
-  {"urgent_release": false}. An invalid or missing tune, or a value that is not true / false, gives the default (on). Never raises."""
-  try:
-    if isinstance(text, bytes):
-      text = text.decode("utf-8", errors="replace")
-    if text is None or not text.strip():
-      return True
-    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-  except Exception:  # an invalid tune: the default (the card's own check writes the error line for the whole text)
-    return True
-  return not (isinstance(tune, dict) and tune.get("urgent_release") is False)
-
-
-def glide_from_tune(text: str | bytes | None) -> tuple[bool, float]:
-  """(on, level in m/s^2) of the planner's glide before a planned slowdown (StockAccGlide) for this live-tune text: on unless the tune says
-  {"glide": false}, the level GLIDE_A unless it says {"glide_a": 0.2 to 0.6}. An invalid or missing tune or value gives the default. Never raises."""
-  try:
-    if isinstance(text, bytes):
-      text = text.decode("utf-8", errors="replace")
-    if text is None or not text.strip():
-      return True, GLIDE_A
-    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-  except Exception:  # an invalid tune: the default (the card's own check writes the error line for the whole text)
-    return True, GLIDE_A
-  if not isinstance(tune, dict):
-    return True, GLIDE_A
-  try:
-    level = PLANNER_KEYS["glide_a"](tune.get("glide_a", GLIDE_A))
-  except Exception:  # not a number, or outside the range (a huge whole number: OverflowError)
-    level = GLIDE_A
-  return tune.get("glide") is not False, level
-
-
-def planner_switches_from_tune(text: str | bytes | None) -> tuple[bool, bool]:
-  """(stop_target, early_brake) for this live-tune text: both on unless the tune says false for the key. The planner asks this of the param
-  HyundaiStockAccTune at its start. An invalid or missing tune, or a value that is not true / false, gives the default (on) for that key."""
-  out = {"stop_target": True, "early_brake": True}
+def _load_tune(text: str | bytes | None) -> dict[str, Any]:
+  """the JSON object of the live-tune text, {} when there is no text. Raises ValueError when the text is not a JSON object"""
   if isinstance(text, bytes):
     text = text.decode("utf-8", errors="replace")
   if text is None or not text.strip():
-    return True, True
+    return {}
+
+  def reject(constant):  # json accepts NaN / Infinity by default
+    raise ValueError(f"not allowed: {constant}")
+
+  tune = json.loads(text, parse_constant=reject)
+  if not isinstance(tune, dict):
+    raise ValueError("not a JSON object")
+  return tune
+
+
+def planner_switches_from_tune(text: str | bytes | None) -> PlannerSwitches:
+  """The planner's switches for this live-tune text. The planner asks this of the param HyundaiStockAccTune at its start. An invalid or missing
+  tune gives the defaults, a value that is not true / false the default of its key. Never raises."""
+  out = PlannerSwitches(urgent=urgent_from_tune(text))  # (this also writes the error lines for the whole text)
   try:
-    tune = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-  except Exception:  # RecursionError and others: the default
-    return True, True
-  if isinstance(tune, dict):
-    for key in out:
-      if key in tune and isinstance(tune[key], bool):
-        out[key] = tune[key]
-  return out["stop_target"], out["early_brake"]
+    tune = _load_tune(text)
+  except Exception:  # RecursionError and others: the defaults
+    return out
+  return replace(out, **{key: tune[key] for key in PLANNER_KEYS if isinstance(tune.get(key), bool)})
 
 
 def urgent_from_tune(text: str | bytes | None) -> bool:
-  """Whether controller 4's urgent braking is on for this live-tune text: on unless the tune says {"urgent": false}. The planner and the car
+  """Whether Stock+Model's urgent braking is on for this live-tune text: on unless the tune says {"urgent": false}. The planner and the car
   controller both ask this of the param HyundaiStockAccTune at their start, so they agree. An invalid or missing tune gives the default (on)."""
   return apply_live_tune(replace(TUNED_PARAMS, urgent=True), text).urgent
 
@@ -557,18 +413,8 @@ def apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccP
 
 
 def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccParams:
-  if isinstance(text, bytes):
-    text = text.decode("utf-8", errors="replace")
-  if text is None or not text.strip():
-    return base
-
-  def reject(constant):  # json accepts NaN / Infinity by default
-    raise ValueError(f"not allowed: {constant}")
-
   try:
-    tune = json.loads(text, parse_constant=reject)
-    if not isinstance(tune, dict):
-      raise ValueError("not a JSON object")
+    tune = _load_tune(text)
   except ValueError as e:
     carlog.error({"event": "stock-like cruise tune ignored", "key": "<json>", "reason": str(e)})
     return base
@@ -578,8 +424,8 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
     if key in PLANNER_KEYS:
       try:
         PLANNER_KEYS[key](value)
-      except Exception as e:  # a huge int raises OverflowError in math.isfinite (curve_drop_frac / curve_drop_lat)
-        carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e) if isinstance(e, ValueError) else type(e).__name__})
+      except ValueError as e:
+        carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e)})
       continue
     check = TUNABLE.get(key)
     if check is None or key not in valid:
@@ -588,6 +434,6 @@ def _apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAcc
       continue
     try:
       changes[key] = check(value)
-    except Exception as e:  # a huge int raises OverflowError in math.isfinite
+    except Exception as e:
       carlog.error({"event": "stock-like cruise tune ignored", "key": key, "reason": str(e) if isinstance(e, ValueError) else type(e).__name__})
   return replace(base, **changes) if changes else base
