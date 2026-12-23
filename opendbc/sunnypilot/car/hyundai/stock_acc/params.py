@@ -4,7 +4,7 @@ Thresholds and limits of the stock-like cruise, in one place.
 Two parameter sets exist:
   DEFAULT_PARAMS  the copy of the car's own cruise (HyundaiStockLikeAcc = 1, controller 2). FROZEN: it is not touched again
                   unless a major problem shows up (tests/test_stock_acc_freeze.py pins it and the bytes it sends). One change since the
-                  freeze (user decision 12-18): law version 5, hard braking as firm as the car's own unit (hard_brake_v5 below; the
+                  freeze (user decision 12-18): law version 5, hard braking as firm as the car's own unit (law.py; the
                   freeze test's expected data was made again for it, and only the hard-braking moments differ).
   TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 3, controller 4): the same classes with this set and the live tuning. All
                   tuning goes here and in the new parameters of StockAccParams.
@@ -63,23 +63,16 @@ class StockAccParams:
   # identity is the copy: every level is the stock level. Each row sums to 1.
   gap_mix: tuple[tuple[float, ...], ...] = IDENTITY_GAP_MIX
 
-  # hard braking (law.py version 5): the distance control's request grows with the car's own deceleration once it brakes hard (below
-  # -1.5 m/s^2, while the control already asks for -0.5 m/s^2 or more). In 124 hard-braking windows of the 52 stock routes version 4 peaked
-  # 0.5 m/s^2 weaker than the car's own cruise unit (lead deceleration of 3 m/s^2 or more); version 5 closes most of the gap and changes
-  # nothing outside hard braking. False = version 4 exactly. On in DEFAULT_PARAMS (the copy) and TUNED_PARAMS; a rollback is one line.
-  hard_brake_v5: bool = False
-
   # camera fusion (fusion.py): the target also follows a lead that the comma camera (CarControlSP.leadOne) or the car camera's in-lane
   # object shows. Off = the radar selector alone (the copy). Rule (12-19): a lead is followed only when two of the three sensors (radar,
   # comma camera, car camera) agree on it; a moving radar track in the path is followed on the radar alone.
   # fuse_car_camera: the car camera's object counts as a sensor;
   # fuse_take_s: how long a camera lead must be there before it is taken (s); fuse_far_take_m: how far a fused lead may be taken (the radar
-  # selector's own reach stays 120 m); beyond 120 m a lead needs a radar track and fuse_far_sensors sensors in agreement (2 or 3).
+  # selector's own reach stays 120 m); beyond 120 m a lead needs a radar track and a camera that agrees with it.
   fuse_cameras: bool = False
   fuse_car_camera: bool = False
   fuse_take_s: float = 0.3
   fuse_far_take_m: float = 120.0
-  fuse_far_sensors: int = 2
   # fuse_keep_s: how long a taken lead stays on its radar track after the cameras let go. fuse_stand_confirm: the radar selector's
   # takes of a standing radar track (never seen moving) need a camera that confirms an object in the way at its place (comma lead or
   # car camera object, slow or standing, in the lane); off = the copy's takes.
@@ -111,7 +104,7 @@ class StockAccParams:
   # lift-off: while the request is above 0 and falling and the law's own demand (its request, the net bound and the mode's bound; item 3's
   # anticipation not counted) is below -accel_liftoff_need m/s^2 for accel_liftoff_n frames (20 ms each; 1 = at once), the request falls to 0
   # within accel_liftoff_s seconds, like a lift-off from the gas (the rate is level / accel_liftoff_s, set where it starts, at least the
-  # table's; the reported JerkLowerLimit is that rate, at most 5.0); below 0 the tables' rate holds. A running lift-off holds while the demand
+  # table's, at most jerk_lower_max; the reported JerkLowerLimit is that rate); below 0 the tables' rate holds. A running lift-off holds while the demand
   # is below -(need - 0.1) (LIFT_HYST in law.py), so a demand hovering at the threshold does not switch between the two rates.
   # Without it the table's 1.0 m/s^3 (raw between -1.5 and 0) takes about 0.1 s for each 0.1 m/s^2 of level, and the raised accel_cap makes
   # that longer. Either of s, need = 0 is off. The lift-off CAN override item 3's gentle fall: the anticipation alone never starts it (it is
@@ -134,7 +127,7 @@ class StockAccParams:
   # stop); it is lifted to stop_plan x the constant deceleration that stops at the stop_d_floor gap when that needs more (safety); the room
   # for that stop is the gap minus stop_d_floor minus stop_lag_s x the closing speed (the car's reaction time).
   # stop_ref_shift: reference distance added behind a standing lead (falls to 0 at the lead speed stop_shift_v), so the car brakes
-  # earlier and stops as far back as before. stopreq_v: the speed at which StopReq is set
+  # earlier and stops as far back as before
   stop_end_a: float = 0.0
   stop_hi_a: float = 1.4
   stop_soft_v: float = 3.0
@@ -144,7 +137,6 @@ class StockAccParams:
   stop_lead_v: float = 1.0
   stop_ref_shift: float = 0.0
   stop_shift_v: float = 3.0
-  stopreq_v: float = 0.85
   # item 5, smoothness. Neither lever makes braking weaker or later than the law's own ramp (tuning.py).
   # rel_jerk > 0 on (soft release): while the brake is on (aReqValue < 0) and the request rises, the rise rate is at most
   # max(rel_jerk, depth / t) m/s^3, depth = the deepest request of this brake: the unit's own release limit (2.5-5 m/s^3 while the request
@@ -156,14 +148,15 @@ class StockAccParams:
   # the value 1 is retired). Mode 2: the planner's request is always one more upper bound on aReqRaw (before the law's ramp, so the hand-over
   # keeps the ramp's jerk limits): the literal minimum. It is a bound, never a floor, so the controller is never weaker than without it. This
   # keeps what only the network does (a slow-down for a curve, a red light, a stop sign).
-  # net_stop_hold: while the planner is in its stopping state (v < 0.3 m/s), StopReq is set below stopreq_v with no target and a request
-  # below 0, and released when the planner leaves stopping and the request is above 0.05, or on gas.
+  # net_stop_hold: while the planner is in its stopping state (v < 0.3 m/s), StopReq is set below 0.85 m/s (law.py V_STOPREQ) with no target and
+  # a request below 0, and released when the planner leaves stopping and the request is above 0.05, or on gas.
   net_mode: int = 0
   net_stop_hold: bool = False
   # item 7, the car's limit for the falling request (12-19, user's decision: margin below the car's own unit, whose highest JerkLowerLimit
-  # in a hard brake is 4.3, and openpilot's own 5.0): jerk_lower_max > 0 caps every JerkLowerLimit that the law reports AND the real fall rate
+  # in a hard brake is 4.3, and openpilot's own 5.0): jerk_lower_max caps every JerkLowerLimit that the law reports AND the real fall rate
   # of the request, on every path (the jerk table, the early gentle braking, the lift-off, urgent braking). The lift-off then takes
-  # level / jerk_lower_max seconds to reach 0 where its time is longer than accel_liftoff_s allows (above 1.0 m/s^2 of level at 4.0). 0 = off (the copy).
+  # level / jerk_lower_max seconds to reach 0 where its time is longer than accel_liftoff_s allows (above 1.0 m/s^2 of level at 4.0).
+  # The copy (0) does not use it; every other parameter set needs a value above 0 (at 0 its request could not fall).
   jerk_lower_max: float = 0.0
   # item 8, urgent braking (controller 4 only, see openpilot/sunnypilot/selfdrive/controls/lib/stock_acc_urgency.py): the planner sends
   # CarControlSP.urgency u (0 to 1) from the model's hardest planned braking. While u > 0 and the request falls below 0, the lower jerk limit is
@@ -223,9 +216,9 @@ class StockAccParams:
   comfort_max: float = 1.26  # m/s^2, ComfortBandUpper / ComfortBandLower field range (6 bits x 0.02)
 
 
-DEFAULT_PARAMS = StockAccParams(hard_brake_v5=True)  # law version 5 (user decision 12-18); hard_brake_v5=False = law version 4, the copy as frozen
+DEFAULT_PARAMS = StockAccParams()
 
-# the tuned controller's set (inherits hard_brake_v5 from the copy); the tuning features and their values come here (see the RULE above)
+# the tuned controller's set; the tuning features and their values come here (see the RULE above)
 TUNED_PARAMS = replace(
   DEFAULT_PARAMS,
   # following distance (user decision 12-20; 12-19 had 1/3 + 2/3, 1/2 + 1/2 and stock 4 alone for levels 2-4):
@@ -252,7 +245,7 @@ TUNED_PARAMS = replace(
   accel_launch_v=4.5,  # a launch from a stop is exempt below about 10 mph (user decision 12-19)
   accel_launch_snap=1.2,  # and uses the S curve of before (1.2): the standing start behind a lead is then as it was (10 mph at 6.8 s)
   # lift-off (12-19, the user's decision after the review of the raised cap): when the law's own demand is below -0.5 m/s^2 for 3 law frames
-  # (60 ms) while the request is above 0, the request falls to 0 within 0.25 s (rate = level / 0.25, 6 m/s^3 from 1.5; the field says 5.0 at most).
+  # (60 ms) while the request is above 0, the request falls to 0 within 0.25 s (rate = level / 0.25, at most jerk_lower_max).
   # Closed loop (28 braking scenes, 8-24 m/s): the request crosses 0 no later than before the raised cap (+0.02 s at most, in 1 scene); the 3 frames
   # cost 0.4 m of minimum gap on average against a lift-off at once (worst scene 0.7 m). Replay of 2.5 h of law frames (1.8 h with long control;
   # untracked/stockacc_build/accel_start/dip_an.py): a demand below -0.5 with a positive request began 13 times with the gated net bound and
@@ -444,14 +437,12 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "speed_profile": _choice("A", "B"),
   "gap3_profile": _choice("auto", "rise", "flat"),
   "hold_without_target": _bool(),
-  "hard_brake_v5": _bool(),
   "camera_stale_s": _float(0.2, 1.0),
   "gap_mix": _gap_mix(),
   "fuse_cameras": _bool(),
   "fuse_car_camera": _bool(),
   "fuse_take_s": _float(0.1, 1.0),
   "fuse_far_take_m": _float(120.0, 204.0),  # the radar's range (LONG_DIST 204 m)
-  "fuse_far_sensors": _int(2, 3),
   "fuse_keep_s": _float(0.5, 3.0),
   "fuse_stand_confirm": _bool(),
   # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and

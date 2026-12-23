@@ -15,7 +15,7 @@ import numpy as np
 from opendbc.sunnypilot.car.hyundai.tests import stock_acc_sim as S
 from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockAccel, StockLikeLaw, gap_policy, gap_policy_mix
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
@@ -34,7 +34,7 @@ BAND = tune()
 
 
 def edges(v, bar):
-  r = [gap_policy_mix(v, j, TUNED_PARAMS.gap_mix[j - 1], 'flat') for j in (1, 2, 3, 4)]
+  r = [gap_policy_mix(v, TUNED_PARAMS.gap_mix[j - 1], 'flat') for j in (1, 2, 3, 4)]
   return TN.band_edges(r[bar - 2], r[bar - 1], r[bar] if bar < 4 else 0.0, bar), r[bar - 1]
 
 
@@ -141,7 +141,7 @@ class TestWeight(unittest.TestCase):
     self.assertAlmostEqual(hi - ref, ref - lo, 6)
 
   def test_the_edges_are_the_midpoints_between_the_references(self):
-    r = [gap_policy_mix(self.v, j, TUNED_PARAMS.gap_mix[j - 1], 'flat') for j in (1, 2, 3, 4)]
+    r = [gap_policy_mix(self.v, TUNED_PARAMS.gap_mix[j - 1], 'flat') for j in (1, 2, 3, 4)]
     self.assertAlmostEqual(self.lo, 0.5 * (r[1] + r[2]), 6)
     self.assertAlmostEqual(self.hi, 0.5 * (r[2] + r[3]), 6)
     self.assertAlmostEqual(self.ref, r[2], 6)
@@ -291,7 +291,7 @@ def drive_both(lead, T, v0, bar, urgency=None, net=None):
   band, the law with it). net(t) = the planner's request as the law's net bound (math.inf = none), urgency(t) = the planner's urgency 0 to 1. Returns the
   outputs of both per step and the band's weight"""
   laws = [StockLikeLaw(dataclasses.replace(OFF, urgent=True)), StockLikeLaw(dataclasses.replace(BAND, urgent=True))]
-  cr = Cruise(enabled=True, long_active=True, set_speed=75.0 * M, gap=bar, main_on=True, set_speed_mph=75.0)
+  cr = Cruise(enabled=True, gap=bar, main_on=True, set_speed_mph=75.0)
   n = int(T / DT)
   x, v, a = 0.0, v0, 0.0
   buf = [0.0] * S.DELAY
@@ -461,7 +461,7 @@ class Stepper:
     self.w = []
 
   def run(self, n, d, rel=0.0, gas=False, enabled=True, main_on=True, net=math.inf, urgency=0.0, bar=None):
-    cr = Cruise(enabled=enabled, long_active=enabled, set_speed=75.0 * M, gap=bar or self.bar, main_on=main_on, set_speed_mph=75.0)
+    cr = Cruise(enabled=enabled, gap=bar or self.bar, main_on=main_on, set_speed_mph=75.0)
     for _ in range(n):
       ego = Ego(v_ego=self.v, v_wheels_rear=self.v, v_cluster_mph=self.v / M * 1.022, a_long_esp=0.0, gas_pressed=gas)
       o = self.law.update(1000.0 + self.t, Target(True, TargetSource.RADAR, 1, d, rel), ego, cr, raw_upper_bound(BAND, radar_stale=False, force_decel=False,
@@ -558,12 +558,17 @@ class TestAnticipationReference(unittest.TestCase):
     v0 = 29.0
     _, ref = edges(v0, bar)
     seen = []
-    real = TN.anticipation
+    v_ego = []
+    real, real_update = TN.anticipation, StockAccel.update
 
-    def spy(p, d, rel, v, ref_lead):
-      seen.append((v, rel, ref_lead))
-      return real(p, d, rel, v, ref_lead)
-    with mock.patch.object(TN, "anticipation", spy):
+    def update(self, **kw):
+      v_ego.append(kw['v'])
+      return real_update(self, **kw)
+
+    def spy(p, d, rel, ref_lead):
+      seen.append((v_ego[-1], rel, ref_lead))
+      return real(p, d, rel, ref_lead)
+    with mock.patch.object(TN, "anticipation", spy), mock.patch.object(StockAccel, "update", update):
       S.run(TUNED_PARAMS, lambda t: (ref * 1.4 + v0 * t - 1.5 * t, v0 - 1.5), 8.0, v0, gap=bar, set_mph=75.0)
     return seen
 
@@ -574,7 +579,7 @@ class TestAnticipationReference(unittest.TestCase):
       differs = 0
       for v, rel, ref_lead in seen:
         vl = max(v + rel, 0.0)
-        self.assertEqual(ref_lead, gap_policy_mix(vl, bar, TUNED_PARAMS.gap_mix[bar - 1], 'flat'), bar)
+        self.assertEqual(ref_lead, gap_policy_mix(vl, TUNED_PARAMS.gap_mix[bar - 1], 'flat'), bar)
         differs += ref_lead != gap_policy(vl, bar, 'flat')
       if bar > 1:
         self.assertGreater(differs, 100, bar)  # the pin has teeth: the car's own level would give another distance

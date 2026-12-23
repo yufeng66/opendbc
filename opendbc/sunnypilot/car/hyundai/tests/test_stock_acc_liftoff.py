@@ -10,7 +10,7 @@ aa595bd29). Rules proved here:
     planner's or the mode's bound beats the anticipation's gentle fall; a running lift-off holds to -(need - 0.1) (no flip-flop); gas ends it
   - the fall from the level reaches 0 in about accel_liftoff_s, but never faster than jerk_lower_max (4.0 m/s^3 since 12-19, the user's margin below
     the car's own 4.3): from 1.5 m/s^2 it takes 0.375 s, not 0.25 s; below 0 the rate is the table's; the reported JerkLowerLimit is the rate, at most
-    4.0. jerk_lower_max = 0 is the old behaviour (a fall of level / s up to 12.7 m/s^3, the report cut at 5.0)
+    4.0.
   - the closed loop: braking from the top of a climb (16 m/s, stopped car 70 m ahead) is no worse than before the raised cap
   - the live tune parses numbers, rejects everything else
 """
@@ -18,13 +18,12 @@ import dataclasses
 import math
 import unittest
 
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import DT, LIFT_JL_REPORT_MAX, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import DT, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.tests import stock_acc_sim as sim
 
 MPH = 0.44704
 CAP = TUNED_PARAMS.jerk_lower_max  # 4.0
-OLD_CAP = dataclasses.replace(TUNED_PARAMS, jerk_lower_max=0.0)  # before 12-19: the fall is level / accel_liftoff_s, the report at most 5.0
 N1 = dataclasses.replace(TUNED_PARAMS, accel_liftoff_n=1)  # no confirmation time: the first frame of the need starts the lift-off
 NO_LIFT = dataclasses.replace(TUNED_PARAMS, accel_liftoff_s=0.0, accel_liftoff_need=0.0)
 # the tuned set before aa595bd29: the S curve of 1.2, no start rule, the old cap, no launch exemption, no lift-off
@@ -89,13 +88,12 @@ class TestLaw(unittest.TestCase):
 
   def test_the_reported_field_never_exceeds_the_cap_and_the_fall_is_the_rate(self):
     """whatever the level and the time: during a lift-off JerkLowerLimit <= jerk_lower_max (4.0), and the request falls at the lift-off rate
-    (level / s, up to jerk_max and the cap): the report is the fall"""
-    self.assertEqual(LIFT_JL_REPORT_MAX, 5.0)
+    (level / s, up to the cap): the report is the fall"""
     for s in (0.15, 0.25, 0.5, 1.0):
       p = dataclasses.replace(N1, accel_liftoff_s=s)
       m, rows = fall(p, 28.0, n=60)
       level = rows[0][0]
-      rate = min(round(level / s, 1), p.jerk_max, CAP)
+      rate = min(round(level / s, 1), CAP)
       n = 0
       for prev, a, out in rows:
         if m.lift is False and prev <= 0.0:
@@ -109,14 +107,6 @@ class TestLaw(unittest.TestCase):
     p = dataclasses.replace(N1, accel_liftoff_s=0.6)  # 1.5 / 0.6 = 2.5
     _, rows = fall(p, 28.0, n=5)
     self.assertEqual(rows[0][2]["JerkLowerLimit"], 2.5)
-
-  def test_without_the_cap_it_is_the_old_behaviour(self):
-    """jerk_lower_max = 0: the fall is level / 0.25 s = 6.0 m/s^3 from 1.5 and the report is cut at 5.0, as deployed on 12-19"""
-    p = dataclasses.replace(OLD_CAP, accel_liftoff_n=1)
-    _, rows = fall(p, 28.0, n=10)
-    for prev, a, out in rows[:5]:
-      self.assertAlmostEqual(prev - a, 6.0 * DT, delta=0.005)
-      self.assertEqual(out["JerkLowerLimit"], LIFT_JL_REPORT_MAX)
 
   def test_it_does_not_overshoot_below_zero(self):
     _, on = fall(N1, 28.0)

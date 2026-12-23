@@ -46,7 +46,7 @@ class Rig:
     self.main = []  # the main model's request after the step
 
   def run(self, n, d, rel=0.0, net=math.inf, urgency=0.0, gas=False, enabled=True, moving=False, raw_max=None):
-    cr = Cruise(enabled=enabled, long_active=enabled, set_speed=75.0 * M, gap=self.bar, main_on=True, set_speed_mph=75.0)
+    cr = Cruise(enabled=enabled, gap=self.bar, main_on=True, set_speed_mph=75.0)
     o = None
     for _ in range(n):
       ego = Ego(v_ego=self.v, v_wheels_rear=self.v, v_cluster_mph=self.v / M * 1.022, a_long_esp=0.0, gas_pressed=gas)
@@ -69,7 +69,7 @@ def col(rig, k, start=0):
 def drive_pair(lead, T, v0, bar, params=(OFF, C4), urgency=None, net=None):
   """closed loop: one plant (the one of the first law), the laws fed with the same inputs. Returns per law: (areq, jerk_lower, raw) arrays"""
   laws = [StockLikeLaw(p) for p in params]
-  cr = Cruise(enabled=True, long_active=True, set_speed=75.0 * M, gap=bar, main_on=True, set_speed_mph=75.0)
+  cr = Cruise(enabled=True, gap=bar, main_on=True, set_speed_mph=75.0)
   n = int(T / DT)
   x, v, a = 0.0, v0, 0.0
   buf = [0.0] * S.DELAY
@@ -527,7 +527,7 @@ class TestNetworkAndAnticipation(unittest.TestCase):
     r.run(int(6.0 / DT), self.D, self.REL)
     n0 = len(r.log)
     law = r.law
-    cr = Cruise(enabled=True, long_active=True, set_speed=75.0 * M, gap=4, main_on=True, set_speed_mph=75.0)
+    cr = Cruise(enabled=True, gap=4, main_on=True, set_speed_mph=75.0)
     for _ in range(100):
       ego = Ego(v_ego=V, v_wheels_rear=V, v_cluster_mph=V / M * 1.022, a_long_esp=0.0)
       o = law.update(1000.0 + r.t, Target(True, TargetSource.RADAR, 1, self.D, self.REL), ego, cr, -0.33)
@@ -818,7 +818,7 @@ def Rig_off_scene():
 class TestFollow(unittest.TestCase):
   """StockLikeLaw._follow on made-up outputs of the pair (o: with the item) and of the twin (ou: without it)"""
   EGO = Ego(v_ego=V, v_wheels_rear=V)
-  CRUISE = Cruise(enabled=True, long_active=True, set_speed=75.0 * M, gap=4, main_on=True, set_speed_mph=75.0)
+  CRUISE = Cruise(enabled=True, gap=4, main_on=True, set_speed_mph=75.0)
 
   @staticmethod
   def out(a, jl=1.0, ju=0.5, raw=None, tag='x'):
@@ -970,7 +970,7 @@ class TestTheTwinFollowsTheLawsLifeCycle(unittest.TestCase):
 
   def test_the_stand_in_gap_level_is_no_gap_change_for_all_four_models(self):
     law = StockLikeLaw(C4)
-    cr = Cruise(enabled=True, long_active=True, set_speed=75.0 * M, gap=0, main_on=True, set_speed_mph=75.0)
+    cr = Cruise(enabled=True, gap=0, main_on=True, set_speed_mph=75.0)
     law.update(1000.0, Target(True, TargetSource.RADAR, 1, TestInTheLaw.D, TestInTheLaw.REL), Ego(v_ego=V, v_wheels_rear=V, v_cluster_mph=V / M), cr)
     models = (law.model, law.shadow, law.twin, law.twin_shadow)
     self.assertTrue(all(m is not None for m in models))

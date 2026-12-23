@@ -141,7 +141,6 @@ class StockLikeAcc:
     self._healthy_since = 0  # CAN time since which the inputs are healthy during an input fault, 0 = not healthy
     self._enabled_since = 0  # CAN time openpilot was engaged at, 0 = not engaged
     self.selector_target: Target = NO_TARGET  # the selector's output at the latest radar cycle, held between cycles
-    self.selector_cycle = 0  # RadarFrame.cycles at the latest selector call
     # the comma camera's lead (CarControlSP.leadOne) as the car controller step of the latest card step saw it: a reference only
     # (read in the after-send step, on a radar cycle). Only the fused selector (params.fuse_cameras) reads it; the copy never does.
     self.lead_ref = None
@@ -151,9 +150,7 @@ class StockLikeAcc:
     self.urgency = 0.0  # item 8: the urgency the latest law step used
     self._urgency_missing = False  # CarControlSP has no urgency field (logged once, then not read again)
     self._net_nan_logged = False
-    self.cruise = Cruise()  # cruise state of the latest car controller step
-    # the step's inputs kept by update() for update_after_send(): (can packets, CarState, car state of the step, self.cruise as
-    # it was when update() ran, i.e. before this step's car controller step; the selector reads that one)
+    # the step's inputs kept by update() for update_after_send(): (can packets, CarState, car state of the step)
     self._pending: tuple | None = None
     self.target: Target = NO_TARGET  # the held target: the selector's, or none while the radar is stale (cluster fields)
     # the target the law gets: the held target (raw track values; the law's input stage delays and cuts them like the unit's
@@ -202,7 +199,7 @@ class StockLikeAcc:
     if self._pending is not None:
       # update_after_send() did not run after the previous update (a caller without the hook): do that step's work now
       self.update_after_send()
-    self._pending = (can_packets, CS, CS_out, self.cruise)
+    self._pending = (can_packets, CS, CS_out)
 
   def update_after_send(self) -> None:
     """The work of the step's inputs (parsers, target selector), after card has sent its frames. Never raises."""
@@ -210,14 +207,14 @@ class StockLikeAcc:
     if pending is None:
       return
     try:
-      self.update_inputs(*pending[:3], cruise=pending[3])
+      self.update_inputs(*pending)
     except Exception as e:
       carlog.exception("stock-like cruise: after-send exception")
       self.latch_fault(f"after-send exception: {e!r}")
 
-  def update_inputs(self, can_packets, CS=None, CS_out=None, cruise: Cruise | None = None) -> None:
+  def update_inputs(self, can_packets, CS=None, CS_out=None) -> None:
     """CS: the CarState object, CS_out: the car state of this step (CarInterface.update has set CS.out to it already;
-    passed on its own for callers that have not). cruise: the cruise state the selector gets, None = self.cruise."""
+    passed on its own for callers that have not)."""
     if self.faulted:
       return
     try:
@@ -231,22 +228,22 @@ class StockLikeAcc:
     try:
       ego = Ego.from_car_state(CS, CS_out)
       for radar in self.inputs.new_radar_frames:  # normally one; two when a card step is late
-        self._select(radar, ego, self.cruise if cruise is None else cruise)
+        self._select(radar, ego)
         if self.faulted:
           break
     except Exception as e:
       carlog.exception("stock-like cruise: target selector exception")
       self.latch_fault(f"selector exception: {e!r}")
 
-  def _select(self, radar: RadarFrame, ego: Ego, cruise: Cruise) -> None:
+  def _select(self, radar: RadarFrame, ego: Ego) -> None:
     # once per complete radar cycle (of a CAN backlog of many cycles in one step, the newest RADAR_SNAPSHOTS_PER_UPDATE)
-    self.selector_cycle = radar.cycles
+    # (the selectors do not read the cruise state)
     cam = self.inputs.camera_frame
     if cam.age_s > self.params.camera_stale_s:
       cam = CamFrame()  # no camera confirmation from a stale object list
     if isinstance(self.selector, FusedTargetSelector):
       self.selector.comma_lead = read_comma_lead(self.lead_ref)
-    target = self.selector.update(radar.t_nanos * 1e-9, radar, cam, ego, cruise)
+    target = self.selector.update(radar.t_nanos * 1e-9, radar, cam, ego, Cruise())
     if not (math.isfinite(target.d_rel) and math.isfinite(target.v_rel)):
       self.latch_fault(f"target not finite: {target}")
       return
@@ -273,7 +270,6 @@ class StockLikeAcc:
 
     ego = Ego.from_car_state(CS)
     cruise = Cruise.from_car_control(CC, CS)
-    self.cruise = cruise
 
     target = NO_TARGET if self.radar_stale else self.selector_target
     if target != self.target:
@@ -393,10 +389,6 @@ class StockLikeAccCarController:
       carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "copy",
                    "params": dataclasses.asdict(params)})
       self.stock_acc = StockLikeAcc(CP, params=params)
-
-  @property
-  def stock_acc_active(self) -> bool:
-    return self.stock_acc is not None and not self.stock_acc.faulted
 
   def update_stock_acc(self, CC, CS, CC_SP=None) -> None:
     """Every car controller frame (100 Hz), after the lead data and the tuning state are updated. The law runs on

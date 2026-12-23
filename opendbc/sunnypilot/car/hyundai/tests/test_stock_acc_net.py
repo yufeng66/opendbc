@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from opendbc.car import structs
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, RadarFrame
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import LIFT_JL_REPORT_MAX, RESTART_A, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import RESTART_A, V_STOPREQ, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
@@ -474,7 +474,7 @@ class TestScenes(unittest.TestCase):
         tg = Target(True, TargetSource.RADAR, 3, d, -v)
         for r in (alone, item):
           r.step(accel=-2.5, v=v, target=tg, lead1=True)
-        fl = TN.soft_stop_floor(TUNED_PARAMS, d, -v, v, TUNED_PARAMS.stopreq_v)
+        fl = TN.soft_stop_floor(TUNED_PARAMS, d, -v, v, V_STOPREQ)
         if fl > -math.inf:
           seen += 1
           # (the law sees the target through its input stage, so its own floor differs a little from the one of the exact values)
@@ -553,8 +553,6 @@ class TestJerkFields(unittest.TestCase):
           continue
         d = o.a_req_value - prev
         lim = o.jerk_lower * DT if d < 0 else (o.jerk_upper * DT if prev < -0.0101 else max(o.jerk_upper, 1.0) * DT)
-        if d < 0 and o.jerk_lower >= LIFT_JL_REPORT_MAX:
-          lim = params.jerk_max * DT  # a lift-off: the field is clamped to 5.0 (a value already sent on this car), the fall is level / accel_liftoff_s
         n += 1
         if abs(d) > lim + 0.0101:
           bad += 1
@@ -700,7 +698,7 @@ class TestNeverWeaker(unittest.TestCase):
       tgt = Target(True, TargetSource.RADAR, 1, rng.uniform(3, 50), rng.uniform(-3, 3)) if rng.random() < 0.5 else NO_TARGET
       v = rng.uniform(0.0, 3.0)
       ego = Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v * 2.24)
-      cr = Cruise(enabled=True, long_active=True, set_speed=20.0, gap=3, main_on=True, set_speed_mph=45.0)
+      cr = Cruise(enabled=True, gap=3, main_on=True, set_speed_mph=45.0)
       self.assertEqual(l1.update(i * DT, tgt, ego, cr, 1.0), l2.update(i * DT, tgt, ego, cr, 1.0, net_stop=False))
 
 

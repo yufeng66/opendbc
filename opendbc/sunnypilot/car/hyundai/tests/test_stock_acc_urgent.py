@@ -36,7 +36,7 @@ MPH = 0.44704
 CAP = 4.0
 C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4's set
 C4_OFF = dataclasses.replace(C4, urgent=False)  # controller 4 with the kill switch {"urgent": false}
-NO_CAP = dataclasses.replace(C4, jerk_lower_max=0.0)  # before 12-19 (the lift-off falls at level / 0.25 s, up to 12.7)
+NO_CAP = dataclasses.replace(C4, jerk_lower_max=12.7)  # as before 12-19: the lift-off falls at level / 0.25 s, up to the field's range
 
 
 def model(params):
@@ -217,7 +217,7 @@ class TestLaw(unittest.TestCase):
       m.update = update
     for m in (law.model, law.shadow):
       watch(m)
-    cr = Cruise(enabled=True, long_active=True, set_speed=30.0, gap=3, main_on=True, set_speed_mph=70.0)
+    cr = Cruise(enabled=True, gap=3, main_on=True, set_speed_mph=70.0)
     law.update(1000.0, NO_TARGET, Ego(v_ego=20.0, v_wheels_rear=20.0, v_cluster_mph=45.0, a_long_esp=0.0), cr, net_bound=-2.0, urgency=0.7)
     self.assertEqual(seen, [0.7, 0.7])
 
@@ -311,7 +311,7 @@ class Scenes:
   def run(self, params, n=4000, stop_at=None):
     rng = self.rng
     law = StockLikeLaw(params)
-    cr_args = dict(enabled=True, long_active=True, gap=rng.choice([1, 2, 3]), main_on=True)
+    cr_args = dict(enabled=True, gap=rng.choice([1, 2, 3]), main_on=True)
     v = rng.uniform(2.0, 30.0)
     a = 0.0
     x, xl, vl = 0.0, rng.uniform(15.0, 120.0), rng.uniform(0.0, 25.0)
@@ -337,7 +337,7 @@ class Scenes:
       if d <= 0.5:  # the lead is passed or hit: a new one
         xl = x + rng.uniform(20.0, 120.0)
         vl = rng.uniform(0.0, 25.0)
-      cr = Cruise(set_speed=vset * MPH, set_speed_mph=float(round(vset)), **cr_args)
+      cr = Cruise(set_speed_mph=float(round(vset)), **cr_args)
       ego = Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH * 1.022, a_long_esp=a)
       o = law.update(t, tgt, ego, cr, raw_upper_bound(params, radar_stale=False, force_decel=False, planner_accel=0.0),
                      net_stop=False, net_bound=max(bound, params.accel_min), urgency=u)
@@ -374,7 +374,7 @@ class TestEveryPath(unittest.TestCase):
     self.assertGreater(worst_jl, 3.0)  # the run really brakes hard
 
   def test_a_mutation_without_the_cap_exceeds_it(self):
-    """the run above has teeth: the same scenes without jerk_lower_max go above 4.0 (lift-off at level / 0.25 s, up to 5.0 reported)"""
+    """the run above has teeth: the same scenes with a cap of 12.7 go above 4.0 (lift-off at level / 0.25 s)"""
     top = 0.0
     for seed in range(14):
       for kind in (NO_CAP, dataclasses.replace(NO_CAP, urgent_jl=4.0)):

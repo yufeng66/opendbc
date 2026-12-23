@@ -301,7 +301,7 @@ def ego(v):
 
 
 def cruise(gap):
-  return Cruise(enabled=True, long_active=True, main_on=True, gap=gap, set_speed_mph=90.0)
+  return Cruise(enabled=True, main_on=True, gap=gap, set_speed_mph=90.0)
 
 
 class TestLawAtBar4(unittest.TestCase):
@@ -314,7 +314,7 @@ class TestLawAtBar4(unittest.TestCase):
         for i in range(30):
           out = law.update(i * 0.02, tgt, ego(v), cruise(4))
         # tuned: gap_mix row 4 = 50 % stock 3 + 50 % stock 4 (12-20)
-        want = gap_policy(v, 4) if params is DEFAULT_PARAMS else gap_policy_mix(v, 4, TUNED_PARAMS.gap_mix[3], "flat")
+        want = gap_policy(v, 4) if params is DEFAULT_PARAMS else gap_policy_mix(v, TUNED_PARAMS.gap_mix[3], "flat")
         self.assertAlmostEqual(out.ref_distance, want, delta=0.06, msg=(params is DEFAULT_PARAMS, v))
         law3 = StockLikeLaw(params)
         for i in range(30):

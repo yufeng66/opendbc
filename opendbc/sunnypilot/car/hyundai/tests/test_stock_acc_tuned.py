@@ -12,10 +12,8 @@ import numpy as np
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.hyundai.values import CAR
-from opendbc.sunnypilot.car.hyundai.stock_acc import controller as stock_controller
 from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_mode, stock_like_acc_model
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
-from opendbc.sunnypilot.car.hyundai.stock_acc import law as stock_law
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, TUNABLE, TUNED_PARAMS, StockAccParams, \
                                                            apply_live_tune
@@ -166,37 +164,6 @@ class TestTunedSet(unittest.TestCase):
         for key, arr in out.items():
           self.assertTrue(np.array_equal(arr, expected[f"{name}_{key}"], equal_nan=True), f"{name}.{key}")
 
-  def test_live_tune_hard_brake_v5_off_gives_the_frames_of_version_4(self):
-    # controller 4 with every tuning off, no planner bound and {"hard_brake_v5": false}: the cruise frames, targets and state of the copy with the term off
-    # (version 4, the copy as it was frozen); the stored data of the freeze test is version 5, so the windows with hard braking differ from it
-    data = np.load(freeze.INPUTS)
-    expected = freeze.load_expected()
-    v4 = dataclasses.replace(DEFAULT_PARAMS, hard_brake_v5=False)
-    off = json.dumps({"hard_brake_v5": False, "gap_mix": IDENTITY, "gap3_profile": "auto", "fuse_cameras": False, **TUNING_OFF})
-    self.assertFalse(apply_live_tune(TUNED_PARAMS, off).hard_brake_v5)
-    ci = make_car("3", tune=off)
-    self.assertFalse(ci.CC.stock_acc.law.model.hard_brake)
-    self.assertFalse(make_car("3", tune='{"hard_brake_v5": false}').CC.stock_acc.law.model.hard_brake)
-    self.assertTrue(make_car("3").CC.stock_acc.law.model.hard_brake)
-
-    def tuned_off():
-      return make_car("3", tune=off)
-
-    def copy_v4():
-      with mock.patch.object(stock_controller, "DEFAULT_PARAMS", v4), mock.patch.object(stock_law, "DEFAULT_PARAMS", v4):
-        return make_car("1")
-    differs = []
-    for name in freeze.WINDOWS:
-      with mock.patch.object(freeze, "make_car", tuned_off):
-        a = freeze.pack_output(freeze.run_window(unbound(freeze.window_steps(data, name))))
-      with mock.patch.object(freeze, "make_car", copy_v4):
-        b = freeze.pack_output(freeze.run_window(unbound(freeze.window_steps(data, name))))
-      for key, arr in a.items():
-        self.assertTrue(np.array_equal(arr, b[key], equal_nan=True), f"{name}.{key}")
-      if not all(np.array_equal(arr, expected[f"{name}_{key}"], equal_nan=True) for key, arr in a.items()):
-        differs.append(name)
-    self.assertEqual(sorted(differs), ["approach", "lowspeed", "stop"])  # the three windows version 5 changed: here they are version 4 again
-
 
 class TestGapMix(unittest.TestCase):
   SPEEDS = (0.0, 3.0, 8.0, 12.0, 15.0, 20.0, 25.0, 30.0, 35.0)
@@ -205,7 +172,7 @@ class TestGapMix(unittest.TestCase):
     for v in self.SPEEDS:
       for prof in ("flat", "rise"):
         g = {lvl: gap_policy(v, lvl, prof) for lvl in (1, 2, 3, 4)}
-        mix = {lvl: gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], prof) for lvl in (1, 2, 3, 4)}
+        mix = {lvl: gap_policy_mix(v, TUNED_PARAMS.gap_mix[lvl - 1], prof) for lvl in (1, 2, 3, 4)}
         with self.subTest(v=v, profile=prof):
           self.assertEqual(mix[1], g[1])
           self.assertAlmostEqual(mix[2], 0.44 * g[1] + 0.56 * g[2], places=9)
@@ -228,12 +195,12 @@ class TestGapMix(unittest.TestCase):
     for mph, secs in want.items():
       v = mph * 0.44704
       for lvl, sec in zip((2, 3, 4), secs, strict=True):
-        self.assertAlmostEqual(gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], "flat") / v, sec, delta=0.01, msg=(mph, lvl))
+        self.assertAlmostEqual(gap_policy_mix(v, TUNED_PARAMS.gap_mix[lvl - 1], "flat") / v, sec, delta=0.01, msg=(mph, lvl))
 
   def test_identity_is_the_stock_distance(self):
     for v in self.SPEEDS:
       for lvl in (1, 2, 3, 4):
-        self.assertEqual(gap_policy_mix(v, lvl, IDENTITY_GAP_MIX[lvl - 1], "flat"), gap_policy(v, lvl, "flat"))
+        self.assertEqual(gap_policy_mix(v, IDENTITY_GAP_MIX[lvl - 1], "flat"), gap_policy(v, lvl, "flat"))
 
   def test_the_law_sends_the_mixed_reference_distance(self):
     for params, level in ((DEFAULT_PARAMS, 2), (TUNED_PARAMS, 1), (TUNED_PARAMS, 2), (TUNED_PARAMS, 3), (TUNED_PARAMS, 4)):
@@ -241,7 +208,7 @@ class TestGapMix(unittest.TestCase):
       ego = Ego(v_wheels_rear=20.0, v_cluster_mph=44.7, a_long_esp=0.0)
       cruise = Cruise(main_on=True, enabled=True, gap=level, set_speed_mph=60.0, set_speed_valid=True)
       out = law.update(1.0, Target(True, TargetSource.RADAR, 0, 60.0, 0.0), ego, cruise)
-      want = gap_policy_mix(20.0, level, params.gap_mix[level - 1], "flat")
+      want = gap_policy_mix(20.0, params.gap_mix[level - 1], "flat")
       with self.subTest(level=level, tuned=params is TUNED_PARAMS):
         self.assertAlmostEqual(out.ref_distance, want, places=9)
 
@@ -273,7 +240,7 @@ class TestGapMix(unittest.TestCase):
   def test_the_tuned_distance_is_shorter_at_levels_2_3_and_4_and_the_same_at_1(self):
     for v in (5.0, 15.0, 30.0):
       for lvl, shorter in ((1, False), (2, True), (3, True), (4, True)):
-        c, t = gap_policy(v, lvl, "flat"), gap_policy_mix(v, lvl, TUNED_PARAMS.gap_mix[lvl - 1], "flat")
+        c, t = gap_policy(v, lvl, "flat"), gap_policy_mix(v, TUNED_PARAMS.gap_mix[lvl - 1], "flat")
         self.assertTrue(t < c if shorter else t == c, (v, lvl, c, t))
 
   def test_live_tune_of_the_mix(self):
@@ -291,7 +258,7 @@ class TestGapMix(unittest.TestCase):
         self.assertEqual(len(cm.records), 1)
 
   def test_a_wrong_mix_is_a_start_failure_not_a_crash(self):
-    bad = dataclasses.replace(DEFAULT_PARAMS, gap_mix=((1.0, 0.0, 0.0, 0.0),) * 3)
+    bad = dataclasses.replace(TUNED_PARAMS, gap_mix=((1.0, 0.0, 0.0, 0.0),) * 3)
     with self.assertRaises(ValueError):
       StockLikeLaw(bad)
 

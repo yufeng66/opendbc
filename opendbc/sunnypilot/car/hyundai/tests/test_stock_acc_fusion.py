@@ -30,9 +30,8 @@ def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True):
                     state=3, state_raw=3, state_alt=0, track_quality=q)
 
 
-def cam_obj(d, y=0.0, v=0.0, status=CAM_INLANE, slot=0):
-  return CamObject(slot=slot, t_nanos=1, status=status, age=10, d_rel=d, y_rel=y, v_rel=v, long_dist_raw=0, lat_dist_raw=0,
-                   rel_speed_raw=0, byte_2=0, byte_3=0)
+def cam_obj(d, y=0.0, v=0.0, status=CAM_INLANE):
+  return CamObject(status=status, d_rel=d, y_rel=y, v_rel=v)
 
 
 def lead(d, v=-3.0, y=0.0, prob=0.9, radar=False, present=True):
@@ -204,13 +203,6 @@ class TestFarRule(unittest.TestCase):
     r, trk = self.far()
     self.assertFalse(any(t.present for t in r.run(10, tracks=[trk], cams=[cam_obj(self.FAR * 0.8, status=0x23)])))  # not in the lane
 
-  def test_three_sensors_needed_with_fuse_far_sensors_3(self):
-    params = dataclasses.replace(TUNED_PARAMS, fuse_far_sensors=3)
-    r, trk = self.far(params=params)
-    self.assertFalse(any(t.present for t in r.run(10, tracks=[trk], ld=lead(self.FAR))))
-    r, trk = self.far(params=params)
-    self.assertTrue(r.run(10, tracks=[trk], ld=lead(self.FAR), cams=[cam_obj(self.FAR * 0.85)])[-1].present)
-
   def test_the_reach_is_a_parameter(self):
     params = dataclasses.replace(TUNED_PARAMS, fuse_far_take_m=120.0)  # the copy's reach
     r, trk = self.far(params=params)
@@ -367,13 +359,6 @@ class TestReviewFixes(unittest.TestCase):
     self.assertTrue(all(t.present and t.track_id == 8 and t.v_rel == -2.0 for t in out[10:]), out[-1])
     self.assertFalse(any(t.track_id == 657 for t in out))
 
-  def test_a_standing_candidate_nearer_than_a_moving_lead_is_not_taken_when_the_skip_is_on(self):
-    # the camera lead claims a speed that looks standing and matches the clutter: with CLUTTER_SKIP_CONFIRMED the pick keeps the moving lead
-    with mock.patch(FUSION + ".CLUTTER_SKIP_CONFIRMED", True):
-      r = Run()
-      out = r.run(40, tracks=[self.real(), self.CLUTTER()], ld=lead(66.0, v=-27.5), v=28.0)
-    self.assertTrue(all(t.present and t.track_id == 8 for t in out[10:]), out[-1])
-
   def test_a_standing_radar_track_that_a_camera_confirmed_is_followed_in_front_of_a_moving_lead(self):
     # radar + comma camera agree on the standing track (the user's rule: two of three sensors see it, then react): followed, whatever is beyond
     out = Run().run(40, tracks=[self.real(), self.CLUTTER()], ld=lead(66.0, v=-27.5), v=28.0)
@@ -502,7 +487,7 @@ class TestReviewFixes(unittest.TestCase):
     ci = make_car("3")
     acc = ci.CC.stock_acc
     with mock.patch.object(FusedTargetSelector, "_fuse", side_effect=RuntimeError("boom")), self.assertLogs("carlog", "ERROR"):
-      acc._select(RadarFrame(t_nanos=T0, tracks=()), Ego(v_ego=25.0), Cruise())
+      acc._select(RadarFrame(t_nanos=T0, tracks=()), Ego(v_ego=25.0))
     self.assertFalse(acc.faulted)
 
   def test_an_absurd_relative_speed_or_a_distance_below_1_m_is_a_read_error(self):
@@ -855,19 +840,6 @@ class TestFourthReview(unittest.TestCase):
       out = ramp(60)
       self.assertFalse(all(o.present and o.track_id == 7 for o in out[10:30]))
 
-  def test_radard_vouches_only_for_a_track_at_its_own_lateral_place(self):
-    # radard's lead is a parked car on the shoulder (y 1.9, matched to its own track A); a standing clutter track C in the lane is within
-    # the distance window of it: it is not that car
-    C = rtrack(3, 71.5, y=0.1, v=-28.0, motion=1, lane=2, q=90)
-    A = rtrack(5, 70.0, y=2.6, v=-28.0, motion=1, lane=0, q=90)
-    M = rtrack(4, 100.0, y=0.2, v=-8.0, motion=2, lane=2, q=90)
-    with mock.patch(FUSION + ".CLUTTER_SKIP_CONFIRMED", True):
-      out = Run().run(60, tracks=[C, A, M], ld=lead(70.0, v=-27.5, y=1.9, radar=True), v=28.0)
-      self.assertEqual(out[-1].track_id, 4)
-      # the same lead at the clutter's own place vouches for it: a stopped car, followed
-      out = Run().run(60, tracks=[C, M], ld=lead(71.0, v=-27.5, y=0.3, radar=True), v=28.0)
-      self.assertEqual(out[-1].track_id, 3)
-
   def test_a_much_slower_nearer_car_is_not_merged_into_a_farther_radar_lead(self):
     # a radar lead at 100 m moving away (+5 m/s); two cameras see a car at 82 m closing at 10 m/s: within the 35 % window by distance
     r, out = Run(), []
@@ -981,10 +953,10 @@ class TestThirdReview(unittest.TestCase):
     # with the veto off (fuse_stand_confirm = 0) the floor does not run; with it on, it runs warm at every speed, but is used only while vetoed
     off = Run(dataclasses.replace(TUNED_PARAMS, fuse_stand_confirm=False))
     off.run(5, tracks=[S, M], cams=cams, v=10.0)
-    self.assertFalse(off.sel.floor_on)
+    self.assertIsNone(off.sel.floor_sel.t_last)
     r = Run()
     out = r.run(5, tracks=[rtrack(3, 30.0, y=0.2, v=-2.0, motion=1, lane=2, q=90), M], cams=[cam_obj(30.0, y=0.2, v=-2.0, status=0x23)], v=2.0)
-    self.assertTrue(r.sel.floor_on)  # warm at 2 m/s ...
+    self.assertIsNotNone(r.sel.floor_sel.t_last)  # warm at 2 m/s ...
     self.assertEqual(out[-1].track_id, 3)  # ... but the veto is off: the radar selector's own target
 
   def test_the_floor_is_warm_at_the_border_and_the_veto_does_not_flap(self):
@@ -1014,15 +986,12 @@ class TestThirdReview(unittest.TestCase):
     out = r.run(10, tracks=[S(2.6), M(2.6)], cams=[cam_obj(30.0, y=0.2, v=-2.6, status=0x23)], v=2.6)
     self.assertEqual(out[-1].track_id, 3)
 
-  def test_a_stopped_car_that_radard_matched_is_not_clutter_in_front_of_a_moving_track(self):
+  def test_a_stopped_car_that_a_camera_confirms_is_not_clutter_in_front_of_a_moving_track(self):
     S = rtrack(3, 70.0, y=0.2, v=-28.0, motion=1, lane=2, q=90)
     M = rtrack(4, 100.0, y=1.2, v=-8.0, motion=2, lane=2, q=90)
-    with mock.patch(FUSION + ".CLUTTER_SKIP_CONFIRMED", True):
-      out = Run().run(60, tracks=[S, M], ld=lead(70.5, v=-27.0, y=0.2, radar=True), v=28.0)
-      self.assertEqual((out[-1].track_id, out[-1].d_rel), (3, 70.0))
-      # a vision lead (radar = False) that claims a standing speed does not lift the clutter rule: the moving lead stays
-      out = Run().run(60, tracks=[S, M], ld=lead(70.5, v=-27.0, y=0.2, radar=False), v=28.0)
-      self.assertEqual(out[-1].track_id, 4)
+    for radar in (True, False):  # radard matched the track, or the model's own lead at its place
+      out = Run().run(60, tracks=[S, M], ld=lead(70.5, v=-27.0, y=0.2, radar=radar), v=28.0)
+      self.assertEqual((out[-1].track_id, out[-1].d_rel), (3, 70.0), radar)
 
   def test_a_first_sighting_after_a_stall_counts_at_most_a_tenth_of_a_second(self):
     r = Run()
@@ -1395,22 +1364,21 @@ class TestParams(unittest.TestCase):
     self.assertFalse(DEFAULT_PARAMS.fuse_car_camera)
     self.assertEqual(DEFAULT_PARAMS.fuse_far_take_m, 120.0)  # the copy's reach
     self.assertTrue(TUNED_PARAMS.fuse_cameras and TUNED_PARAMS.fuse_car_camera)
-    self.assertEqual((TUNED_PARAMS.fuse_take_s, TUNED_PARAMS.fuse_far_take_m, TUNED_PARAMS.fuse_far_sensors), (0.3, 200.0, 2))
+    self.assertEqual((TUNED_PARAMS.fuse_take_s, TUNED_PARAMS.fuse_far_take_m), (0.3, 200.0))
     self.assertEqual((TUNED_PARAMS.fuse_keep_s, TUNED_PARAMS.fuse_stand_confirm), (1.5, True))
     self.assertEqual((DEFAULT_PARAMS.fuse_keep_s, DEFAULT_PARAMS.fuse_stand_confirm), (1.5, False))  # the copy never reads them
 
   def test_live_tune_of_the_fusion(self):
-    text = json.dumps(dict(fuse_cameras=False, fuse_take_s=0.5, fuse_far_take_m=150, fuse_far_sensors=3, fuse_car_camera=False,
+    text = json.dumps(dict(fuse_cameras=False, fuse_take_s=0.5, fuse_far_take_m=150, fuse_car_camera=False,
                            fuse_keep_s=2.0, fuse_stand_confirm=False))
     out = apply_live_tune(TUNED_PARAMS, text)
-    self.assertEqual((out.fuse_cameras, out.fuse_take_s, out.fuse_far_take_m, out.fuse_far_sensors, out.fuse_car_camera, out.fuse_keep_s,
-                      out.fuse_stand_confirm), (False, 0.5, 150.0, 3, False, 2.0, False))
+    self.assertEqual((out.fuse_cameras, out.fuse_take_s, out.fuse_far_take_m, out.fuse_car_camera, out.fuse_keep_s,
+                      out.fuse_stand_confirm), (False, 0.5, 150.0, False, 2.0, False))
 
   def test_bad_values_are_ignored_with_one_error_line(self):
     for key, value in (("fuse_take_s", 0.0), ("fuse_take_s", 5.0), ("fuse_take_s", "x"), ("fuse_far_take_m", 100.0), ("fuse_far_take_m", 400.0),
                        ("fuse_far_take_m", 210.0),
                        ("fuse_keep_s", 0.1), ("fuse_keep_s", 5.0), ("fuse_stand_confirm", 1),
-                       ("fuse_far_sensors", 1), ("fuse_far_sensors", 4), ("fuse_far_sensors", 2.5), ("fuse_far_sensors", True),
                        ("fuse_cameras", 1), ("fuse_car_camera", "yes")):
       with self.subTest(key=key, value=value), self.assertLogs("carlog", "ERROR") as cm:
         out = apply_live_tune(TUNED_PARAMS, '{"%s": %s}' % (key, repr(value).replace("'", '"').lower() if isinstance(value, (bool, str)) else value))
@@ -1419,7 +1387,7 @@ class TestParams(unittest.TestCase):
         self.assertEqual(cm.records[0].msg["key"], key)
 
   def test_every_new_field_is_tunable_and_its_defaults_pass_the_check(self):
-    for key in ("fuse_cameras", "fuse_car_camera", "fuse_take_s", "fuse_far_take_m", "fuse_far_sensors", "fuse_keep_s", "fuse_stand_confirm"):
+    for key in ("fuse_cameras", "fuse_car_camera", "fuse_take_s", "fuse_far_take_m", "fuse_keep_s", "fuse_stand_confirm"):
       self.assertIn(key, TUNABLE)
       for params in (DEFAULT_PARAMS, TUNED_PARAMS):
         self.assertEqual(TUNABLE[key](getattr(params, key)), getattr(params, key))

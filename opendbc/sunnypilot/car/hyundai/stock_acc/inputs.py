@@ -26,7 +26,7 @@ CAMERA_SLOT_PREFIXES = ("1_", "2_")
 CAMERA_STATUS_IN_LANE = 0x2D  # only in the first slot of 0x180
 
 # Car camera field scales: a fit of logged frames against the radar (untracked/c3x_logs_2026-12-17/analysis_carcam/common.py,
-# vfit.txt). The relative speed fit is suspect (odd offset; wraps beyond about -23 m/s closing): raw values are kept too.
+# vfit.txt). The relative speed fit is suspect (odd offset; wraps beyond about -23 m/s closing).
 CAMERA_DIST_SCALE = 0.05244
 CAMERA_DIST_OFFSET = -0.17
 CAMERA_LAT_SCALE = 0.0941  # left positive
@@ -100,37 +100,13 @@ class RadarFrame:
     """the age the mode judges the radar by: the older of the last complete cycle and the oldest frame"""
     return max(self.age_s, self.frames_age_s)
 
-  @property
-  def valid_tracks(self) -> tuple[RadarTrack, ...]:
-    return tuple(trk for trk in self.tracks if trk.valid)
-
-  @property
-  def n_valid(self) -> int:
-    return sum(1 for trk in self.tracks if trk.valid)
-
 
 @dataclass(frozen=True, slots=True)
 class CamObject:
-  slot: int  # 0 = 0x180 first slot, 1 = 0x180 second, 2 = 0x181 first, 3 = 0x181 second
-  t_nanos: int  # CAN time of the frame
   status: int  # raw: 0 empty, 0x2d in-lane object (slot 0 only), 0x23 other object
-  age: int  # raw: frames, saturates at 255
   d_rel: float  # m (fit)
   y_rel: float  # m, left positive (fit)
   v_rel: float  # m/s (fit, suspect)
-  long_dist_raw: int
-  lat_dist_raw: int
-  rel_speed_raw: int
-  byte_2: int  # raw, meaning unknown
-  byte_3: int  # raw, meaning unknown
-
-  @property
-  def present(self) -> bool:
-    return self.status != 0
-
-  @property
-  def in_lane(self) -> bool:
-    return self.slot == 0 and self.status == CAMERA_STATUS_IN_LANE
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,19 +121,12 @@ class CamFrame:
 class Ego:
   v_ego: float = 0.0  # m/s
   a_ego: float = 0.0  # m/s^2
-  yaw_rate: float = 0.0  # rad/s, left positive
   yaw_rate_deg: float = 0.0  # deg/s, left positive, as sent (ESP12)
-  steering_angle_deg: float = 0.0
   gas_pressed: bool = False
-  brake_pressed: bool = False
-  standstill: bool = False
-  left_blinker: bool = False
-  right_blinker: bool = False
   # inputs of the control law, decoded as in its study (stockacc_accel/build.py, lib.py): CarState.stock_acc_chassis, bus 1
   v_wheels_rear: float = 0.0  # m/s, mean of WHL_SPD11 WHL_SPD_RL and WHL_SPD_RR (km/h) / 3.6
   v_cluster_mph: float = 0.0  # mph, CLU11 CF_Clu_Vanz + CF_Clu_VanzDecimal (converted from km/h on a metric cluster: untested)
   a_long_esp: float = 0.0  # m/s^2, ESP12 LONG_ACCEL
-  driver_braking: bool = False  # TCS13 DriverBraking
   a_long_esp_valid: bool = True  # ESP12 LONG_ACCEL_STAT and LONG_ACCEL_DIAG both clear (STAT = 1 in the first 0.4-0.5 s of a drive, raw value 0)
 
   @staticmethod
@@ -165,22 +134,17 @@ class Ego:
     # out: the CarState of this step, for callers where CS.out is not yet set to it
     out = CS.out if out is None else out
     yaw_rate_deg = float(getattr(CS, "adrv_yaw_rate", 0.0))
-    whl_rl, whl_rr, vanz, long_accel, driver_braking = getattr(CS, "stock_acc_chassis", (0.0, 0.0, 0.0, 0.0, 0.0))
+    whl_rl, whl_rr, vanz, long_accel = getattr(CS, "stock_acc_chassis", (0.0, 0.0, 0.0, 0.0))
     v_cluster_mph = vanz * CV.KPH_TO_MPH if getattr(CS, "is_metric", False) else vanz
     a_long_esp_valid = bool(getattr(CS, "stock_acc_ax_valid", True))
-    return Ego(v_ego=float(out.vEgo), a_ego=float(out.aEgo), yaw_rate=math.radians(yaw_rate_deg), yaw_rate_deg=yaw_rate_deg,
-               steering_angle_deg=float(out.steeringAngleDeg), gas_pressed=bool(out.gasPressed), brake_pressed=bool(out.brakePressed),
-               standstill=bool(out.standstill), left_blinker=bool(out.leftBlinker), right_blinker=bool(out.rightBlinker),
+    return Ego(v_ego=float(out.vEgo), a_ego=float(out.aEgo), yaw_rate_deg=yaw_rate_deg, gas_pressed=bool(out.gasPressed),
                v_wheels_rear=(whl_rl / 3.6 + whl_rr / 3.6) / 2, v_cluster_mph=float(v_cluster_mph), a_long_esp=float(long_accel),
-               driver_braking=bool(driver_braking), a_long_esp_valid=a_long_esp_valid)
+               a_long_esp_valid=a_long_esp_valid)
 
 
 @dataclass(frozen=True, slots=True)
 class Cruise:
   enabled: bool = False  # openpilot engaged (CC.enabled)
-  long_active: bool = False  # CC.longActive
-  override: bool = False  # CC.cruiseControl.override (gas override)
-  set_speed: float = 0.0  # m/s (hudControl.setSpeed)
   gap: int = 0  # 1-4, hudControl.leadDistanceBars
   main_on: bool = False
   set_speed_mph: float = 0.0  # the set speed of the sent SCC12 VSetDis, in mph (below)
@@ -196,8 +160,7 @@ class Cruise:
     vsetdis = (int(math.floor(set_speed_in_units + 0.5)) & 0xFF) if main_on else 0
     # unset: openpilot's V_CRUISE_UNSET (255 km/h) as hudControl.setSpeed; the highest valid set speed is V_CRUISE_MAX (145 km/h)
     set_speed_valid = CC.hudControl.setSpeed * CV.MS_TO_KPH < SET_SPEED_UNSET_KPH
-    return Cruise(enabled=bool(CC.enabled), long_active=bool(CC.longActive), override=bool(CC.cruiseControl.override),
-                  set_speed=float(CC.hudControl.setSpeed), gap=int(CC.hudControl.leadDistanceBars), main_on=main_on,
+    return Cruise(enabled=bool(CC.enabled), gap=int(CC.hudControl.leadDistanceBars), main_on=main_on,
                   set_speed_mph=vsetdis * CV.KPH_TO_MPH if is_metric else float(vsetdis), set_speed_valid=bool(set_speed_valid))
 
 
@@ -288,24 +251,20 @@ class CameraObjectParser:
     parser = self.parser
     objects = []
     ts = []
-    for m, (name, _) in enumerate(CAMERA_MSGS):
+    for name, _ in CAMERA_MSGS:
       t_msg = parser.ts_nanos[name]["COUNTER"]
       ts.append(t_msg)
       if t_msg == 0:
         continue
       msg = parser.vl[name]
-      for j, prefix in enumerate(CAMERA_SLOT_PREFIXES):
+      for prefix in CAMERA_SLOT_PREFIXES:
         status = int(msg[f"{prefix}STATUS"])
         if status == 0:
           continue
-        dist_raw = int(msg[f"{prefix}LONG_DIST_RAW"])
-        lat_raw = int(msg[f"{prefix}LAT_DIST_RAW"])
-        vrel_raw = int(msg[f"{prefix}REL_SPEED_RAW"])
         objects.append(CamObject(
-          slot=m * 2 + j, t_nanos=t_msg, status=status, age=int(msg[f"{prefix}AGE"]),
-          d_rel=dist_raw * CAMERA_DIST_SCALE + CAMERA_DIST_OFFSET, y_rel=lat_raw * CAMERA_LAT_SCALE,
-          v_rel=vrel_raw * CAMERA_VREL_SCALE + CAMERA_VREL_OFFSET, long_dist_raw=dist_raw, lat_dist_raw=lat_raw,
-          rel_speed_raw=vrel_raw, byte_2=int(msg[f"{prefix}BYTE_2"]), byte_3=int(msg[f"{prefix}BYTE_3"]),
+          status=status, d_rel=int(msg[f"{prefix}LONG_DIST_RAW"]) * CAMERA_DIST_SCALE + CAMERA_DIST_OFFSET,
+          y_rel=int(msg[f"{prefix}LAT_DIST_RAW"]) * CAMERA_LAT_SCALE,
+          v_rel=int(msg[f"{prefix}REL_SPEED_RAW"]) * CAMERA_VREL_SCALE + CAMERA_VREL_OFFSET,
         ))
     self.frame = CamFrame(t_nanos_180=ts[0], t_nanos_181=ts[1], objects=tuple(objects))
 

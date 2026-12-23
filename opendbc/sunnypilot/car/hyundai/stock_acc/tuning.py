@@ -46,7 +46,7 @@ def launch_weight(p: StockAccParams, v: float) -> float:
   return min(max((p.accel_launch_v + LAUNCH_FADE_V - v) / LAUNCH_FADE_V, 0.0), 1.0)
 
 
-def anticipation(p: StockAccParams, d: float, rel: float, v: float, ref_lead: float) -> float:
+def anticipation(p: StockAccParams, d: float, rel: float, ref_lead: float) -> float:
   """Item 3. Request that closes the gap to the reference distance of the lead's own speed with a constant deceleration:
   need = c^2 / (2 s), c the closing speed, s = max(d - ref_lead, ant_dmin).
   No request below ant_start, fading in up to twice that need. Returns inf when off or not closing. The caller takes min(law, this)."""

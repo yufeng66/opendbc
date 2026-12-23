@@ -8,6 +8,7 @@ import random
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -26,6 +27,11 @@ def as_given(m):
   """the law on the d / rel values as given: the input stage (tested on its own) is passed over"""
   m._input_stage = lambda target, d, rel: (d, rel)
   return m
+
+
+def version_4():
+  """law version 4: version 5's hard-braking term adds nothing"""
+  return mock.patch.object(L, "HARD_GAIN", 0.0)
 
 
 def run(m, n, **kw):
@@ -253,8 +259,9 @@ class TestLawBranches(unittest.TestCase):
 
   def test_floors_by_speed(self):
     for v, panda, floor in ((10.0, True, -3.5), (10.0, False, -4.3), (25.0, False, -3.55), (16.0, False, -3.925)):
-      m = StockAccel(panda_floor=panda)
-      o = run(m, 1, v=v, vclu_mph=v / MPH, vset_mph=v / MPH, target=True, d=8.0, rel=-12.0)[0]
+      m = StockAccel()
+      with mock.patch.object(L, "A_FLOOR_PANDA", L.A_FLOOR_PANDA if panda else -math.inf):
+        o = run(m, 1, v=v, vclu_mph=v / MPH, vset_mph=v / MPH, target=True, d=8.0, rel=-12.0)[0]
       self.assertEqual(o["aReqRaw"], round(floor, 2), msg=(v, panda))
     # the cap: amax(v)
     m = StockAccel()
@@ -362,18 +369,18 @@ class TestLawBranches(unittest.TestCase):
     self.assertEqual(o["status"], 2)
 
 
-def ego(v=20.0, vclu=None, ax=0.0, gas=False, brake=False):
-  return Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH if vclu is None else vclu, a_long_esp=ax, gas_pressed=gas, driver_braking=brake)
+def ego(v=20.0, vclu=None, ax=0.0, gas=False):
+  return Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH if vclu is None else vclu, a_long_esp=ax, gas_pressed=gas)
 
 
 def cruise(enabled=True, main_on=True, gap=2, vset_mph=60.0):
-  return Cruise(enabled=enabled, long_active=enabled, main_on=main_on, gap=gap, set_speed_mph=vset_mph)
+  return Cruise(enabled=enabled, main_on=main_on, gap=gap, set_speed_mph=vset_mph)
 
 
 class TestHardBrakeV5(unittest.TestCase):
-  """Law version 5 (StockAccParams.hard_brake_v5, user decision 12-18): when the car brakes hard, the distance control adds
+  """Law version 5 (user decision 12-18): when the car brakes hard, the distance control adds
   HARD_GAIN * (ego acceleration - HARD_AXF0), weighted by the control's own request (0 above HARD_GATE_LO, 1 below HARD_GATE_HI). It must
-  act in hard braking, do nothing in following, approach and speed control, and be off exactly when the parameter is off."""
+  act in hard braking and do nothing in following, approach and speed control."""
 
   @staticmethod
   def both(d, rel, v, gap, al, axf):
@@ -382,11 +389,6 @@ class TestHardBrakeV5(unittest.TestCase):
 
   def test_constants(self):
     self.assertEqual((L.HARD_AXF0, L.HARD_GAIN, L.HARD_GATE_LO, L.HARD_GATE_HI), (-1.5, 0.5, -0.5, -1.5))
-    self.assertFalse(StockAccParams().hard_brake_v5)  # the field's own default is off (the rule for every feature)
-    from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS
-    self.assertTrue(DEFAULT_PARAMS.hard_brake_v5)  # the copy runs law version 5
-    self.assertTrue(TUNED_PARAMS.hard_brake_v5)  # and the tuned set inherits it
-    self.assertIn("hard_brake_v5", TUNABLE)
 
   def test_acts_in_hard_braking(self):
     # a lead 3 m/s slower and braking at 2.5 m/s^2, 14 m ahead at 18 m/s, the car already decelerating
@@ -422,30 +424,25 @@ class TestHardBrakeV5(unittest.TestCase):
       self.assertGreater(off, L.HARD_GATE_LO)
       self.assertEqual(on, off)
     # speed control (no target): the whole law is the same frame by frame, also with the car decelerating hard
-    a, b = StockAccel(hard_brake=False), StockAccel(hard_brake=True)
+    a, b = StockAccel(), StockAccel()
     for k in range(100):
       kw = dict(engaged=True, v=20.0, vclu_mph=45.0, ax=-3.0 if k > 20 else 0.0, vset_mph=40.0, gap_level=2, target=False, d=0.0, rel=0.0)
-      self.assertEqual(a.update(**kw), b.update(**kw), k)
+      with version_4():
+        off = a.update(**kw)
+      self.assertEqual(off, b.update(**kw), k)
 
-  def test_off_is_version_4_exactly(self):
+  def test_the_term_only_ever_deepens_the_request(self):
     from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS
-    off_params = replace(DEFAULT_PARAMS, hard_brake_v5=False)
-    ref = StockAccel(hold_without_target=True)  # the reference model: the default arguments (hard_brake False)
-    law = StockLikeLaw(off_params)
-    self.assertFalse(law.model.hard_brake)
-    self.assertTrue(StockLikeLaw(DEFAULT_PARAMS).model.hard_brake)
-    self.assertFalse(StockLikeLaw(StockAccParams()).model.hard_brake)
-    on = StockLikeLaw(DEFAULT_PARAMS)
+    off, on = StockLikeLaw(DEFAULT_PARAMS), StockLikeLaw(DEFAULT_PARAMS)
     differ = 0
     for i, (d, rel, axf) in enumerate(self.scripted()):
       e = ego(v=18.0, ax=axf)
       tgt = Target(True, TargetSource.RADAR, 3, d, rel)
-      o_ref = ref.update(engaged=True, v=18.0, vclu_mph=18.0 / MPH, ax=axf, vset_mph=60.0, gap_level=1, target=True, d=d, rel=rel)
-      o_off = law.update(i * 0.02, tgt, e, cruise(gap=1))
+      with version_4():
+        o_off = off.update(i * 0.02, tgt, e, cruise(gap=1))
       o_on = on.update(i * 0.02, tgt, e, cruise(gap=1))
-      self.assertEqual((o_off.a_req_raw, o_off.a_req_value, o_off.jerk_lower), (o_ref["aReqRaw"], o_ref["aReqValue"], o_ref["JerkLowerLimit"]), i)
       differ += o_on.a_req_value != o_off.a_req_value
-      self.assertLessEqual(o_on.a_req_value, o_off.a_req_value + 1e-12, i)  # it only ever deepens the request
+      self.assertLessEqual(o_on.a_req_value, o_off.a_req_value + 1e-12, i)
     self.assertGreater(differ, 50)  # the scripted hard braking does show the term
 
   @staticmethod
@@ -484,13 +481,14 @@ class TestHardBrakeV5(unittest.TestCase):
         gmin = min(gmin, d)
       return lo, gmin
     from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS
-    v4 = replace(DEFAULT_PARAMS, hard_brake_v5=False)
-    lo4, g4 = run(v4, 2, 2.5)
+    with version_4():
+      lo4, g4 = run(DEFAULT_PARAMS, 2, 2.5)
     lo5, g5 = run(DEFAULT_PARAMS, 2, 2.5)
     self.assertLess(lo5, lo4 - 0.2)  # a firmer peak (-3.29 against -2.79)
     self.assertGreater(g5, g4 + 1.0)  # and a larger smallest distance (15.1 m against 10.0 m)
     # level 1, a lead braking at 2 m/s^2: version 4 brakes late and hits the limit; version 5 starts earlier, peaks lower, and stays farther
-    lo4, g4 = run(v4, 1, 2.0)
+    with version_4():
+      lo4, g4 = run(DEFAULT_PARAMS, 1, 2.0)
     lo5, g5 = run(DEFAULT_PARAMS, 1, 2.0)
     self.assertEqual(lo4, -3.5)
     self.assertGreater(lo5, -3.0)
@@ -505,7 +503,7 @@ class TestHardBrakeV5(unittest.TestCase):
   def test_the_validity_flag_of_ego(self):
     out = SimpleNamespace(vEgo=20.0, aEgo=0.0, steeringAngleDeg=0.0, gasPressed=False, brakePressed=False, standstill=False,
                           leftBlinker=False, rightBlinker=False)
-    cs = SimpleNamespace(out=out, stock_acc_chassis=(72.0, 72.0, 45.0, -3.0, 0.0), is_metric=False)
+    cs = SimpleNamespace(out=out, stock_acc_chassis=(72.0, 72.0, 45.0, -3.0), is_metric=False)
     self.assertTrue(Ego.from_car_state(cs).a_long_esp_valid)  # no flag on the car state: valid
     cs.stock_acc_ax_valid = False
     e = Ego.from_car_state(cs)
@@ -556,12 +554,15 @@ class TestHardBrakeV5(unittest.TestCase):
   def test_a_stuck_invalid_esp_acceleration_gives_version_4(self):
     from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
     for params in (DEFAULT_PARAMS, TUNED_PARAMS):
-      v4 = replace(params, hard_brake_v5=False)
       # the raw-0 decode, stuck for 5 s while following
       for bad in (-10.23, -10.0):
-        self.assertEqual(self.stuck(params, bad), self.stuck(v4, bad), bad)
+        with version_4():
+          want = self.stuck(params, bad)
+        self.assertEqual(self.stuck(params, bad), want, bad)
       # the status bit says invalid while the value looks real
-      self.assertEqual(self.stuck(params, -3.0, a_long_esp_valid=False), self.stuck(v4, -3.0, a_long_esp_valid=False))
+      with version_4():
+        want = self.stuck(params, -3.0, a_long_esp_valid=False)
+      self.assertEqual(self.stuck(params, -3.0, a_long_esp_valid=False), want)
     # what the guard prevents (the review's numbers): the term alone turns a stuck -10.23 in following into -2.86 against version 4's -0.94
     ref = gap_policy(25.0, 2)
     off = distance_law(ref + 1.0, 0.0, 25.0, ref, 0.0, -10.23)
@@ -572,11 +573,13 @@ class TestHardBrakeV5(unittest.TestCase):
   def test_the_term_is_back_one_second_after_the_value_is_valid(self):
     # closing on a lead 14 m ahead at 18 m/s (the control brakes hard, weight 1), the car decelerating at 4 m/s^2: the term acts
     kw = dict(engaged=True, v=18.0, vclu_mph=18.0 / MPH, vset_mph=60.0, gap_level=1, target=True, d=14.0, rel=-3.0)
-    on, off = StockAccel(hard_brake=True), StockAccel(hard_brake=False)
+    on, off = StockAccel(), StockAccel()
     first_on = None
     for i in range(200):
       valid = i >= 20  # the value is marked invalid for 0.4 s (as at the start of a drive), then valid
-      a, b = on.update(ax=-4.0, ax_valid=valid, **kw), off.update(ax=-4.0, **kw)
+      a = on.update(ax=-4.0, ax_valid=valid, **kw)
+      with version_4():
+        b = off.update(ax=-4.0, **kw)
       if a["aReqRaw"] != b["aReqRaw"] and first_on is None:
         first_on = i
       if i < 69:
@@ -584,10 +587,12 @@ class TestHardBrakeV5(unittest.TestCase):
     self.assertIsNotNone(first_on)
     self.assertLessEqual(first_on, 71)  # and back at once after that
     # the same with no flag and the raw-0 decode as the value
-    on, off = StockAccel(hard_brake=True), StockAccel(hard_brake=False)
+    on, off = StockAccel(), StockAccel()
     for i in range(120):
       ax = -10.23 if i < 20 else -4.0
-      a, b = on.update(ax=ax, **kw), off.update(ax=ax, **kw)
+      a = on.update(ax=ax, **kw)
+      with version_4():
+        b = off.update(ax=ax, **kw)
       if i < 69:
         self.assertEqual(a["aReqRaw"], b["aReqRaw"], i)
     self.assertLess(a["aReqRaw"], b["aReqRaw"])
@@ -596,8 +601,8 @@ class TestHardBrakeV5(unittest.TestCase):
     """a lead brakes hard and the target is lost (cut-out, or the radar drops it): the request returns above -0.5 within the version 4
     time + 1.0 s. The law alone in a closed loop with a plant (0.1 s delay, then a lag of 0.3 s) after 3 s of following; the lead brakes
     from t = 1 s down to a stop. The review measured +0.92 s at worst on this grid."""
-    def run(hard, v_hi, gap, dec, t_loss):
-      m = StockAccel(hard_brake=hard)
+    def run(v_hi, gap, dec, t_loss):
+      m = StockAccel()
       buf = [0.0] * 5
       v, a, x = v_hi, 0.0, 0.0
       xl = gap_policy(v_hi, gap) + 3.0
@@ -626,7 +631,9 @@ class TestHardBrakeV5(unittest.TestCase):
       for gap in (1, 3):
         for dec in (2.0, 3.0):
           for t_loss in (2.0, 3.0, 4.0, 5.0, 6.0, 8.0):
-            t4, t5 = run(False, v_hi, gap, dec, t_loss), run(True, v_hi, gap, dec, t_loss)
+            t5 = run(v_hi, gap, dec, t_loss)
+            with version_4():
+              t4 = run(v_hi, gap, dec, t_loss)
             if t4 is None:
               continue  # version 4 itself does not brake below -0.5 at the loss
             self.assertIsNotNone(t5, (v_hi, gap, dec, t_loss))
@@ -648,10 +655,10 @@ class TestStockLikeLaw(unittest.TestCase):
       return orig(**kw)
     law.model.update = spy
     tgt = Target(True, TargetSource.RADAR, 3, 25.0, -1.5)
-    out = law.update(1.0, tgt, Ego(v_ego=19.0, v_wheels_rear=20.0, v_cluster_mph=45.5, a_long_esp=0.3, gas_pressed=True, driver_braking=True),
+    out = law.update(1.0, tgt, Ego(v_ego=19.0, v_wheels_rear=20.0, v_cluster_mph=45.5, a_long_esp=0.3, gas_pressed=True),
                      cruise(gap=3, vset_mph=55.0))
     self.assertEqual(calls[-1], dict(engaged=True, v=20.0, vclu_mph=45.5, ax=0.3, vset_mph=55.0, gap_level=3, target=True, d=25.0, rel=-1.5,
-                                     gas=True, brake=True, raw_max=math.inf, ax_valid=True, net_stop=False, net_max=math.inf, urgency=0.0))
+                                     gas=True, raw_max=math.inf, ax_valid=True, net_stop=False, net_max=math.inf, urgency=0.0))
     o = law.last
     self.assertEqual(out, AccOutput(o["aReqRaw"], o["aReqValue"], o["JerkUpperLimit"], o["JerkLowerLimit"], o["ComfortBandUpper"],
                                     o["ComfortBandLower"], bool(o["stopreq"]), o["status"], o["ref"]))
@@ -727,7 +734,7 @@ class TestStockLikeLaw(unittest.TestCase):
     # the stop hold at a standstill behind a stopped lead; then the target is lost (frame lost, radar stale, dropped)
     lead = Target(True, TargetSource.RADAR, 3, 4.0, 0.0)
     for hold in (True, False):
-      law = StockLikeLaw(StockAccParams(hold_without_target=hold))
+      law = StockLikeLaw(StockAccParams(hold_without_target=hold, jerk_lower_max=4.0))
       self.assertEqual(law.model.hold_without_target, hold)
       e = ego(v=0.0, vclu=0.0)
       for _ in range(20):
@@ -782,22 +789,25 @@ class TestStockLikeLaw(unittest.TestCase):
     self.assertEqual((m.axf, m.gap_changed, m.engaged_prev), (axf, gap_changed, True))
 
   def test_params(self):
-    law = StockLikeLaw(StockAccParams(speed_profile='B', gap3_profile='rise'))
+    law = StockLikeLaw(StockAccParams(speed_profile='B', gap3_profile='rise', jerk_lower_max=4.0))
     self.assertEqual((law.model.speed_profile, law.model.gap3_profile), ('B', 'rise'))
     law = StockLikeLaw()
     self.assertEqual((law.model.speed_profile, law.model.gap3_profile, law.model.hold_without_target), ('A', 'auto', True))
     for bad in (dict(speed_profile='C'), dict(gap3_profile='up')):
       with self.assertRaises(ValueError):
-        StockLikeLaw(StockAccParams(**bad))
+        StockLikeLaw(StockAccParams(**bad, jerk_lower_max=4.0))
+    with self.assertRaises(ValueError):  # a tuned set whose request could not fall
+      StockLikeLaw(StockAccParams(accel_snap=0.6))
 
 
 class TestLawParity(unittest.TestCase):
   """The in-tree law (through StockLikeLaw, as the mode calls it, with hold_without_target off) against the reference model
-  (version 4) on recorded inputs: seven 60 s windows of stock-cruise drives (stop and go with a gas override
+  (version 4: the hard-braking term of version 5 is off here) on recorded inputs: seven 60 s windows of stock-cruise drives (stop and go with a gas override
   and gap changes, main switch off and on, level 3 before and after a change, level 1 on the highway). The target inputs are
   the raw radar track of the car unit's target (d_in, r_in). Fixture and generator: untracked/stockacc_build/make_law_fixture.py
   (the reference's outputs, run fresh per window). Every output field must match on every frame within 1e-6."""
 
+  @version_4()
   def test_every_field_on_every_frame(self):
     z = np.load(FIXTURE)
     v = ((z["wrl"].astype(np.int64) * 0.03125 + 0.0) / 3.6 + (z["wrr"].astype(np.int64) * 0.03125 + 0.0) / 3.6) / 2
@@ -812,11 +822,10 @@ class TestLawParity(unittest.TestCase):
     law = None
     for i in range(n):
       if i == 0 or win[i] != win[i - 1]:
-        law = StockLikeLaw(StockAccParams(hold_without_target=False))
+        law = StockLikeLaw(StockAccParams(hold_without_target=False, jerk_lower_max=4.0))
       present = bool(z["noobj"][i] == 0)
       tgt = Target(present, TargetSource.RADAR if present else TargetSource.NONE, 0 if present else -1, float(d_in[i]), float(r_in[i]))
-      e = Ego(v_wheels_rear=float(v[i]), v_cluster_mph=float(vanz[i]), a_long_esp=float(esp[i]), gas_pressed=bool(z["aclact"][i] > 0),
-              driver_braking=bool(z["drvbrk"][i] > 0))
+      e = Ego(v_wheels_rear=float(v[i]), v_cluster_mph=float(vanz[i]), a_long_esp=float(esp[i]), gas_pressed=bool(z["aclact"][i] > 0))
       c = Cruise(enabled=bool(z["accmode"][i] > 0), main_on=bool(z["main"][i] > 0), gap=int(z["gap"][i]), set_speed_mph=float(z["vset"][i]))
       out = law.update(i * 0.02, tgt, e, c)
       if not z["run"][i]:

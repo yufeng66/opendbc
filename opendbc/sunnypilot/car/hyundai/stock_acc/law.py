@@ -14,10 +14,10 @@ in the 50 Hz path):
     rounds as rint(x * 100) / 100, which differs from Python's round in rare ties. The port keeps track of that ("_np" flags) and
     rounds each value the way the reference does (on the study's 2.6 million frames no tie occurred).
 The parity test (tests/test_stock_like_acc_law.py, TestLawParity) checks every output field on recorded inputs.
-Not in the reference (each off = the reference): raw_max (the mode's upper bound before the ramp), hold_without_target, hard_brake
-(version 5, below) and in StockLikeLaw the stand-ins for an unset set speed and for a gap level outside 1-4.
+Not in the reference: version 5 (below), and (each off = the reference) raw_max (the mode's upper bound before the ramp),
+hold_without_target and in StockLikeLaw the stand-ins for an unset set speed and for a gap level outside 1-4.
 
-Version 5 (hard braking; StockAccParams.hard_brake_v5, user decision 12-18; off = version 4 exactly): in 124 hard-braking windows of the
+Version 5 (hard braking; user decision 12-18): in 124 hard-braking windows of the
 52 stock routes version 4 began to brake at the same moment as the car's own cruise unit but reached a weaker peak (lead deceleration of
 3 m/s^2 or more: -2.85 at the median, the unit -3.34; worst at gap level 1). The unit's request depends more strongly on its own
 deceleration while it brakes hard than the table's single coefficient (c_axf) says. Version 5 adds, to the distance control's request,
@@ -64,13 +64,9 @@ from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 DT = 0.02                       # 50 Hz, the period of the ADRV's 0x420 frames
 LAUNCH_STAND_V = 0.5            # m/s: a climb that begins below this speed is a launch from a stop (accel_launch_v)
 LAUNCH_FALL = 0.02              # m/s^2: the request is falling (the launch ends) when the target is this far below it
-# m/s^3: the highest JerkLowerLimit the field carries during a lift-off (openpilot's own long sends 5.0 on every frame; the car's cruise unit
-# sends up to 4.3 in a hard brake and 5.0 at rest; 10.0 only in its first start-up frames)
-LIFT_JL_REPORT_MAX = 5.0  # (the tuned controller has StockAccParams.jerk_lower_max = 4.0 instead: then both the report and the fall are capped at that)
 NEED_HOLD_N = round(TN.BRK_NEED_HOLD_S / DT)  # steps
 LAG_EPS = 0.005                 # m/s^2: item 10's lag (the sent request above or below the one it follows) smaller than this is none
 LIFT_HYST = 0.1                 # m/s^2: a running lift-off holds while the need is below accel_liftoff_need - this (no flip-flop at the threshold)
-MPH = 0.44704
 
 # --- speed control (no target, or target farther than the speed control wants): measured in speed_law section of report.txt
 SPEED_STEP_MPH = 0.5            # the unit's speed error is counted in steps of 0.5 mph of the cluster speed (CLU11 Vanz)
@@ -91,7 +87,7 @@ S_KIN = 4.0                     # m, standstill margin of that need
 # capped the request at -0.0001, i.e. no acceleration toward a far target. The unit has no such rule (rawinput.txt, table 1);
 # set NEED0 = 0.0 for the version-2 behavior.
 NEED0 = 0.3
-# --- hard braking (version 5, hard_brake): the ego-acceleration feedback of the distance control grows when the car brakes hard. Fitted on
+# --- hard braking (version 5): the ego-acceleration feedback of the distance control grows when the car brakes hard. Fitted on
 #     the routes of one half and checked on the other (hardbrake_v5/README.md).
 HARD_AXF0 = -1.5                # m/s^2: the term starts below this (filtered) ego acceleration
 HARD_GAIN = 0.5                 # extra request per m/s^2 below HARD_AXF0 (the table's own term is c_axf = 0.095 per m/s^2, all the time)
@@ -102,7 +98,7 @@ HARD_AX_HOLD_S = 1.0            # s: the v5 term stays off this long after the E
 # --- braking floor
 A_FLOOR_V = (0.0, 12.0, 20.0, 40.0)    # the unit's deepest aReqRaw in 9.5 h: -4.30 at 11.6 m/s; below -3.5 only 3.5 s in 12 runs, all at
 A_FLOOR = (-4.3, -4.3, -3.55, -3.55)    #   6-12 m/s. Above 12 m/s nothing below -3.5 was seen: the -3.55 there is NOT measured
-A_FLOOR_PANDA = -3.5            # the safety limit of the car code; set to None to see the unit's own floor
+A_FLOOR_PANDA = -3.5            # the safety limit of the car code
 # --- stop and go (stop_go section of report.txt)
 V_STOPREQ = 0.85                # m/s: StopReq is set below this speed when the law asks to brake (onsets at 0.46-0.83 m/s)
 RESTART_A = 0.05                # m/s^2: the hold ends when the law asks for more than this (lead pulled away)
@@ -208,7 +204,7 @@ def gap_policy(v, level, profile3='rise', fit=None):
   return s0 + GAP_SCALE.get(level, 1.0) * (ref - s0)
 
 
-def gap_policy_mix(v, level, weights, profile3='rise', fit=None):
+def gap_policy_mix(v, weights, profile3='rise', fit=None):
   """reference distance of a mixed gap level: the weights (over the stock levels 1-4) times gap_policy of each stock level"""
   return sum(w * gap_policy(v, j + 1, profile3, fit) for j, w in enumerate(weights) if w)
 
@@ -266,8 +262,7 @@ def distance_law(d, rel, v, ref, al, axf, fit=None, hard=False):
 class StockAccel:
   """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
 
-  def __init__(self, fit=None, speed_profile='A', gap3_profile='auto', panda_floor=True, hold_without_target=False,
-               gap_mix=None, hard_brake=False, tune=None):
+  def __init__(self, speed_profile='A', gap3_profile='auto', hold_without_target=False, gap_mix=None, tune=None):
     """create once per drive (ignition cycle): the level-3 profile depends on whether the gap level was changed in this drive.
     gap3_profile: 'auto' (that rule), or 'rise' / 'flat' to force one.
     d / rel passed to update() are the raw radar track of the target (LONG_DIST, REL_SPEED of the latest radar cycle, held
@@ -275,17 +270,13 @@ class StockAccel:
     hold_without_target (not in the reference; False = the reference): the stop hold also stays while there is no target; it
       ends on gas, or when a target is present and the law asks to move off (StockAccParams.hold_without_target).
     gap_mix (not in the reference; None = the reference): 4 rows of weights over the stock levels 1-4; the reference distance of
-      level i is the weighted sum of the stock levels' reference distances (StockAccParams.gap_mix).
-    hard_brake (not in the reference; False = the reference): version 5, the hard-braking term of the distance control
-      (StockAccParams.hard_brake_v5)."""
-    self.f = _prep(fit) if fit else _FIT
+      level i is the weighted sum of the stock levels' reference distances (StockAccParams.gap_mix)."""
+    self.f = _FIT
     self.hold_without_target = hold_without_target
     self.speed_profile = speed_profile
     self.gap3_profile = gap3_profile
     self.gap_mix = gap_mix
-    self.hard_brake = hard_brake
     self.tune = tune  # StockAccParams of the tuned controller (tuning.py), None = the reference
-    self.panda_floor = panda_floor
     self.ax_bad_left = 0                      # version 5: frames left that the term stays off after an invalid ESP acceleration (kept over reset())
     self.gap_changed = False                  # the driver changed the gap level in this drive (kept over reset())
     self.prev_gap = 0
@@ -294,11 +285,9 @@ class StockAccel:
   def reset(self):
     self.areq = 0.0
     self.areq_np = False
-    self.last_sign = 0
     self.axf = 0.0
     self.vl_hist = []
     self.prev_d = None
-    self.prev_rel = 0.0
     self.stopreq = False
     self.net_hold = False                     # item 6: the stop hold was set by the planner's stopping state (net_stop), not by a target
     self.engaged_prev = False
@@ -356,12 +345,12 @@ class StockAccel:
       jl = _interp(raw, f['jl_neg_raw'], f['jl_neg'])
     return round(ju, 1), round(jl, 1)
 
-  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, brake=False, raw_max=math.inf, ax_valid=True, net_stop=False,
+  def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, raw_max=math.inf, ax_valid=True, net_stop=False,
              net_max=math.inf, urgency=0.0):
     """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
     vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target - the
     raw radar track's LONG_DIST and REL_SPEED of the latest radar cycle (call at 50 Hz, hold the cycle's values between cycles);
-    gas: driver presses the accelerator; brake: driver brakes.
+    gas: driver presses the accelerator.
     raw_max (not in the reference; inf = the reference): an upper bound on aReqRaw that the ramp sees, set by the mode
     (shaping.raw_upper_bound: the car's limit, no positive request while the radar is stale, openpilot's request during a
     forced deceleration), so aReqValue moves to the bounded value at the jerk limits.
@@ -415,17 +404,16 @@ class StockAccel:
     elif self.gap_mix is None or not 1 <= gap_level <= 4:
       ref = gap_policy(v, gap_level, p3, f)
     else:
-      ref = gap_policy_mix(v, gap_level, self.gap_mix[int(gap_level) - 1], p3, f)
+      ref = gap_policy_mix(v, self.gap_mix[int(gap_level) - 1], p3, f)
     tn = self.tune
     if tn is not None and target and tn.stop_ref_shift > 0.0:
       ref += TN.ref_shift(tn, v + rel)
     a_s, s_np = _speed_law(vclu_mph, vset_mph, v, self.speed_profile, f)
-    a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f, self.hard_brake and not self.ax_bad_left) if target else (9.9, False)
+    a_d, d_np = _distance_law(d, rel, v, ref, al, self.axf, f, not self.ax_bad_left) if target else (9.9, False)
     followed = target and a_d < a_s
     raw, raw_np = _min(a_s, s_np, a_d, d_np)
     floor = _interp(v, A_FLOOR_V, A_FLOOR)
-    if self.panda_floor and A_FLOOR_PANDA is not None:
-      floor = max(floor, A_FLOOR_PANDA)
+    floor = max(floor, A_FLOOR_PANDA)
     raw, raw_np = _max(raw, raw_np, floor, False)
     raw, raw_np = _min(raw, raw_np, _interp(v, f['amax_v'], f['amax']), False)
     self.ant_active = False
@@ -450,12 +438,12 @@ class StockAccel:
         # leaves behind (a slowed release keeps the request below 0 a little longer, so rel_peak stays) a LATER release of a brake can differ slightly
         # from the law without the band: DESIGN.md section 10, review MEDIUM 1.
         def ref_of(j):
-          return gap_policy(v, j, p3, f) if self.gap_mix is None else gap_policy_mix(v, j, self.gap_mix[j - 1], p3, f)
+          return gap_policy(v, j, p3, f) if self.gap_mix is None else gap_policy_mix(v, self.gap_mix[j - 1], p3, f)
         lo_e, hi_e = TN.band_edges(ref_of(band_bar - 1) if band_bar > 1 else 0.0, ref, ref_of(band_bar + 1) if band_bar < 4 else 0.0, band_bar)
         other = net_max
         if tn.ant_k > 0.0 and len(self.vl_hist) * DT >= tn.ant_hold_s:
-          other = min(other, TN.anticipation(tn, d, rel, v, gap_policy(max(v + rel, 0.0), gap_level, p3, f) if self.gap_mix is None else
-                                             gap_policy_mix(max(v + rel, 0.0), gap_level, self.gap_mix[band_bar - 1], p3, f)))
+          other = min(other, TN.anticipation(tn, d, rel, gap_policy(max(v + rel, 0.0), gap_level, p3, f) if self.gap_mix is None else
+                                             gap_policy_mix(max(v + rel, 0.0), self.gap_mix[band_bar - 1], p3, f)))
         if TN.band_on(tn, band_bar):
           bw = TN.band_weight(tn, d, rel, v, al, urgency, lo_e, ref, hi_e, raw_law0, other)
         if soft_bar:
@@ -482,8 +470,8 @@ class StockAccel:
         if self.gap_mix is None or not 1 <= gap_level <= 4:
           ref_lead = gap_policy(max(v + rel, 0.0), gap_level, p3, f)
         else:
-          ref_lead = gap_policy_mix(max(v + rel, 0.0), gap_level, self.gap_mix[int(gap_level) - 1], p3, f)
-        a_ant = TN.anticipation(tn, d, rel, v, ref_lead)
+          ref_lead = gap_policy_mix(max(v + rel, 0.0), self.gap_mix[int(gap_level) - 1], p3, f)
+        a_ant = TN.anticipation(tn, d, rel, ref_lead)
         if a_ant < raw:
           raw, raw_np = a_ant, False
           self.ant_active = True
@@ -499,13 +487,13 @@ class StockAccel:
               and not self.stopreq and not gas and (self.hard_armed or self.areq <= -TN.HARD_EASE_ARM))
       self.hard_armed = hard
       if hard:
-        he, he_rate = TN.hard_ease(tn, d, rel, v, self.areq, tn.stopreq_v)
+        he, he_rate = TN.hard_ease(tn, d, rel, v, self.areq, V_STOPREQ)
         if v >= tn.stop_soft_v and raw < -he:  # only the law's own request (and the anticipation): the planner's bound comes after it, not eased
           raw, raw_np = -he, False
       if net_max < raw:
         raw, raw_np = net_max, False
       if target and tn.stop_end_a > 0.0:
-        fl = TN.soft_stop_floor(tn, d, rel, v, tn.stopreq_v)
+        fl = TN.soft_stop_floor(tn, d, rel, v, V_STOPREQ)
         if hard and fl > -math.inf:
           fl = min(fl, -he)  # item 11 below stop_soft_v: never above item 4's floor
         soft_stop = fl > -math.inf
@@ -555,9 +543,9 @@ class StockAccel:
           self.net_hold = False
       elif gas or (raw > RESTART_A and (target or not self.hold_without_target)):
         self.stopreq = False
-    elif target and v < (V_STOPREQ if tn is None else tn.stopreq_v) and raw < 0 and d < 8.0:
+    elif target and v < V_STOPREQ and raw < 0 and d < 8.0:
       self.stopreq = True
-    elif net_stop and not target and v < (V_STOPREQ if tn is None else tn.stopreq_v) and raw < 0:
+    elif net_stop and not target and v < V_STOPREQ and raw < 0:
       self.stopreq = True
       self.net_hold = True
     if self.stopreq:
@@ -573,8 +561,6 @@ class StockAccel:
     lift_was = self.lift
     self.lift = False
     self.lift_need = math.inf
-    if tn is None:
-      self.lift_n = 0
     if tn is not None:
       if self.ant_active:
         ju, jl = self._jerks(raw_law, v, followed)  # the jerk tables of the law's own request: they differ at the sign of raw
@@ -582,7 +568,7 @@ class StockAccel:
           jl = _urgent_jl(jl, raw_law, self.areq, urgency, tn.urgent_jl)
       if self.ant_active and raw > -1.2 and raw_pre_soft >= self.areq:  # only while the law alone would not be falling: never slower than the law
         jl = min(jl, tn.ant_jerk)
-      if tn.jerk_lower_max > 0.0 and jl > tn.jerk_lower_max:
+      if jl > tn.jerk_lower_max:
         jl = tn.jerk_lower_max  # item 7: no lower jerk limit above the cap, so no fall above it either
       jl_tab = jl  # the lower jerk limit before the lift-off (which can override item 3's ant_jerk: its need counts the law's, the net and the mode's bounds)
       self.lift_need = lift_need
@@ -593,10 +579,9 @@ class StockAccel:
         # accel_liftoff: a real need to brake (it held for accel_liftoff_n frames) while the request is still positive: the request falls to 0
         # within accel_liftoff_s, like a lift-off
         if not lift_was:
-          rate = min(self.areq / tn.accel_liftoff_s, tn.jerk_max)  # set by the level where the lift-off starts, held until it ends
-          if tn.jerk_lower_max > 0.0:
-            rate = min(rate, tn.jerk_lower_max)  # item 7: the fall is capped too (a high level then takes longer than accel_liftoff_s)
-          self.lift_rate = round(rate, 1)
+          # set by the level where the lift-off starts, held until it ends. Item 7: the fall is capped too (a high level then takes longer than
+          # accel_liftoff_s)
+          self.lift_rate = round(min(self.areq / tn.accel_liftoff_s, tn.jerk_lower_max), 1)
         jl = max(jl, self.lift_rate)
         self.lift = True
       ju_tab = ju  # the jerk table's value, before the scale and the release rate
@@ -679,9 +664,6 @@ class StockAccel:
     else:
       self.rel_peak = 0.0
     cbl = _interp(v, f['jk_v'], f['cbl_f']) if followed else 0.0
-    if self.lift:
-      jl = min(jl, max(LIFT_JL_REPORT_MAX, jl_tab))  # the REPORTED field stays within the values already sent on this car; the fall itself used the full rate
-      # (with jerk_lower_max > 0 this changes nothing: jl was capped before the ramp, so the report is the fall)
     if self.brk_fall:
       jl = max(jl, TN.BRK_WIRE_JL)  # the car's own lowest JerkLowerLimit is sent; the request's own fall (the internal jl above) is slower
     out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
@@ -742,28 +724,28 @@ class StockLikeLaw(AccLaw):
               mode) is replaced by the last valid level of this law, or level 3 before any (not in the reference; such a level does not count as a change of the
               gap level)
     gas       Ego.gas_pressed: carState.gasPressed = EMS16 CF_Ems_AclAct on this car
-    brake     Ego.driver_braking: TCS13 DriverBraking (the reference does not use it)
     target    the target of the mode (present, raw LONG_DIST and REL_SPEED of the track at the latest radar cycle, held
               between cycles): the model's input stage delays them and maps them onto the unit's reported scale
   The study's driving of the model: while the main switch is off the model is not updated (reset once if it was engaged);
   the frame then carries MAIN_OFF_OUTPUT.
-  StockAccParams.hold_without_target (on by default) keeps the stop hold while there is no target (StockAccel); off, the law
-  is the reference's. StockAccParams.hard_brake_v5 (on in the copy and the tuned set) adds the hard-braking term of version 5; off, the
-  law is version 4."""
+  StockAccParams.hold_without_target (on by default) keeps the stop hold while there is no target (StockAccel); off, the hold
+  ends as in the reference."""
 
   DEFAULT_GAP = 3  # the gap level used before any valid level arrived
 
-  def __init__(self, params: StockAccParams = DEFAULT_PARAMS, fit=None):
+  def __init__(self, params: StockAccParams = DEFAULT_PARAMS):
     if params.speed_profile not in ('A', 'B') or params.gap3_profile not in ('auto', 'rise', 'flat'):
       raise ValueError(f"unknown law profile: {params.speed_profile!r} / {params.gap3_profile!r}")
     if len(params.gap_mix) != 4 or any(len(r) != 4 or min(r) < 0.0 or abs(sum(r) - 1.0) > 0.01 for r in params.gap_mix):
       raise ValueError(f"gap_mix is not 4 rows of 4 weights that sum to 1: {params.gap_mix!r}")
+    if params != DEFAULT_PARAMS and params.jerk_lower_max <= 0.0:
+      raise ValueError("jerk_lower_max must be above 0 in a tuned set: at 0 the request could not fall")
 
     def build(params=params):
-      return StockAccel(fit=fit, speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
+      return StockAccel(speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
                         hold_without_target=params.hold_without_target,
                         gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix,  # identity: the copy's own path
-                        hard_brake=params.hard_brake_v5, tune=None if params == DEFAULT_PARAMS else params)
+                        tune=None if params == DEFAULT_PARAMS else params)
     self.model = build()
     # item 6 (net_mode on): a second model of the same law that gets the same inputs and none of the network's bound (and no network
     # stop hold): the tuned law without item 6. The law's ramp has jerk limits that depend on the sign of its own request, so a request
@@ -830,7 +812,7 @@ class StockLikeLaw(AccLaw):
     was_net_hold = m.net_hold
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                  vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
-                 gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, net_stop=net_stop,
+                 gas=ego.gas_pressed, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, net_stop=net_stop,
                  net_max=net_bound, urgency=urgency)
     if sh is not None:
       if was_net_hold and not m.stopreq:
@@ -844,7 +826,7 @@ class StockLikeLaw(AccLaw):
       sh.hard_armed = sh.hard_armed or m.hard_armed
       s = sh.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                     vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
-                    gas=ego.gas_pressed, brake=ego.driver_braking, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, urgency=urgency)
+                    gas=ego.gas_pressed, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, urgency=urgency)
       o = self._lower_of(o, s)
     return o
 

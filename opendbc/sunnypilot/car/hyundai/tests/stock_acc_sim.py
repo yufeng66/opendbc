@@ -24,14 +24,14 @@ def tuned(**kw):
 
 
 def ref_gap(v, gap=3, params=TUNED_PARAMS):
-  return gap_policy_mix(v, gap, params.gap_mix[gap - 1], 'flat')
+  return gap_policy_mix(v, params.gap_mix[gap - 1], 'flat')
 
 
 def run(params, lead, T, v0, x0=0.0, set_mph=75.0, gap=3, present=None, stop_model='keep', a0=0.0, vclu_gain=1.022, d_take=250.0,
         gain=GAIN, delay=DELAY, tau=TAU):
   """present(t, d) -> bool, default: the lead exists and d <= d_take. Returns a dict of arrays, one value per 20 ms step."""
   law = StockLikeLaw(params)
-  cr = Cruise(enabled=True, long_active=True, set_speed=set_mph * MPH, gap=gap, main_on=True, set_speed_mph=float(set_mph))
+  cr = Cruise(enabled=True, gap=gap, main_on=True, set_speed_mph=float(set_mph))
   n = int(T / DT)
   x, v, a = x0, v0, a0
   buf = [a0 / gain] * delay

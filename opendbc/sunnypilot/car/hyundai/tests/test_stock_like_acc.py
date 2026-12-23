@@ -155,8 +155,7 @@ class TestInputs(unittest.TestCase):
     self.assertEqual((rf.cycles, rf.t_nanos), (1, 1004 * MS))
     self.assertEqual(rf.age_s, 0.0)
     self.assertEqual(sorted(t.slot for t in rf.tracks), [0, 5, 31])
-    self.assertEqual(sorted(t.slot for t in rf.valid_tracks), [0, 31])
-    self.assertEqual(rf.n_valid, 2)
+    self.assertEqual(sorted(t.slot for t in rf.tracks if t.valid), [0, 31])
     t0 = next(t for t in rf.tracks if t.slot == 0)
     self.assertAlmostEqual(t0.d_rel, 42.0, places=2)
     self.assertAlmostEqual(t0.y_rel, -1.2, places=2)
@@ -181,7 +180,7 @@ class TestInputs(unittest.TestCase):
       rd = RI.update(packets)
       if rd is not None:
         pts = rd.points
-    mine = sorted((t.d_rel, t.y_rel, t.v_rel, t.motion_state, t.age) for t in self.inputs.radar_frame.valid_tracks)
+    mine = sorted((t.d_rel, t.y_rel, t.v_rel, t.motion_state, t.age) for t in self.inputs.radar_frame.tracks if t.valid)
     ri = sorted((p.dRel, p.yRel, p.vRel, p.motionState, p.trackAge) for p in pts)
     self.assertEqual(len(mine), 2)
     self.assertEqual(mine, ri)
@@ -291,15 +290,12 @@ class TestInputs(unittest.TestCase):
     cf = self.inputs.camera_frame
     self.assertEqual((cf.t_nanos_180, cf.t_nanos_181), (2000 * MS, 2001 * MS))
     self.assertAlmostEqual(cf.age_s, 0.001, places=9)  # the older of the two frames
-    self.assertEqual([o.slot for o in cf.objects], [0, 3])
+    self.assertEqual([o.status for o in cf.objects], [0x2D, 0x23])  # (the empty slots are not in the list)
     o0, o3 = cf.objects
-    self.assertTrue(o0.in_lane and o0.present)
-    self.assertFalse(o3.in_lane)
-    self.assertEqual((o0.long_dist_raw, o0.lat_dist_raw, o0.rel_speed_raw, o0.age, o0.byte_2, o0.byte_3), (600, -10, -400, 120, 5, 6))
     self.assertAlmostEqual(o0.d_rel, 600 * 0.05244 - 0.17)
     self.assertAlmostEqual(o0.y_rel, -10 * 0.0941)
     self.assertAlmostEqual(o0.v_rel, -400 * 0.01204 + 2.304)
-    self.assertEqual(o3.t_nanos, 2001 * MS)
+    self.assertAlmostEqual(o3.d_rel, 1000 * 0.05244 - 0.17)
 
   def test_parsers_not_in_carstate(self):
     # a camera or radar dropout must not clear canValid: the mode's parsers are not CarState parsers
@@ -369,9 +365,8 @@ def rtrack(tid, d, y=0.0, v=0.0, motion=2, lane=2, q=90, valid=True, slot=None):
                     lane_flag=lane, age=10, state=3 if valid else 1, state_raw=3 if valid else 1, state_alt=0, track_quality=q)
 
 
-def cam_obj(d, y=0.0, v=0.0, status=0x23, slot=1):
-  return CamObject(slot=slot, t_nanos=1, status=status, age=10, d_rel=d, y_rel=y, v_rel=v, long_dist_raw=0, lat_dist_raw=0,
-                   rel_speed_raw=0, byte_2=0, byte_3=0)
+def cam_obj(d, y=0.0, v=0.0, status=0x23):
+  return CamObject(status=status, d_rel=d, y_rel=y, v_rel=v)
 
 
 class SelectorRun:
@@ -586,7 +581,7 @@ class TestStockTargetSelector(unittest.TestCase):
       y = arc(d) * yaw / 5.0 + 2.0
       r = SelectorRun(params)
       r.run(40, [rtrack(1, d, y)], yaw_deg=yaw)  # the low-pass settles; no camera
-      return r.run(6, [rtrack(1, d, y)], yaw_deg=yaw, cam=[cam_obj(d, y + dy_cam, status=status, slot=0)])
+      return r.run(6, [rtrack(1, d, y)], yaw_deg=yaw, cam=[cam_obj(d, y + dy_cam, status=status)])
 
     self.assertEqual([o.present for o in run()], [False] * 4 + [True] * 2)  # after T_IN (5 cycles) of matching
     cases = (
@@ -607,7 +602,7 @@ class TestStockTargetSelector(unittest.TestCase):
     r = SelectorRun()
     y = arc(30.0) + 2.0
     r.run(40, [rtrack(1, 30.0, y)], yaw_deg=5.0)
-    self.assertTrue(r.run(5, [rtrack(1, 30.0, y)], yaw_deg=5.0, cam=[cam_obj(30.0, y, status=0x2D, slot=3)])[-1].present)
+    self.assertTrue(r.run(5, [rtrack(1, 30.0, y)], yaw_deg=5.0, cam=[cam_obj(30.0, y, status=0x2D)])[-1].present)
 
   def test_carry_over_after_track_restart(self):
     # the target (track 1, moving, closing at 2 m/s) ends; a second track on the same car (track 2, classed stationary, quality
@@ -765,8 +760,8 @@ class TestTargetFromRawCan(unittest.TestCase):
     got = []
     orig = acc._select
 
-    def rec(radar, ego, cruise):
-      orig(radar, ego, cruise)
+    def rec(radar, ego):
+      orig(radar, ego)
       got.append((radar.t_nanos, acc.selector_target))
     acc._select = rec
     # packets in file order; each belongs to one card step, each frame to one packet
@@ -848,7 +843,7 @@ def fake_cs(v=20.0, gas=False, yaw_deg=0.0):
                         leftBlinker=False, rightBlinker=False)
   kph = v * 3.6
   return SimpleNamespace(out=out, adrv_yaw_rate=yaw_deg, main_cruise_enabled=True, is_metric=False,
-                         stock_acc_chassis=(kph, kph, v * CV.MS_TO_MPH, 0.0, 0.0))
+                         stock_acc_chassis=(kph, kph, v * CV.MS_TO_MPH, 0.0))
 
 
 def feed(acc, packets, cs=None):
@@ -880,6 +875,7 @@ class FixedLaw(AccLaw):
     self.calls += 1
     self.raw_upper = raw_upper
     self.target = target
+    self.cruise = cruise
     return self.out
 
   def reset(self):
@@ -901,12 +897,10 @@ class TestStockLikeAcc(unittest.TestCase):
     out = SimpleNamespace(**{**vars(cs.out), "vEgo": 21.0})  # the car state of this step (CS.out is the previous one)
     acc.update_inputs([(10 * MS, self.radar.cycle({0: track(30.0)}))], cs, out)
     self.assertEqual(len(acc.selector.calls), 1)
-    t, radar, cam, ego, cruise = acc.selector.calls[-1]
+    t, radar, _, ego, _ = acc.selector.calls[-1]
     self.assertAlmostEqual(t, 0.01)  # the CAN time of the cycle
-    self.assertEqual(radar.n_valid, 1)
+    self.assertEqual(sum(trk.valid for trk in radar.tracks), 1)
     self.assertEqual((ego.v_ego, ego.yaw_rate_deg), (21.0, 2.0))
-    self.assertAlmostEqual(ego.yaw_rate, math.radians(2.0))
-    self.assertEqual(cruise, Cruise())  # no car controller step yet
     self.assertEqual(acc.selector_target, RADAR_TARGET)
 
     # no new cycle: no call; the target is held
@@ -923,7 +917,6 @@ class TestStockLikeAcc(unittest.TestCase):
     acc = self.make()
     feed(acc, [(T0, self.radar.cycle({0: track(30.0)})), (T0 + 50 * MS, self.radar.cycle({0: track(30.0)}))])
     self.assertEqual([round(c[0], 3) for c in acc.selector.calls], [1.0, 1.05])
-    self.assertEqual(acc.selector_cycle, 2)
 
   def test_step_passes_target_and_shapes(self):
     acc = self.make()
@@ -931,7 +924,7 @@ class TestStockLikeAcc(unittest.TestCase):
     acc.step(fake_cc(), fake_cs(), run_law=True)
     self.assertFalse(acc.faulted)
     self.assertEqual(acc.target, acc.selector.target)
-    self.assertEqual(acc.cruise, Cruise(enabled=True, long_active=True, set_speed=25.0, gap=2, main_on=True, set_speed_mph=56.0))
+    self.assertEqual(acc.law.cruise, Cruise(enabled=True, gap=2, main_on=True, set_speed_mph=56.0))
     self.assertEqual((acc.lead_data.lead_distance, acc.lead_data.lead_rel_speed, acc.lead_data.lead_visible), (30.0, -1.0, True))
     self.assertEqual((acc.tuning.desired_accel, acc.tuning.actual_accel, acc.tuning.jerk_upper), (1.0, 0.8, 3.0))
     self.assertEqual(acc.law.raw_upper, 2.0)  # the car's limit
@@ -940,9 +933,6 @@ class TestStockLikeAcc(unittest.TestCase):
     # the law runs only on frames that send the cruise frame; the selector only on radar cycles
     acc.step(fake_cc(), fake_cs(), run_law=False)
     self.assertEqual((acc.law.calls, len(acc.selector.calls)), (2, 1))
-    # the next selector call gets the cruise state of the latest step
-    feed(acc, [(60 * MS, self.radar.cycle({0: track(30.0)}))])
-    self.assertEqual(acc.selector.calls[-1][4].set_speed, 25.0)
 
   def test_metric_cluster(self):
     # a metric cluster (third review of 2026-12-18, finding 7): the set speed (VSetDis) and the cluster speed (CLU11
@@ -950,17 +940,18 @@ class TestStockLikeAcc(unittest.TestCase):
     acc = self.make(law=StockLikeLaw())
     cs = fake_cs(v=25.0)
     cs.is_metric = True
-    cs.stock_acc_chassis = (90.0, 90.0, 90.0, 0.0, 0.0)  # rear wheels and cluster at 90 km/h
+    cs.stock_acc_chassis = (90.0, 90.0, 90.0, 0.0)  # rear wheels and cluster at 90 km/h
     for set_kph, vsetdis in ((100.0, 100), (145.0, 145), (99.6, 100), (30.0, 30)):
       feed(acc, [(T0, self.radar.cycle({}))], cs)
       acc.step(fake_cc(set_speed=set_kph / 3.6), cs, run_law=True)
-      self.assertTrue(acc.cruise.set_speed_valid)
-      self.assertAlmostEqual(acc.cruise.set_speed_mph, vsetdis * CV.KPH_TO_MPH, places=9)
+      sent = Cruise.from_car_control(fake_cc(set_speed=set_kph / 3.6), cs)
+      self.assertTrue(sent.set_speed_valid)
+      self.assertAlmostEqual(sent.set_speed_mph, vsetdis * CV.KPH_TO_MPH, places=9)
       self.assertAlmostEqual(acc.law.last['a_speed'], speed_law(90.0 * CV.KPH_TO_MPH, vsetdis * CV.KPH_TO_MPH, 25.0), places=9)
     self.assertAlmostEqual(Ego.from_car_state(cs).v_cluster_mph, 90.0 * CV.KPH_TO_MPH, places=9)
     # unset (255 km/h): the law runs on the cluster speed as the set speed (a_speed 0)
     acc.step(fake_cc(set_speed=255.0 / 3.6), cs, run_law=True)
-    self.assertFalse(acc.cruise.set_speed_valid)
+    self.assertFalse(Cruise.from_car_control(fake_cc(set_speed=255.0 / 3.6), cs).set_speed_valid)
     self.assertAlmostEqual(acc.law.last['a_speed'], speed_law(90.0 * CV.KPH_TO_MPH, 90.0 * CV.KPH_TO_MPH, 25.0), places=9)
     self.assertEqual(acc.law.last['a_speed'], 0.0)
 
@@ -1150,7 +1141,7 @@ class TestStockLikeAcc(unittest.TestCase):
     cs, _ = ci.update([(T0, [])])
     self.assertTrue(cs.accFaulted)
     # unknown parameter value: also a software fault at start
-    self.assertTrue(StockLikeAcc(self.CP, params=StockAccParams(speed_profile="bogus")).faulted)
+    self.assertTrue(StockLikeAcc(self.CP, params=StockAccParams(speed_profile="bogus", jerk_lower_max=4.0)).faulted)
     self.assertFalse(StockLikeAcc(self.CP).faulted)
 
 
@@ -1374,7 +1365,6 @@ class TestFrames(unittest.TestCase):
   def test_law_inputs_from_the_car(self):
     # the law's inputs come from the bus-1 frames, decoded as in the study
     ci = make_ci()
-    acc = ci.CC.stock_acc
     seq = Sequence(400)
     for k in range(seq.n):
       ci.update(seq.packets(k))
@@ -1391,7 +1381,7 @@ class TestFrames(unittest.TestCase):
     self.assertEqual(ego.v_cluster_mph % 0.125, 0.0)
     self.assertAlmostEqual(ego.a_long_esp, 0.8 * math.sin((seq.n - 1) / 90), delta=0.006)
     self.assertFalse(ci.CS.is_metric)
-    cruise = acc.cruise
+    cruise = Cruise.from_car_control(CC, ci.CS)
     self.assertEqual(cruise.set_speed_mph, float(math.floor(CC.hudControl.setSpeed * CV.MS_TO_MPH + 0.5)))
     self.assertTrue(cruise.main_on)
 
@@ -1597,7 +1587,6 @@ class TestFaultPath(unittest.TestCase):
         n_diff += sends_off != sends_on
     self.assertGreater(n_diff, 100)  # before it: the law's frames
     self.assertTrue(ci_on.CC.stock_acc.faulted)
-    self.assertFalse(ci_on.CC.stock_acc_active)
 
   def test_hook_without_mode(self):
     out = structs.CarState()
@@ -1692,7 +1681,7 @@ class TestLostRadarFrame(unittest.TestCase):
     held = [r for r in rows if r[0] >= 200]
     self.assertFalse(any(r[1] for r in rows if r[0] >= 310))
     self.assertTrue(all(r[2] and r[3] == 0.0 and r[4] == 0.0 and not r[5] for r in held))
-    rows = self.standstill(lambda k, frames: frames, StockAccParams(hold_without_target=False), lead_until=300)
+    rows = self.standstill(lambda k, frames: frames, StockAccParams(hold_without_target=False, jerk_lower_max=4.0), lead_until=300)
     self.assertFalse(rows[-1][2])
     self.assertGreater(rows[-1][4], 0.5)
 
@@ -2394,29 +2383,6 @@ class TestAfterSend(unittest.TestCase):
     ci.update_after_send()  # the last step
     seen = [x[1] for x in log if x[0] == "inputs"]
     self.assertTrue(len(seen) == len(sent) and all(a is b for a, b in zip(seen, sent, strict=True)))
-
-  def test_selector_gets_the_cruise_state_of_the_previous_step(self):
-    # as before the change: the selector at step k reads self.cruise as the car controller step k-1 left it, not step k's
-    ci = make_ci()
-    acc, log = self.spies(ci)
-    seq = Sequence(1000)
-    expected, got = [], []
-    prev = Cruise()
-    for k in range(seq.n):
-      ci.update(seq.packets(k))
-      CC, CC_SP = seq.controls(k)
-      ci.apply(CC, CC_SP, k)
-      ci.update_after_send()
-      for x in log:
-        if x[0] == "selector":
-          expected.append(prev)
-          got.append(x[1])
-      log.clear()
-      prev = Cruise.from_car_control(CC, ci.CS)  # what apply k left in self.cruise
-      self.assertEqual(acc.cruise, prev, k)
-    self.assertEqual(expected, got)
-    self.assertGreater(len({c.set_speed for c in got}), 1)  # the cruise state does change in this run
-    self.assertTrue(any(c.enabled for c in got))
 
   def test_hook_is_a_no_op_with_the_mode_off(self):
     ci = make_ci(stock_like=False)

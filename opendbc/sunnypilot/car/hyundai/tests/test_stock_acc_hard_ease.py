@@ -12,7 +12,7 @@ import unittest
 
 from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import V_STOPREQ, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
 
@@ -40,7 +40,7 @@ class Rig:
 
   def step(self, target=True, vl=0.0, net=math.inf, gas=False, enabled=True, still=False):
     ego = Ego(v_ego=self.v, v_wheels_rear=self.v, v_cluster_mph=self.v / MPH, a_long_esp=self.a, gas_pressed=gas)
-    cr = Cruise(enabled=enabled, long_active=enabled, set_speed=20.0, gap=self.bar, main_on=True, set_speed_mph=45.0)
+    cr = Cruise(enabled=enabled, gap=self.bar, main_on=True, set_speed_mph=45.0)
     tgt = Target(True, TargetSource.RADAR, 1, self.d, vl - self.v) if target else NO_TARGET
     bound = net(self.v, self.d) if callable(net) else net
     outs = [law.update(1000.0 + self.t, tgt, ego, cr, 2.0, net_bound=bound) for law in self.laws]
@@ -201,8 +201,8 @@ class TestNeverWeaker(unittest.TestCase):
       for d in (3.0, 4.0, 5.0, 6.5, 8.0, 12.0):
         for areq in (-3.5, -2.0, -0.5, 0.0):
           v = v10 / 10.0
-          fl = TN.soft_stop_floor(C4, d, -v, v, C4.stopreq_v)
-          depth, rate = TN.hard_ease(C4, d, -v, v, areq, C4.stopreq_v)
+          fl = TN.soft_stop_floor(C4, d, -v, v, V_STOPREQ)
+          depth, rate = TN.hard_ease(C4, d, -v, v, areq, V_STOPREQ)
           self.assertLessEqual(min(fl, -depth), fl)
           self.assertGreater(depth, 0.0)
           self.assertGreaterEqual(rate, C4.hard_ease_j)
