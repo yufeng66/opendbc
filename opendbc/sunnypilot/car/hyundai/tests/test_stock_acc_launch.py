@@ -4,12 +4,11 @@ accel_start_jerk below accel_launch_v; the bound fades back in over 1 m/s of spe
 never steps); a rolling start is not exempt; the exemption ends at the first falling request, on gas, on disengage and on reset.
 """
 import dataclasses
-import math
 import unittest
 
 from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import DT, LAUNCH_STAND_V, StockLikeLaw
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
 
 MPH = 0.44704
 NO_LAUNCH = dataclasses.replace(TUNED_PARAMS, accel_launch_v=0.0, accel_launch_snap=0.0)
@@ -162,34 +161,6 @@ class TestLaw(unittest.TestCase):
     self.assertAlmostEqual(tn, tb, delta=0.25)  # measured 6.8 s both
     self.assertAlmostEqual(gn, gb, delta=1.0)  # measured peak gap 30.0 m both
     self.assertGreater(to, tb + 1.5)  # without the exemption 8.9 s, peak gap 53 m
-
-
-class TestLiveTune(unittest.TestCase):
-  def test_valid(self):
-    p = apply_live_tune(TUNED_PARAMS, '{"accel_launch_v": 6, "accel_launch_snap": 2.0}')
-    self.assertEqual((p.accel_launch_v, p.accel_launch_snap), (6.0, 2.0))
-    p = apply_live_tune(TUNED_PARAMS, '{"accel_launch_v": 0, "accel_launch_snap": 0}')
-    self.assertEqual((p.accel_launch_v, p.accel_launch_snap), (0.0, 0.0))
-    for good in (1.0, 4.5, 8.0, 0.0):
-      self.assertEqual(TUNABLE["accel_launch_v"](good), good)
-    for good in (0.3, 1.2, 3.0, 0.0):
-      self.assertEqual(TUNABLE["accel_launch_snap"](good), good)
-
-  def test_invalid_is_ignored_with_one_error_line(self):
-    for key, bad in (("accel_launch_v", "[0.5]"), ("accel_launch_v", "8.5"), ("accel_launch_v", "-1"), ("accel_launch_v", '"4.5"'),
-                     ("accel_launch_v", "true"), ("accel_launch_v", "null"), ("accel_launch_v", "[]"),
-                     ("accel_launch_snap", "0.1"), ("accel_launch_snap", "3.5"), ("accel_launch_snap", "-0.5"), ("accel_launch_snap", '"1.2"'),
-                     ("accel_launch_snap", "false")):
-      with self.subTest(key=key, bad=bad), self.assertLogs("carlog", "ERROR") as cm:
-        p = apply_live_tune(TUNED_PARAMS, '{"%s": %s}' % (key, bad))
-        self.assertEqual(p, TUNED_PARAMS)
-        self.assertEqual(len(cm.records), 1)
-        self.assertEqual(cm.records[0].msg["key"], key)
-
-  def test_the_checker_returns_floats(self):
-    self.assertIsInstance(TUNABLE["accel_launch_v"](5), float)
-    self.assertIsInstance(TUNABLE["accel_launch_snap"](0), float)
-    self.assertTrue(math.isfinite(TUNABLE["accel_launch_v"](5)))
 
 
 if __name__ == "__main__":

@@ -277,17 +277,7 @@ class TestSCurveRate(unittest.TestCase):
     self.assertLessEqual(m.jr, table + 0.01)  # the jerk table's value; the S curve's limit is lower still
 
 
-class TestLiveTuneRanges(unittest.TestCase):
-  def test_ranges_keep_every_value_effective(self):
-    from opendbc.sunnypilot.car.hyundai.stock_acc.params import TUNABLE
-    for key, bad in (("ant_hold_s", 0.6), ("stop_d_floor", 2.0), ("stop_hi_a", 1.0), ("stop_lag_s", 0.1), ("stop_lag_s", 1.0),
-                     ("stop_ref_shift", 3.5), ("rel_jerk", 0.05), ("rel_jerk", -0.1)):
-      with self.assertRaises(ValueError, msg=(key, bad)):
-        TUNABLE[key](bad)
-    for key, good in (("ant_hold_s", 0.5), ("stop_d_floor", 3.0), ("stop_hi_a", 1.4), ("stop_lag_s", 0.3), ("stop_ref_shift", 3.0),
-                      ("rel_jerk", 0.0), ("rel_jerk", 0.1)):
-      self.assertEqual(TUNABLE[key](good), good)
-
+class TestLongestHold(unittest.TestCase):
   def test_the_longest_hold_still_lets_the_anticipation_act(self):
     m = model(dataclasses.replace(TUNED_OFF, **TestNeverWeaker.ANT))
     kw = dict(v=25.0, vclu_mph=25.0 / MPH, vset_mph=75.0, gap_level=3, target=True)

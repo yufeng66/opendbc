@@ -82,12 +82,8 @@ def armed_rig(**kw):
 class TestSwitch(unittest.TestCase):
   def test_defaults_and_tune(self):
     self.assertEqual((DEFAULT_PARAMS.hard_ease_j, TUNED_PARAMS.hard_ease_j, TUNED_PARAMS.hard_ease_d), (0.0, 1.7, 6.5))
-    for text, want in (('{"hard_ease_j": 0}', (0.0, 6.5)), ('{"hard_ease_j": 1.0, "hard_ease_d": 5.5}', (1.0, 5.5)),
-                       ('{"hard_ease_j": 3, "hard_ease_d": 7.5}', (3.0, 7.5))):
-      p = apply_live_tune(TUNED_PARAMS, text)
-      self.assertEqual((p.hard_ease_j, p.hard_ease_d), want)
-    for text in ('{"hard_ease_j": 0.5}', '{"hard_ease_j": 3.1}', '{"hard_ease_j": true}', '{"hard_ease_d": 5.4}', '{"hard_ease_d": 7.6}',
-                 '{"hard_ease_j": NaN}'):
+    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"hard_ease_j": 0}'), dataclasses.replace(TUNED_PARAMS, hard_ease_j=0.0))
+    for text in ('{"hard_ease_j": 1.0}', '{"hard_ease_j": false}', '{"hard_ease_d": 6.5}'):
       self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS, text)
 
   def test_switch_off_is_the_law_without_the_item(self):

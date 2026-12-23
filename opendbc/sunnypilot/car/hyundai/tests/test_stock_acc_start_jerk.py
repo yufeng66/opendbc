@@ -5,10 +5,9 @@ across 0, and a bound that falls with the level). Rules proved here:
   - off by default (the copy and every tuned set with the field empty are unchanged); the tuned set has (0.22, 0.5, 0.22, 1.0)
   - the bound is j0 at or below a_lo, j1 at or above a_hi, linear between
   - above 0 the request never rises faster than the bound of its level (unrounded request, no slack), and it rises AT the bound while the
-    S curve is not the limit (a bound 1.5 times too high or too low fails); also for a live tune with j1 < j0 (fuzz)
+    S curve is not the limit (a bound 1.5 times too high or too low fails); also for a set with j1 < j0 (fuzz)
   - the rate carried from a brake release is cut to the bound at the crossing of 0; the release below 0 (item 5), falling requests and the
     reported JerkUpperLimit are exactly what they are with the field off
-  - the live tune parses 4 numbers or [], rejects everything else
 """
 import dataclasses
 import math
@@ -16,7 +15,7 @@ import unittest
 
 from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import DT, StockLikeLaw
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
 
 MPH = 0.44704
 NO_START = dataclasses.replace(TUNED_PARAMS, accel_start_jerk=())
@@ -190,33 +189,6 @@ class TestLaw(unittest.TestCase):
     self.assertGreater(law.model.jr, 0.0)
     law.reset()
     self.assertEqual(law.model.jr, 0.0)
-
-
-class TestLiveTune(unittest.TestCase):
-  def test_valid_and_off(self):
-    p = apply_live_tune(TUNED_PARAMS, '{"accel_start_jerk": [0.25, 0.5, 0.50, 1.0]}')
-    self.assertEqual(p.accel_start_jerk, (0.25, 0.5, 0.5, 1.0))
-    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"accel_start_jerk": []}').accel_start_jerk, ())
-    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"accel_start_jerk": [1, 0, 1, 2]}').accel_start_jerk, (1.0, 0.0, 1.0, 2.0))
-    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"accel_start_jerk": [0.1, 0.0, 0.1, 0.1]}').accel_start_jerk, (0.1, 0.0, 0.1, 0.1))
-    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"accel_start_jerk": [0.25, 0.5, 0.35, 1.0], "accel_snap": 0.4}').accel_snap, 0.4)
-
-  def test_invalid_is_ignored_with_one_error_line(self):
-    for bad in ("[0.25, 0.5, 0.5]", "[0.25, 0.5, 0.5, 1.0, 1.0]", '"0.25"', "0.25", "null", "true", '["a", 0.5, 0.5, 1.0]',
-                "[0.05, 0.5, 0.5, 1.0]", "[1.6, 0.5, 0.5, 1.0]", "[0.25, -0.1, 0.5, 1.0]", "[0.25, 1.6, 0.5, 2.0]", "[0.25, 0.5, 0.05, 1.0]",
-                "[0.25, 0.5, 0.5, 2.1]", "[0.25, 0.5, 0.5, 0.55]", "[0.25, 0.5, 0.5, 0.5]", "[0.25, 0.5, 0.5, 0.2]", "[true, 0.5, 0.5, 1.0]",
-                "[[0.25], 0.5, 0.5, 1.0]", "{}"):
-      with self.subTest(bad=bad), self.assertLogs("carlog", "ERROR") as cm:
-        p = apply_live_tune(TUNED_PARAMS, '{"accel_start_jerk": %s}' % bad)
-        self.assertEqual(p, TUNED_PARAMS)
-        self.assertEqual(len(cm.records), 1)
-        self.assertEqual(cm.records[0].msg["key"], "accel_start_jerk")
-
-  def test_the_checker_returns_a_tuple_of_floats(self):
-    out = TUNABLE["accel_start_jerk"]([1, 0, 1, 1])
-    self.assertEqual(out, (1.0, 0.0, 1.0, 1.0))
-    self.assertTrue(all(isinstance(x, float) for x in out))
-    self.assertEqual(TUNABLE["accel_start_jerk"](()), ())
 
 
 if __name__ == "__main__":

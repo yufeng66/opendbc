@@ -19,7 +19,7 @@ import math
 import unittest
 
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import DT, StockLikeLaw
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
 from opendbc.sunnypilot.car.hyundai.tests import stock_acc_sim as sim
 
 MPH = 0.44704
@@ -322,40 +322,6 @@ class TestClosedLoop(unittest.TestCase):
       _, t_base = self.scene(BASE, vx, d0, vl)
       _, t_on = self.scene(TUNED_PARAMS, vx, d0, vl)
       self.assertLessEqual(t_on, t_base + 0.08, (vx, d0, vl, t_base, t_on))  # the 4.0 m/s^3 cap costs up to 0.06 s here (12-19: +0.04 without it)
-
-
-class TestLiveTune(unittest.TestCase):
-  def test_valid(self):
-    p = apply_live_tune(TUNED_PARAMS, '{"accel_liftoff_s": 0.4, "accel_liftoff_need": 0.8}')
-    self.assertEqual((p.accel_liftoff_s, p.accel_liftoff_need), (0.4, 0.8))
-    p = apply_live_tune(TUNED_PARAMS, '{"accel_liftoff_s": 0, "accel_liftoff_need": 0}')
-    self.assertEqual((p.accel_liftoff_s, p.accel_liftoff_need), (0.0, 0.0))
-    for good in (0.15, 0.25, 1.5, 0.0):
-      self.assertEqual(TUNABLE["accel_liftoff_s"](good), good)
-    for good in (0.05, 0.5, 1.5, 0.0):
-      self.assertEqual(TUNABLE["accel_liftoff_need"](good), good)
-
-  def test_the_confirmation_frames(self):
-    p = apply_live_tune(TUNED_PARAMS, '{"accel_liftoff_n": 5}')
-    self.assertEqual(p.accel_liftoff_n, 5)
-    for good in (1, 3, 10):
-      self.assertEqual(TUNABLE["accel_liftoff_n"](good), good)
-    for bad in ("0", "11", "-1", "3.5", "true", '"3"', "null", "[3]"):
-      with self.subTest(bad=bad), self.assertLogs("carlog", "ERROR") as cm:
-        self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"accel_liftoff_n": %s}' % bad), TUNED_PARAMS)
-        self.assertEqual(len(cm.records), 1)
-        self.assertEqual(cm.records[0].msg["key"], "accel_liftoff_n")
-
-  def test_invalid_is_ignored_with_one_error_line(self):
-    for key, bad in (("accel_liftoff_s", "0.1"), ("accel_liftoff_s", "1.6"), ("accel_liftoff_s", "-0.3"), ("accel_liftoff_s", '"0.25"'),
-                     ("accel_liftoff_s", "true"), ("accel_liftoff_s", "null"), ("accel_liftoff_s", "[0.25]"),
-                     ("accel_liftoff_need", "0.01"), ("accel_liftoff_need", "1.6"), ("accel_liftoff_need", "-0.5"), ("accel_liftoff_need", '"0.5"'),
-                     ("accel_liftoff_need", "false"), ("accel_liftoff_need", "[]")):
-      with self.subTest(key=key, bad=bad), self.assertLogs("carlog", "ERROR") as cm:
-        p = apply_live_tune(TUNED_PARAMS, '{"%s": %s}' % (key, bad))
-        self.assertEqual(p, TUNED_PARAMS)
-        self.assertEqual(len(cm.records), 1)
-        self.assertEqual(cm.records[0].msg["key"], key)
 
 
 if __name__ == "__main__":

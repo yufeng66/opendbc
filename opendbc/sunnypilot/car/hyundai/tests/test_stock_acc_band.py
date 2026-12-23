@@ -52,34 +52,11 @@ class TestParams(unittest.TestCase):
       self.assertNotIn(k, TUNABLE)
     self.assertFalse(hasattr(TN, "BAND_G0"))
 
-  def test_live_tune_accepts_good_values(self):
-    ok = apply_live_tune(TUNED_PARAMS, '{"band_cap": [0, 0, 0.3, 0.25], "band_ju": [0, 0, 0.2, 0.2], "band_fade": 0.5, "band_enter_s": 3}')
-    self.assertEqual(ok.band_cap, (0.0, 0.0, 0.3, 0.25))
-    self.assertEqual(ok.band_ju, (0.0, 0.0, 0.2, 0.2))
-    self.assertEqual((ok.band_fade, ok.band_enter_s), (0.5, 3.0))
-    low = apply_live_tune(TUNED_PARAMS, '{"band_ju": [0, 0, 0.15, 0.15]}')  # the lowest rate of rise that the tune accepts
-    self.assertEqual(low.band_ju, (0.0, 0.0, 0.15, 0.15))
-    two = apply_live_tune(TUNED_PARAMS, '{"band_cap": [0, 0.4, 0.35, 0.3]}')  # bar 2 can be tuned too (off in the tuned set)
-    self.assertEqual(two.band_cap, (0.0, 0.4, 0.35, 0.3))
+  def test_the_tune_can_only_switch_it_off(self):
     off = apply_live_tune(TUNED_PARAMS, '{"band_cap": [], "band_ju": []}')
-    self.assertEqual((off.band_cap, off.band_ju), ((), ()))
-
-  def test_live_tune_refuses_bad_values_and_keeps_the_default(self):
-    bad = ('{"band_cap": [0.3, 0, 0.3, 0.25]}',  # bar 1 has no band
-           '{"band_cap": [0, 0, 0.3]}', '{"band_cap": [0, 0, 5, 0.25]}', '{"band_cap": [0, 0, 0.05, 0.25]}', '{"band_cap": [0, 0, true, 0.25]}',
-           '{"band_cap": "x"}', '{"band_cap": [0, 0, NaN, 0]}', '{"band_cap": 0.3}', '{"band_cap": [0, 0, null, 0]}',
-           '{"band_ju": [0, 0, 0.05, 0.2]}', '{"band_ju": [0, 0, 0.1, 0.2]}', '{"band_ju": [0, 0, 0.25, 0.14]}', '{"band_ju": [0, 0, 0.25, 2.0]}',
-           '{"band_fade": 0.01}', '{"band_fade": 5}', '{"band_enter_s": 99}', '{"band_enter_s": 0.1}', '{"band_enter_s": 0}')
-    for text in bad:
-      with self.subTest(text):
-        got = apply_live_tune(TUNED_PARAMS, text)
-        for k in ("band_cap", "band_ju", "band_fade", "band_enter_s"):
-          self.assertEqual(getattr(got, k), getattr(TUNED_PARAMS, k), k)
-
-  def test_a_bad_key_does_not_spoil_the_good_ones(self):
-    got = apply_live_tune(TUNED_PARAMS, '{"band_cap": [0, 0, 5, 0.25], "band_ju": [0, 0, 0.2, 0.2]}')
-    self.assertEqual(got.band_cap, TUNED_PARAMS.band_cap)
-    self.assertEqual(got.band_ju, (0.0, 0.0, 0.2, 0.2))
+    self.assertEqual(off, dataclasses.replace(TUNED_PARAMS, band_cap=(), band_ju=()))
+    self.assertNotIn("band_fade", TUNABLE)
+    self.assertNotIn("band_enter_s", TUNABLE)
 
 
 class TestWeight(unittest.TestCase):

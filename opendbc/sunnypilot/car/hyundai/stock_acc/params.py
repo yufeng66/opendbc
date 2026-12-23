@@ -11,8 +11,8 @@ Two parameter sets exist:
 
 RULE for every tuning feature: it is a new field of StockAccParams whose DEFAULT_PARAMS value switches the feature off, so that the
 code path of the copy stays what it was (identity, None, 0, off). TUNED_PARAMS then turns it on. A feature that cannot be written
-that way is a change of the copy and needs the user's decision first. A tunable number also gets an entry in TUNABLE with its valid
-range, so the live tuning (HyundaiStockAccTune) can set it for the tuned controller only.
+that way is a change of the copy and needs the user's decision first. The field that switches the feature also gets an entry in TUNABLE, so
+the live tuning (HyundaiStockAccTune) can switch it off for the tuned controller. Numbers change only with the code (user decision 12-23).
 """
 import json
 import math
@@ -303,11 +303,9 @@ TUNED_PARAMS = replace(
 
 
 # *** live tuning (controller 4 only) ***
-# The param HyundaiStockAccTune holds a JSON object, for example {"speed_profile": "B", "accel_max": 1.5}. At card start its keys
-# replace the fields of TUNED_PARAMS. A key that is not in TUNABLE, has the wrong type or lies outside its range is ignored (the
+# The param HyundaiStockAccTune holds a JSON object, for example {"urgent": false, "ant_k": 0}. At card start its keys
+# replace the fields of TUNED_PARAMS. It can only switch a feature on or off: a key that is not in TUNABLE or has another value is ignored (the
 # built-in value stays) with one error line that names the key. Nothing here can fault the car. The copy (controller 2) never reads it.
-# Not tunable: the radar and input fault timing (radar_stale_s, radar_fault_s, input_recover_s): they guard against a
-# silent radar and change only with the code; accel_min and jerk_max (below).
 
 def _bool() -> Callable[[Any], bool]:
   def check(v):
@@ -329,171 +327,38 @@ def _float(lo: float, hi: float) -> Callable[[Any], float]:
   return check
 
 
-def _any_of(*checks: Callable[[Any], float]) -> Callable[[Any], float]:
+def _off_only(name: str) -> Callable[[Any], Any]:
+  """the off value of the field (its value in the copy's set) and nothing else: a tune switches the feature off, it does not set a number"""
+  off = getattr(DEFAULT_PARAMS, name)
+  want = list(off) if isinstance(off, tuple) else off  # as the JSON gives it
+
   def check(v):
-    err = ValueError("no check")
-    for c in checks:
-      try:
-        return c(v)
-      except ValueError as e:
-        err = e
-    raise err
+    if isinstance(v, bool) or v != want:
+      raise ValueError(f"only {want} (off) can be set")
+    return off
   return check
 
 
-def _choice(*choices: str) -> Callable[[Any], str]:
-  def check(v):
-    if v not in choices or not isinstance(v, str):
-      raise ValueError(f"not one of {list(choices)}")
-    return v
-  return check
-
-
-def _int(lo: int, hi: int) -> Callable[[Any], int]:
-  def check(v):
-    if isinstance(v, bool) or not isinstance(v, int):
-      raise ValueError("not a whole number")
-    if not lo <= v <= hi:
-      raise ValueError(f"outside [{lo}, {hi}]")
-    return v
-  return check
-
-
-def _gap_mix() -> Callable[[Any], tuple[tuple[float, ...], ...]]:
-  def check(v):
-    if not isinstance(v, list) or len(v) != 4 or any(not isinstance(r, list) or len(r) != 4 for r in v):
-      raise ValueError("not 4 rows of 4 numbers")
-    rows = []
-    for row in v:
-      w = [_float(0.0, 1.0)(x) for x in row]
-      total = sum(w)
-      if abs(total - 1.0) > 0.01:
-        raise ValueError("a row does not sum to 1")
-      rows.append(tuple(x / total for x in w) if abs(total - 1.0) > 1e-9 else tuple(w))
-    return tuple(rows)
-  return check
-
-
-def _cap_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
-  """[] (off) or four numbers in [lo, hi], the cap at 0 / 5 / 15 / 30 m/s"""
-  def check(x: Any) -> tuple[float, ...]:
-    if isinstance(x, str) or not isinstance(x, (list, tuple)):
-      raise ValueError("want a list of 4 numbers or []")
-    if len(x) == 0:
-      return ()
-    if len(x) != 4:
-      raise ValueError("want 4 numbers (0/5/15/30 m/s) or []")
-    return tuple(_float(lo, hi)(v) for v in x)
-  return check
-
-
-def _start_jerk_tuple() -> Callable[[Any], tuple[float, ...]]:
-  """[] (off) or (j0, a_lo, j1, a_hi): the rise rate bound at a request of a_lo and below (m/s^3), the request level a_lo (m/s^2), the
-  bound at a_hi and above, the level a_hi (a_hi at least 0.1 above a_lo)"""
-  def check(x: Any) -> tuple[float, ...]:
-    if isinstance(x, str) or not isinstance(x, (list, tuple)):
-      raise ValueError("want a list of 4 numbers or []")
-    if len(x) == 0:
-      return ()
-    if len(x) != 4:
-      raise ValueError("want 4 numbers (j0, a_lo, j1, a_hi) or []")
-    j0, a_lo, j1, a_hi = (_float(lo, hi)(v) for v, (lo, hi) in zip(x, ((0.1, 1.5), (0.0, 1.5), (0.1, 1.5), (0.1, 2.0)), strict=True))
-    if a_hi < a_lo + 0.1 - 1e-9:
-      raise ValueError("a_hi is below a_lo + 0.1")
-    return (j0, a_lo, j1, a_hi)
-  return check
-
-
-def _bar_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
-  """[] (off) or four numbers, one per bar 1-4: 0 (off for the bar) or in [lo, hi]; bar 1 must be 0"""
-  def check(x: Any) -> tuple[float, ...]:
-    if isinstance(x, str) or not isinstance(x, (list, tuple)):
-      raise ValueError("want a list of 4 numbers (bars 1-4) or []")
-    if len(x) == 0:
-      return ()
-    if len(x) != 4:
-      raise ValueError("want 4 numbers (bars 1-4) or []")
-    out = tuple(_any_of(_float(0.0, 0.0), _float(lo, hi))(v) for v in x)
-    if out[0] != 0.0:
-      raise ValueError("bar 1 has no band: its entry must be 0")
-    return out
-  return check
-
-
-def _bar4_tuple(lo: float, hi: float) -> Callable[[Any], tuple[float, ...]]:
-  """[] (off) or four numbers, one per bar 1-4: bars 1-3 must be 0 (item 10 acts at bar 4 only: the analysis showed that bar 3 cannot take it), bar 4
-  is 0 (off) or in [lo, hi]"""
-  def check(x: Any) -> tuple[float, ...]:
-    out = _bar_tuple(lo, hi)(x)
-    if any(v != 0.0 for v in out[:3]):
-      raise ValueError("only bar 4 can be set: the entries of bars 1-3 must be 0")
-    return out
-  return check
-
-
-# field name -> function that returns the checked (and converted) value or raises ValueError with the reason
+# field name -> function that returns the checked value or raises ValueError with the reason. A tune only switches a feature on or off: a field
+# that is true or false takes both, a number or a list takes its off value alone
 TUNABLE: dict[str, Callable[[Any], Any]] = {
-  "cluster_from_selector": _bool(),
-  "speed_profile": _choice("A", "B"),
-  "gap3_profile": _choice("auto", "rise", "flat"),
-  "hold_without_target": _bool(),
-  "camera_stale_s": _float(0.2, 1.0),
-  "gap_mix": _gap_mix(),
+  # camera fusion (fusion.py)
   "fuse_cameras": _bool(),
   "fuse_car_camera": _bool(),
-  "fuse_take_s": _float(0.1, 1.0),
-  "fuse_far_take_m": _float(120.0, 204.0),  # the radar's range (LONG_DIST 204 m)
-  "fuse_keep_s": _float(0.5, 3.0),
   "fuse_stand_confirm": _bool(),
-  # accel_min and jerk_max are not tunable: a higher accel_min caps braking (also the driver-monitoring forced deceleration) and
-  # leaves the law's ramp deeper than the output; braking changes come as their own features
-  "accel_max": _float(0.2, CarControllerParams.ACCEL_MAX),
-  # tuning of the law (tuning.py): ranges are the span in which each was simulated and judged safe; a value at a limit is a valid tune
-  "accel_ju_scale": _float(0.4, 1.0),
-  "accel_snap": _float(0.0, 3.0),  # 0 = off
-  "accel_cap": _cap_tuple(0.6, 2.0),
-  "accel_start_jerk": _start_jerk_tuple(),  # [] = off; [j0, a_lo, j1, a_hi]
-  "accel_launch_v": _any_of(_float(0.0, 0.0), _float(1.0, 8.0)),  # m/s, 0 = no exemption of launches from a stop
-  "accel_launch_snap": _any_of(_float(0.0, 0.0), _float(0.3, 3.0)),  # m/s^4, 0 = accel_snap
-  "accel_liftoff_s": _any_of(_float(0.0, 0.0), _float(0.15, 1.5)),  # s, 0 = no lift-off
-  "accel_liftoff_need": _any_of(_float(0.0, 0.0), _float(0.05, 1.5)),  # m/s^2: the law's own request below minus this starts it, 0 = off
-  "accel_liftoff_n": _int(1, 10),  # law frames (20 ms) that the need must hold before the lift-off starts; 1 = at once
-  "ant_k": _float(0.0, 1.5),  # 0 = off
-  "ant_start": _float(0.05, 0.4),
-  "ant_floor": _float(-1.5, -0.3),  # never below the law's own braking: the anticipation is only the minimum of the two
-  "ant_dmin": _float(5.0, 20.0),
-  "ant_jerk": _float(0.3, 1.0),
-  "ant_hold_s": _float(0.0, 0.5),  # the target history of the law is 0.5 s long: more would never be reached
-  "stop_end_a": _float(0.0, 0.8),  # 0 = off
-  "stop_hi_a": _float(1.4, 2.5),
-  "stop_soft_v": _float(1.5, 4.0),
-  "stop_d_floor": _float(3.0, 4.0),
-  "stop_lag_s": _float(0.3, 0.8),
-  "stop_plan": _float(1.0, 2.0),
-  "stop_lead_v": _float(0.3, 2.0),
-  "stop_ref_shift": _float(0.0, 3.0),  # 4.0 removes the stop hold
-  "stop_shift_v": _float(1.5, 10.0),
-  "rel_jerk": _any_of(_float(0.0, 0.0), _float(0.1, 3.0)),  # 0 = off, else 0.1 or more
-  "rel_time": _float(1.0, 3.0),  # the easing of a brake that the law still asks for takes at least this long; never below 1 s
-  "comfort_max": _float(0.0, 1.26),
-  # item 6: the network's own command (net_mode is not tunable: controller 4 always takes the plain minimum)
-  "net_stop_hold": _bool(),
-  # item 7 / 8: jerk_lower_max is not tunable (the 4.0 limit is a rule, not a tuning). urgent is the kill switch of controller 4's urgent braking
-  "urgent": _bool(),
-  "urgent_jl": _float(1.0, 4.0),
-  # item 9: the band's limits per bar (bars 2-4), the fade outside the band, the time to fade the limits in
-  "band_cap": _bar_tuple(0.2, 1.0),
-  "band_ju": _bar_tuple(0.15, 1.0),
-  "band_fade": _float(0.1, 1.0),
-  "band_enter_s": _float(0.5, 5.0),
-  # item 10: the softer light braking of bar 4. decel_soft is its kill switch; brk_k / brk_jl are for bar 4 only (bars 1-3 must be 0)
-  "decel_soft": _bool(),
-  "brk_k": _bar4_tuple(0.0, 0.5),
-  "brk_jl": _bar4_tuple(0.2, 1.0),
-  # item 11: the ease of a hard brake before a stop. hard_ease_j 0 is its kill switch
-  "hard_ease_j": _any_of(_float(0.0, 0.0), _float(1.0, 3.0)),
-  "hard_ease_d": _float(5.5, 7.5),
-  # the last step before the cruise frame (shaping.py): one kill switch each
+  # tuning of the law (tuning.py)
+  **{name: _off_only(name) for name in (
+    "accel_ju_scale", "accel_snap", "accel_cap", "accel_start_jerk", "accel_launch_v", "accel_liftoff_s",  # item 2
+    "ant_k",  # item 3
+    "stop_end_a", "stop_ref_shift",  # item 4
+    "rel_jerk",  # item 5
+    "band_cap", "band_ju",  # item 9
+    "hard_ease_j",  # item 11
+  )},
+  "net_stop_hold": _bool(),  # item 6 (net_mode is not tunable: Stock+Model always takes the plain minimum)
+  "urgent": _bool(),  # item 8
+  "decel_soft": _bool(),  # item 10
+  # the last step before the cruise frame (shaping.py)
   "raw_to_value": _bool(),
   "release_start": _bool(),
 }

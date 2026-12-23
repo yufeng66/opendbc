@@ -8,7 +8,6 @@ copy's (no item 6). Rules that these tests prove:
   3. the stop hold cannot deadlock, ends on gas, and never holds with the planner out of stopping and the request above 0.05.
 """
 import dataclasses
-import json
 import math
 import random
 import unittest
@@ -89,33 +88,14 @@ class TestParams(unittest.TestCase):
     self.assertEqual((DEFAULT_PARAMS.net_mode, DEFAULT_PARAMS.net_stop_hold), (0, False))
     self.assertEqual((TUNED_PARAMS.net_mode, TUNED_PARAMS.net_stop_hold), (2, True))
 
-  def test_ranges(self):
-    # net_mode is not tunable (controller 4 always takes the plain minimum); the removed gate's thresholds no longer exist
-    for key in ("net_mode", "net_on_a", "net_off_a", "net_lead_gate"):
-      self.assertNotIn(key, TUNABLE)
-    for key, good, bad in (("net_stop_hold", (True, False), (0, "yes")),):
-      self.assertIn(key, TUNABLE)
-      for v in good:
-        TUNABLE[key](v)
-        # a value alone is valid unless the pair rule below says otherwise
-      for v in bad:
-        with self.subTest(key=key, v=v):
-          self.assertEqual(apply_live_tune(TUNED_PARAMS, json.dumps({key: v}) if v is not math.nan else '{"%s": NaN}' % key), TUNED_PARAMS)
-          with self.assertRaises((ValueError, TypeError, OverflowError)):
-            TUNABLE[key](v)
-
-  def test_live_tune_changes(self):
-    p = apply_live_tune(TUNED_PARAMS, '{"net_stop_hold": false, "net_mode": 2}')
-    self.assertEqual((p.net_stop_hold, p.net_mode), (False, 2))
-    for text in ('{"net_mode": 0}', '{"net_mode": 1}', '{"net_on_a": -0.5, "net_off_a": -0.2, "net_lead_gate": false}'):
-      self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS, text)  # no longer tunable, or unknown: ignored
+  def test_live_tune(self):
+    # net_mode is not tunable (Stock+Model always takes the plain minimum); the stop hold has its switch
+    self.assertNotIn("net_mode", TUNABLE)
+    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"net_stop_hold": false}'), dataclasses.replace(TUNED_PARAMS, net_stop_hold=False))
 
   def test_the_copy_never_reads_the_live_tune(self):
     from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
-    ci = make_car("1", tune='{"net_mode": 1, "net_stop_hold": true}')
-    self.assertEqual(ci.CC.stock_acc.params, DEFAULT_PARAMS)
-    ci = make_car("3", tune='{"net_mode": 0}')
-    self.assertEqual(ci.CC.stock_acc.params.net_mode, 2)
+    self.assertEqual(make_car("1", tune='{"net_stop_hold": true}').CC.stock_acc.params, DEFAULT_PARAMS)
     self.assertEqual(make_car("3").CC.stock_acc.params, C4)
 
   def test_raw_upper_bound_has_no_network_part(self):

@@ -37,15 +37,9 @@ class TestOff(unittest.TestCase):
   def test_functions_neutral_when_off(self):
     self.assertEqual(TN.release_rate(DEFAULT_PARAMS, -1.0, -0.5, True), math.inf)
 
-  def test_tuned_values_are_inside_the_live_tune_ranges(self):
-    for k in ("rel_jerk", "rel_time"):
-      self.assertIn(k, TUNABLE)
-      TUNABLE[k](getattr(TUNED_PARAMS, k))
-    # a live tune can turn each lever off, and rejects values outside the range
-    p = apply_live_tune(TUNED_PARAMS, '{"rel_jerk": 0}')
-    self.assertEqual(p.rel_jerk, 0.0)
-    for bad in ('{"rel_jerk": -1}', '{"rel_jerk": 9}', '{"rel_time": 0.1}'):
-      self.assertEqual(apply_live_tune(TUNED_PARAMS, bad), TUNED_PARAMS)
+  def test_the_tune_can_only_switch_it_off(self):
+    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"rel_jerk": 0}'), BEFORE)
+    self.assertNotIn("rel_time", TUNABLE)
 
   def test_levers_off_is_the_law_of_items_1_to_4(self):
     # the three levers off give the law a second instance without them gives: identical outputs on random inputs, and identical to the

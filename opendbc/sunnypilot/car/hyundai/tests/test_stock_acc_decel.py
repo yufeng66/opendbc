@@ -17,7 +17,6 @@ from unittest import mock
 
 import numpy as np
 
-from opendbc.car.carlog import carlog
 from opendbc.sunnypilot.car.hyundai.stock_acc import tuning as TN
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw
@@ -108,50 +107,13 @@ class TestParams(unittest.TestCase):
     self.assertEqual((TN.BRK_X, TN.BRK_XF, TN.BRK_Q_ON, TN.BRK_Q_OFF, TN.BRK_AL_ON, TN.BRK_AL_OFF), (0.3, 0.25, 2.0, 4.0, -1.0, -2.0))
     self.assertEqual((TN.BRK_JL_AL_ON, TN.BRK_JL_AL_OFF, TN.BRK_ENTER_S), (-1.5, -3.0, 2.0))
 
-  def test_live_tune_accepts_good_values(self):
-    ok = apply_live_tune(TUNED_PARAMS, '{"brk_k": [0, 0, 0, 0.5], "brk_jl": [0, 0, 0, 1.0]}')
-    self.assertEqual((ok.brk_k, ok.brk_jl), ((0.0, 0.0, 0.0, 0.5), (0.0, 0.0, 0.0, 1.0)))
-    low = apply_live_tune(TUNED_PARAMS, '{"brk_k": [0, 0, 0, 0.05], "brk_jl": [0, 0, 0, 0.2]}')
-    self.assertEqual((low.brk_k, low.brk_jl), ((0.0, 0.0, 0.0, 0.05), (0.0, 0.0, 0.0, 0.2)))
-    zero = apply_live_tune(TUNED_PARAMS, '{"brk_k": [0, 0, 0, 0], "brk_jl": [0, 0, 0, 0]}')
-    self.assertEqual((zero.brk_k, zero.brk_jl), ((0.0,) * 4, (0.0,) * 4))
-    off = apply_live_tune(TUNED_PARAMS, '{"brk_k": [], "brk_jl": []}')
-    self.assertEqual((off.brk_k, off.brk_jl), ((), ()))
-
-  def test_live_tune_refuses_bad_values_keeps_the_default_and_logs_the_key(self):
-    bad = {"brk_k": ('[0, 0, 0.3, 0.3]', '[0.1, 0, 0, 0.3]', '[0, 0.2, 0, 0.3]', '[0.3, 0.3, 0.3, 0.3]',  # bars 1-3 must be 0 (bar 3 cannot take it)
-                     '[0, 0, 0, 0.51]', '[0, 0, 0, 2]', '[0, 0, 0, -0.1]', '[0, 0, 0]', '[0, 0, 0, 0, 0]', '[0, 0, 0, true]', '[0, 0, 0, null]',
-                     '[0, 0, 0, "0.3"]', '"x"', '0.3', '{"4": 0.3}'),
-           "brk_jl": ('[0, 0, 0.3, 0.3]', '[0.3, 0, 0, 0.3]', '[0, 0.3, 0, 0.3]', '[0, 0, 0, 0.19]', '[0, 0, 0, 0.1]', '[0, 0, 0, 1.01]', '[0, 0, 0, 5]',
-                      '[0, 0, 0, -0.3]', '[0, 0, 0]', '[0, 0, 0, true]', '[0, 0, 0, null]', '0.3', '"x"'),
-           "decel_soft": ('0', '1', '"false"', 'null', '[]', '"off"')}
-    for key, texts in bad.items():
-      for text in texts:
-        with self.subTest(key=key, value=text), mock.patch.object(carlog, "error") as err:
-          got = apply_live_tune(TUNED_PARAMS, '{"%s": %s}' % (key, text))
-          self.assertEqual((got.decel_soft, got.brk_k, got.brk_jl), (TUNED_PARAMS.decel_soft, TUNED_PARAMS.brk_k, TUNED_PARAMS.brk_jl))
-          self.assertEqual(err.call_count, 1)  # one error line that names the key
-          self.assertEqual(err.call_args.args[0]["key"], key)
-
-  def test_nan_and_infinity_are_refused_by_the_json_reader(self):
-    for text in ('{"brk_k": [0, 0, 0, NaN]}', '{"brk_jl": [0, 0, 0, Infinity]}', '{"brk_k": [0, 0, 0, -Infinity], "decel_soft": false}'):
-      with self.subTest(text), mock.patch.object(carlog, "error") as err:
-        self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS)  # the whole tune is ignored
-        self.assertEqual(err.call_args.args[0]["key"], "<json>")
-
-  def test_a_bad_key_does_not_spoil_the_good_ones(self):
-    with mock.patch.object(carlog, "error"):
-      got = apply_live_tune(TUNED_PARAMS, '{"brk_k": [0, 0, 0.3, 0.3], "brk_jl": [0, 0, 0, 0.5]}')
-    self.assertEqual(got.brk_k, TUNED_PARAMS.brk_k)
-    self.assertEqual(got.brk_jl, (0.0, 0.0, 0.0, 0.5))
-
   def test_the_kill_switch(self):
     self.assertFalse(apply_live_tune(TUNED_PARAMS, '{"decel_soft": false}').decel_soft)
     self.assertTrue(apply_live_tune(TUNED_PARAMS, '{"decel_soft": true}').decel_soft)
     self.assertTrue(apply_live_tune(TUNED_PARAMS, '{"net_mode": 2}').decel_soft)  # on unless the tune says false
-    for key in ("decel_soft", "brk_k", "brk_jl"):
-      self.assertIn(key, TUNABLE)
-      self.assertIn(key, {f.name for f in dataclasses.fields(TUNED_PARAMS)})
+    self.assertIn("decel_soft", TUNABLE)
+    for key in ("brk_k", "brk_jl"):  # numbers: only with the code
+      self.assertNotIn(key, TUNABLE)
 
   def test_the_cards_set(self):
     """controller 4 starts with the item on, the kill switch turns it off, controller 2 never has it (and never reads the tune)"""
@@ -159,8 +121,7 @@ class TestParams(unittest.TestCase):
       p = make_car(mode).CC.stock_acc.params
       self.assertEqual((p.decel_soft, p.brk_k, p.brk_jl), (True, (0.0, 0.0, 0.0, 0.3), (0.0, 0.0, 0.0, 0.3)), mode)
       self.assertFalse(make_car(mode, tune='{"decel_soft": false}').CC.stock_acc.params.decel_soft, mode)
-      self.assertEqual(make_car(mode, tune='{"brk_k": [0, 0, 0, 0.2]}').CC.stock_acc.params.brk_k, (0.0, 0.0, 0.0, 0.2), mode)
-    copy = make_car("1", tune='{"decel_soft": true, "brk_k": [0, 0, 0, 0.5]}').CC.stock_acc.params
+    copy = make_car("1", tune='{"decel_soft": true}').CC.stock_acc.params
     self.assertEqual((copy.decel_soft, copy.brk_k, copy.brk_jl), (False, (), ()))
 
 

@@ -20,7 +20,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, RadarType
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 MODEL_PARAMS = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 starts with urgent braking on (item 8)
-DEVICE_TUNE = '{"net_mode": 2}'  # the live tune stored on the car since controller 4 was installed (net_mode is not tunable any more)
+DEVICE_TUNE = '{"net_mode": 2}'  # a tune with a retired key
 
 
 class TestSwitchAndFlags(unittest.TestCase):
@@ -80,30 +80,23 @@ class TestParams(unittest.TestCase):
     self.assertTrue(ci.CC.stock_acc.params.net_stop_hold)
     self.assertEqual(ci.CC.stock_acc.params.net_stop_hold, TUNED_PARAMS.net_stop_hold)
 
-  def test_net_mode_is_2_whatever_the_tune_says(self):
-    for tune in ('{"net_mode": 0}', '{"net_mode": 1}', '{"net_mode": 2}', '{"net_mode": 5}', 'not json', '{"net_mode": 0, "net_stop_hold": false}'):
-      with self.subTest(tune=tune):
-        ci = make_car("3", tune=tune)
-        self.assertEqual(ci.CC.stock_acc.params.net_mode, 2)
-
-  def test_the_tune_acts_otherwise(self):
-    ci = make_car("3", tune='{"accel_max": 1.0, "net_mode": 0, "net_stop_hold": false}')
-    self.assertEqual(get_live_tune(), '{"accel_max": 1.0, "net_mode": 0, "net_stop_hold": false}')
-    p = ci.CC.stock_acc.params
-    self.assertEqual((p.accel_max, p.net_mode, p.net_stop_hold), (1.0, 2, False))  # net_stop_hold is the tune's own business
-    self.assertEqual(dataclasses.replace(p, accel_max=TUNED_PARAMS.accel_max, net_stop_hold=True), MODEL_PARAMS)
+  def test_the_tune_acts(self):
+    text = '{"ant_k": 0, "net_stop_hold": false}'
+    ci = make_car("3", tune=text)
+    self.assertEqual(get_live_tune(), text)
+    self.assertEqual(ci.CC.stock_acc.params, dataclasses.replace(MODEL_PARAMS, ant_k=0.0, net_stop_hold=False))
 
   def test_no_tune_is_the_tuned_set(self):
     self.assertEqual(make_car("3", tune=None).CC.stock_acc.params, MODEL_PARAMS)
     self.assertEqual(make_car("3", tune="").CC.stock_acc.params, MODEL_PARAMS)
 
   def test_the_copy_and_the_off_mode_never_get_the_tune_after_mode_3(self):
-    make_car("3", tune='{"accel_max": 1.0}')
-    make_car("1", tune='{"accel_max": 1.0}')
+    make_car("3", tune='{"ant_k": 0}')
+    make_car("1", tune='{"ant_k": 0}')
     self.assertIsNone(get_live_tune())
 
-  def test_the_stored_device_tune_is_ignored_with_one_line_and_no_fault(self):
-    # the exact text stored on the car: one error line that names the key, the built-in set, and the car drives a window without a fault
+  def test_a_retired_key_is_ignored_with_one_line_and_no_fault(self):
+    # one error line that names the key, the built-in set, and the car drives a window without a fault
     with self.assertLogs("carlog", "INFO") as cm:
       ci = make_car("3", tune=DEVICE_TUNE)
     ignored = [r.msg for r in cm.records if isinstance(r.msg, dict) and r.msg.get("event") == "stock-like cruise tune ignored"]
@@ -120,13 +113,6 @@ class TestParams(unittest.TestCase):
     self.assertEqual(res["states"][:, freeze.STATE_COLS.index("faulted")].max(), 0.0)
     self.assertGreater(len(res["scc"]), 100)
 
-  def test_a_key_that_is_ignored_does_not_drop_the_other_keys(self):
-    for text in ('{"net_mode": 2, "accel_max": 1.0, "urgent": false}', '{"accel_max": 1.0, "net_mode": 1, "net_on_a": -0.5, "urgent": false}',
-                 '{"net_lead_gate": false, "accel_max": 1.0, "net_off_a": 0.0, "urgent": false}'):
-      with self.subTest(text=text):
-        p = make_car("3", tune=text).CC.stock_acc.params
-        self.assertEqual(p, dataclasses.replace(MODEL_PARAMS, accel_max=1.0, urgent=False))
-
   def test_start_log_names_the_copy_as_before_and_mode_2_starts_nothing(self):
     with self.assertLogs("carlog", "INFO") as cm:
       make_car("1")
@@ -140,7 +126,7 @@ class TestRequest(unittest.TestCase):
 
   def test_the_lower_of_the_tuned_law_and_the_planner(self):
     # (raw_to_value off: the law's aReqRaw is compared, not the one lowered to aReqValue)
-    r4 = Rig(make_car("3", tune='{"net_mode": 0, "raw_to_value": false}').CC.stock_acc.params)
+    r4 = Rig(make_car("3", tune='{"raw_to_value": false}').CC.stock_acc.params)
     self.assertEqual(r4.acc.params.net_mode, 2)
     r3 = Rig(dataclasses.replace(NET_OFF, raw_to_value=False))  # the tuned law's own request (item 6 off)
     for v, setv, a in ((20.0, 30.0, 1.0), (20.0, 30.0, -1.0), (20.0, 30.0, 1.9), (20.0, 30.0, 0.0), (15.0, 15.0, 0.3), (25.0, 20.0, -0.3),

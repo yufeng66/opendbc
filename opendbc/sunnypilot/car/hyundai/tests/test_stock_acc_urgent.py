@@ -63,29 +63,10 @@ class TestParams(unittest.TestCase):
     self.assertEqual((TUNED_PARAMS.urgent, TUNED_PARAMS.jerk_lower_max, TUNED_PARAMS.urgent_jl), (False, 4.0, 4.0))
 
   def test_tunable(self):
-    self.assertIn("urgent", TUNABLE)
-    self.assertIn("urgent_jl", TUNABLE)
-    self.assertNotIn("jerk_lower_max", TUNABLE)  # the 4.0 limit is a rule, not a tuning
-    self.assertEqual(TUNABLE["urgent"](False), False)
-    for bad in (0, 1, "false", None):
-      with self.assertRaises(ValueError):
-        TUNABLE["urgent"](bad)
-    for good in (1.0, 3.0, 4.0):
-      self.assertEqual(TUNABLE["urgent_jl"](good), good)
-    for bad in (0.9, 4.1, 5.0, math.nan, "4", True):
-      with self.assertRaises(ValueError):
-        TUNABLE["urgent_jl"](bad)
-
-  def test_tune_values(self):
     self.assertFalse(apply_live_tune(TUNED_PARAMS, '{"urgent": false}').urgent)
     self.assertTrue(apply_live_tune(TUNED_PARAMS, '{"urgent": true}').urgent)
-    self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"urgent_jl": 3.0}').urgent_jl, 3.0)
-    with self.assertLogs("carlog", "ERROR") as cm:
-      p = apply_live_tune(TUNED_PARAMS, '{"urgent_jl": 5.0}')  # above the car's 4.0 limit
-    self.assertEqual(p, TUNED_PARAMS)
-    self.assertEqual(cm.records[0].msg["key"], "urgent_jl")
-    with self.assertLogs("carlog", "ERROR"):
-      self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"jerk_lower_max": 6.0}'), TUNED_PARAMS)
+    for key in ("urgent_jl", "jerk_lower_max"):  # numbers: only with the code
+      self.assertNotIn(key, TUNABLE)
 
   def test_the_switch_the_planner_reads(self):
     for text, on in ((None, True), ("", True), ('{"net_mode": 2}', True), ('{"urgent": true}', True), ('{"urgent": false}', False),
@@ -396,7 +377,6 @@ class TestCardSide(unittest.TestCase):
     self.assertTrue(make_car("3", tune='{"net_mode": 2}').CC.stock_acc.params.urgent)
     self.assertFalse(make_car("3", tune='{"urgent": false}').CC.stock_acc.params.urgent)
     self.assertFalse(make_car("3", tune='{"net_mode": 2, "urgent": false}').CC.stock_acc.params.urgent)
-    self.assertEqual(make_car("3", tune='{"urgent_jl": 3.0}').CC.stock_acc.params.urgent_jl, 3.0)
 
   def test_controllers_1_and_2_never_have_it(self):
     self.assertFalse(make_car("1").CC.stock_acc.params.urgent)

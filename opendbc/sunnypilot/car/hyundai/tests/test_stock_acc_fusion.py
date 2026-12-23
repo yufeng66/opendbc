@@ -1369,28 +1369,10 @@ class TestParams(unittest.TestCase):
     self.assertEqual((DEFAULT_PARAMS.fuse_keep_s, DEFAULT_PARAMS.fuse_stand_confirm), (1.5, False))  # the copy never reads them
 
   def test_live_tune_of_the_fusion(self):
-    text = json.dumps(dict(fuse_cameras=False, fuse_take_s=0.5, fuse_far_take_m=150, fuse_car_camera=False,
-                           fuse_keep_s=2.0, fuse_stand_confirm=False))
-    out = apply_live_tune(TUNED_PARAMS, text)
-    self.assertEqual((out.fuse_cameras, out.fuse_take_s, out.fuse_far_take_m, out.fuse_car_camera, out.fuse_keep_s,
-                      out.fuse_stand_confirm), (False, 0.5, 150.0, False, 2.0, False))
-
-  def test_bad_values_are_ignored_with_one_error_line(self):
-    for key, value in (("fuse_take_s", 0.0), ("fuse_take_s", 5.0), ("fuse_take_s", "x"), ("fuse_far_take_m", 100.0), ("fuse_far_take_m", 400.0),
-                       ("fuse_far_take_m", 210.0),
-                       ("fuse_keep_s", 0.1), ("fuse_keep_s", 5.0), ("fuse_stand_confirm", 1),
-                       ("fuse_cameras", 1), ("fuse_car_camera", "yes")):
-      with self.subTest(key=key, value=value), self.assertLogs("carlog", "ERROR") as cm:
-        out = apply_live_tune(TUNED_PARAMS, '{"%s": %s}' % (key, repr(value).replace("'", '"').lower() if isinstance(value, (bool, str)) else value))
-        self.assertEqual(out, TUNED_PARAMS)
-        self.assertEqual(len(cm.records), 1)
-        self.assertEqual(cm.records[0].msg["key"], key)
-
-  def test_every_new_field_is_tunable_and_its_defaults_pass_the_check(self):
-    for key in ("fuse_cameras", "fuse_car_camera", "fuse_take_s", "fuse_far_take_m", "fuse_keep_s", "fuse_stand_confirm"):
-      self.assertIn(key, TUNABLE)
-      for params in (DEFAULT_PARAMS, TUNED_PARAMS):
-        self.assertEqual(TUNABLE[key](getattr(params, key)), getattr(params, key))
+    off = dict(fuse_cameras=False, fuse_car_camera=False, fuse_stand_confirm=False)
+    self.assertEqual(apply_live_tune(TUNED_PARAMS, json.dumps(off)), dataclasses.replace(TUNED_PARAMS, **off))
+    for key in ("fuse_take_s", "fuse_far_take_m", "fuse_keep_s"):  # numbers: only with the code
+      self.assertNotIn(key, TUNABLE)
 
 
 _CCSP = structs.CarControlSP
