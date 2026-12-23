@@ -64,9 +64,8 @@ SCC_ADDRS = (0x420, 0x421, 0x389)
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 LONG_CTRL_STATES = ("off", "pid", "stopping", "starting")  # the index stored in the carControl table
 
-# columns of the stored carControl table
-CC_COLS = ("enabled", "latActive", "longActive", "override", "accel", "longControlState", "setSpeed", "leadDistanceBars",
-           "driverMonitoringEscalation")
+# columns of the stored carControl table: enabled, latActive, longActive, override, accel, longControlState, setSpeed, leadDistanceBars,
+# driverMonitoringEscalation
 # the mode's own state per step (acc.output, acc.target and the flags), stored as float64
 STATE_COLS = ("a_req_raw", "a_req_value", "jerk_upper", "jerk_lower", "comfort_upper", "comfort_lower", "stop_req", "status",
               "ref_distance", "t_present", "t_d_rel", "t_v_rel", "t_track_id", "radar_stale", "input_fault", "faulted", "acc_faulted",

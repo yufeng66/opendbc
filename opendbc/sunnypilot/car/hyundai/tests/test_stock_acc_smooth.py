@@ -1,7 +1,6 @@
 """
-Tests of item 5 of the tuned controller (controller 4), smoothness: the soft release of the brake (rel_jerk) and the dead band of the
-speed control (deadband). Rules: both levers are off in the copy; neither makes braking weaker or later than the law's own ramp (the soft release only
-keeps the brake on longer; the dead band only zeroes small positive requests of the plain speed control).
+Tests of item 5 of the tuned controller (controller 4), smoothness: the soft release of the brake (rel_jerk). Rules: it is
+off in the copy; it does not make braking weaker or later than the law's own ramp (it only keeps the brake on longer).
 """
 import dataclasses
 import math
@@ -42,8 +41,7 @@ class TestOff(unittest.TestCase):
     self.assertNotIn("rel_time", TUNABLE)
 
   def test_levers_off_is_the_law_of_items_1_to_4(self):
-    # the three levers off give the law a second instance without them gives: identical outputs on random inputs, and identical to the
-    # tuned set of before when only they are switched off
+    # with rel_jerk off, rel_time has no effect: identical outputs on random inputs
     rng = random.Random(5)
     a, b = model(BEFORE), model(dataclasses.replace(TUNED_PARAMS, rel_jerk=0.0, rel_time=3.0))
     for _ in range(3000):

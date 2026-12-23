@@ -1,5 +1,5 @@
 """
-Camera fusion of the tuned cruise (controller 4): the target also follows a lead that a camera sees.
+Camera fusion of the tuned cruise (Stock+Model): the target also follows a lead that a camera sees.
 
 The frozen copy takes its target from the front radar's track list alone (StockTargetSelector; the car camera's object list only
 confirms a radar track). FusedTargetSelector keeps that selector as it is and adds two more sources of a lead:

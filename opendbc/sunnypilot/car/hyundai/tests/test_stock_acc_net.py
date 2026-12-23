@@ -53,8 +53,8 @@ class Rig:
                                       camera_frame=CamFrame())
     self.out = self.acc.output
 
-  def step(self, accel=0.0, v=None, lcs=LongCtrlState.pid, lead1=False, lead2=False, target=NO_TARGET, long_active=True, gas=False,
-           set_speed=25.0, lead1_ref="status", lead2_ref="status", dm=False, raw1=False, raw2=False):
+  def step(self, accel=0.0, v=None, lcs=LongCtrlState.pid, lead1=False, target=NO_TARGET, long_active=True, gas=False,
+           set_speed=25.0, lead1_ref="status", dm=False, raw1=False):
     acc = self.acc
     self.k += 1
     if v is not None:
@@ -550,7 +550,7 @@ def random_drive(rng, n):
   v = rng.choice((0.0, 3.0, 12.0, 25.0))
   acc_net = 0.0
   lcs = LongCtrlState.pid
-  lead1 = lead2 = False
+  lead1 = False
   target = NO_TARGET
   set_speed = rng.choice((8.0, 15.0, 25.0, 33.0))
   gas = False
@@ -565,7 +565,7 @@ def random_drive(rng, n):
       acc_net = rng.uniform(-3.0, 1.0)
     if rng.random() < 0.4:
       lead1 = rng.random() < 0.4
-      lead2 = rng.random() < 0.15
+      rng.random()  # not used: keeps the random sequence of these tests
     if rng.random() < 0.4:
       target = Target(True, TargetSource.RADAR, rng.randint(1, 5), rng.uniform(4.0, 80.0), rng.uniform(-6.0, 3.0)) if rng.random() < 0.5 else NO_TARGET
     if rng.random() < 0.1:
@@ -575,7 +575,7 @@ def random_drive(rng, n):
     for _ in range(seg):
       v = min(max(v + dv * DT, 0.0), 38.0)
       lcs = LongCtrlState.stopping if v < 0.3 and acc_net < 0.0 and rng.random() < 0.97 else LongCtrlState.pid
-      steps.append(dict(accel=acc_net, v=v, lcs=lcs, lead1=lead1, lead2=lead2, target=target, set_speed=set_speed, gas=gas,
+      steps.append(dict(accel=acc_net, v=v, lcs=lcs, lead1=lead1, target=target, set_speed=set_speed, gas=gas,
                         long_active=long_active))
   return steps[:n]
 

@@ -1,5 +1,5 @@
 """
-Tuning of the control law for the tuned controller (controller 4): gradual acceleration, early gentle braking, soft stop, smoothness.
+Tuning of the control law for the tuned controller (Stock+Model): gradual acceleration, early gentle braking, soft stop, smoothness.
 Every function returns the neutral value (inf, 0.0, the input) while its fields of StockAccParams are at their DEFAULT_PARAMS value
 (off), so the copy's path of the law is unchanged.
 """
@@ -103,7 +103,7 @@ def release_rate(p: StockAccParams, areq: float, raw: float, target: bool) -> fl
 
 
 # ---- item 9: extra smoothness inside the tolerance band of a bar (law.py computes the edges; the rules are here) ----
-# What the closed-loop and hard-brake runs found (untracked/stockacc_build/smooth_band): a limit on the RISE side (a cap on the positive request, a lower
+# What the closed-loop and hard-brake runs found: a limit on the RISE side (a cap on the positive request, a lower
 # rate of rise / of a brake's release) costs no safety margin at all (the hard-stop scenes are bit-identical), because it can only keep the request lower
 # than the law's: more braking, less acceleration. A limit on the FALL side delays the brake onset, and a delay of 0.1 m/s^2 for a fraction of a
 # second already costs 0.4-0.6 m of the smallest gap at a 3 m/s^2 stop of the lead in the scenes that are on the edge. So the band itself has none (user
@@ -118,8 +118,8 @@ BAND_Q_FLOOR = 0.5                         # m/s^2: the deceleration that the cl
 BAND_OTHER_LO, BAND_OTHER_HI = 0.03, 0.15  # m/s^2: a bound that asks for this much more braking than the law fades the band out
 
 
-# ---- item 10: softer light braking at bar 4 (option "B" of untracked/stockacc_build/decel_band; numbers in decel_build/DESIGN.md) ----
-BRK_BAR = 4                                # the only bar that item 10 acts on (the tune's entries for the other bars must be 0, and are not read)
+# ---- item 10: softer light braking at bar 4 ----
+BRK_BAR = 4                                # the only bar that item 10 acts on (the entries for the other bars must be 0, and are not read)
 BRK_LO, BRK_HI = 0.8, 1.5                  # m/s^2: the softening is in full up to the first braking level, fades out linearly to nothing at the second
 BRK_JL_HI = 0.6                            # m/s^2: the fall-rate limit acts while the law's own request is lighter than this much braking
 BRK_X, BRK_XF = 0.3, 0.25                  # the weight is full down to ref - BRK_X x (the lower half-width), then falls over BRK_XF x that half-width
@@ -268,9 +268,9 @@ def fall_limit(p: StockAccParams, bar: int) -> float:
   return band_value(p.brk_jl, bar) if p.decel_soft and bar == BRK_BAR else 0.0
 
 
-# ---- item 11: the ease of a hard brake before a stop (the study: untracked/c3x_logs_2026-12-21/analysis_smooth/design_C) ----
+# ---- item 11: the ease of a hard brake before a stop ----
 # m/s^2: a request this deep arms the item. The two harsh logged stops had -3.5, the deepest smooth logged stop had -2.84; stops that only just reached
-# -2.5 near 4 m/s ended harder with the item (analysis_smooth/build_C/touch.txt)
+# -2.5 near 4 m/s ended harder with the item
 HARD_EASE_ARM = 3.0
 HARD_EASE_V = 8.0       # m/s: never armed at or above this speed (the study's bound: the ease of a full brake starts near 5 m/s)
 HARD_EASE_LAG_S = 0.25  # s: the fitted delay plus lag of the car's brake response

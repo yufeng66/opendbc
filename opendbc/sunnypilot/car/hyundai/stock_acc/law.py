@@ -3,9 +3,9 @@ Control law of the stock-like cruise: the cruise frame's acceleration request, j
 target status and reference distance, as the car's own cruise unit (the ADRV) computes them.
 
 StockAccel is a line-by-line port of the reference model of the stock-cruise control-law study, version 4
-(untracked/c3x_logs_2026-12-17/stockacc_accel/stock_accel.py, class StockAccel, identified from 52 stock-cruise routes; the
-design and the scores are in report.txt there; version 3: the raw-track input stage and the kinematic floor's threshold
-NEED0, rawinput.txt; version 4: a continuous input stage and a least-squares lead acceleration, smooth.txt; the
+(class StockAccel there, identified from 52 stock-cruise routes; the study and its text files that are named below, such as
+report.txt, are not in this repository; version 3: the raw-track input stage and the kinematic floor's threshold
+NEED0; version 4: a continuous input stage and a least-squares lead acceleration; the
 reference's switches back to version 3 are not in this port). Same arithmetic in the same order, in plain Python (no numpy
 in the 50 Hz path):
   - _interp is numpy.interp for one value (same search, same formula, same end values);
@@ -23,8 +23,7 @@ Version 5 (hard braking; user decision 12-18): in 124 hard-braking windows of th
 deceleration while it brakes hard than the table's single coefficient (c_axf) says. Version 5 adds, to the distance control's request,
 HARD_GAIN * (ego acceleration - HARD_AXF0) while the filtered ego acceleration is below HARD_AXF0, weighted by how hard the distance
 control already brakes (0 above HARD_GATE_LO, 1 below HARD_GATE_HI). It fires only in hard braking (7.7 h of engaged-with-target stock
-data: the request differs by more than 0.05 m/s^2 in 0.5 % of the time, all of it inside the hard-braking windows). The fit and the
-checks are in untracked/stockacc_build/hardbrake_v5/README.md.
+data: the request differs by more than 0.05 m/s^2 in 0.5 % of the time, all of it inside the hard-braking windows).
 The term is off while the ESP acceleration is not valid (ESP12 LONG_ACCEL_STAT / _DIAG set, or the value at or below AX_INVALID: the
 first 0.4-0.5 s of 31 of the 52 routes read raw 0 = -10.23) and for HARD_AX_HOLD_S after it (a stuck -10.23 would turn the term on in
 following: -2.86 m/s^2 against -0.94 of version 4). Only the term is gated: version 4's own path (c_axf * axf) is as it was.
@@ -88,7 +87,7 @@ S_KIN = 4.0                     # m, standstill margin of that need
 # set NEED0 = 0.0 for the version-2 behavior.
 NEED0 = 0.3
 # --- hard braking (version 5): the ego-acceleration feedback of the distance control grows when the car brakes hard. Fitted on
-#     the routes of one half and checked on the other (hardbrake_v5/README.md).
+#     the routes of one half and checked on the other.
 HARD_AXF0 = -1.5                # m/s^2: the term starts below this (filtered) ego acceleration
 HARD_GAIN = 0.5                 # extra request per m/s^2 below HARD_AXF0 (the table's own term is c_axf = 0.095 per m/s^2, all the time)
 HARD_GATE_LO = -0.5             # the term is weighted by the distance control's own request: 0 above this value ...
@@ -357,13 +356,13 @@ class StockAccel:
     ax_valid (not in the reference; True = the reference): the ESP12 acceleration is valid (LONG_ACCEL_STAT / _DIAG clear); False, or ax at
     or below AX_INVALID, switches the version 5 term off until HARD_AX_HOLD_S after the value is valid again. The rest of the law is not
     touched (ax goes into the filter as before).
-    net_max (not in the reference; inf = the reference): item 6's bound, openpilot's request (net_mode 2). It is a
+    net_max (not in the reference; inf = the reference): item 6's bound, openpilot's request. It is a
     minimum with the law's request BEFORE item 4's soft-stop floor (the result is max(min(request, net_max), floor), still not above the
     request without the bound, max(request, floor)), so the soft stop's ease before a hold is kept; raw_max is applied after the floor.
     net_stop (not in the reference; False = the reference): the planner is in its stopping state (item 6, StockAccParams.net_stop_hold).
     With no target, below the StopReq speed and a request below 0 it sets the stop hold; that hold ends on gas, or when net_stop is False
     and the request is above RESTART_A. A hold set by a target ends by the target rule as before.
-    urgency (not in the reference; 0 = the reference): item 8, urgent braking (StockAccParams.urgent, controller 4): 0 to 1, from the planner. While it
+    urgency (not in the reference; 0 = the reference): item 8, urgent braking (StockAccParams.urgent, Stock+Model): 0 to 1, from the planner. While it
     is above 0 and the request falls below 0, the lower jerk limit is the table's raised toward urgent_jl by it. Not used without tn.urgent."""
     f = self.f
     d, rel = self._input_stage(target, d, rel)
@@ -436,7 +435,7 @@ class StockAccel:
         # Only the rise side: the band does not act on the braking side directly (it only lowers a positive request, to band_cap > 0 at the least, and
         # lowers the rate of rise; the lift-off's need below, which looks at negative values, is the same with or without it). Through the ramp state it
         # leaves behind (a slowed release keeps the request below 0 a little longer, so rel_peak stays) a LATER release of a brake can differ slightly
-        # from the law without the band: DESIGN.md section 10, review MEDIUM 1.
+        # from the law without the band.
         def ref_of(j):
           return gap_policy(v, j, p3, f) if self.gap_mix is None else gap_policy_mix(v, self.gap_mix[j - 1], p3, f)
         lo_e, hi_e = TN.band_edges(ref_of(band_bar - 1) if band_bar > 1 else 0.0, ref, ref_of(band_bar + 1) if band_bar < 4 else 0.0, band_bar)

@@ -18,7 +18,6 @@ OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), accel_start_jerk=()
            accel_liftoff_s=0.0, accel_liftoff_need=0.0, accel_liftoff_n=1, ant_k=0.0,
            stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0)
 TUNED_OFF = dataclasses.replace(TUNED_PARAMS, **OFF)
-TUNED_PARAMS_RAMP = TUNED_PARAMS
 ITEMS_235_OFF = dataclasses.replace(TUNED_PARAMS, accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, rel_jerk=0.0)
 
 

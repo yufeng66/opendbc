@@ -164,8 +164,8 @@ def _initialize_radar(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
 
 def _initialize_hyundai_stock_like_acc(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   # after _initialize_radar: needs the radar mode. The param is ignored unless the car meets the conditions.
-  # 0 = off, 1 = the frozen copy of the car's cruise, 3 = controller 4, the tuned controller with the planner's request as the network's
-  # value (a "1" stored as a bool reads as 1; the retired value 2 reads as 0).
+  # 0 = off, 1 = Stock Copy (the frozen copy of the car's cruise), 3 = Stock+Model (the tuned controller, never above the planner's
+  # request) (a "1" stored as a bool reads as 1; the retired value 2 reads as 0).
   if CP.brand == 'hyundai':
     mode = stock_like_acc_mode(params_dict.get(HYUNDAI_STOCK_LIKE_ACC_PARAM, 0))
     set_live_tune(None)

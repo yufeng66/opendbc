@@ -25,8 +25,7 @@ CAMERA_FREQUENCY = 33
 CAMERA_SLOT_PREFIXES = ("1_", "2_")
 CAMERA_STATUS_IN_LANE = 0x2D  # only in the first slot of 0x180
 
-# Car camera field scales: a fit of logged frames against the radar (untracked/c3x_logs_2026-12-17/analysis_carcam/common.py,
-# vfit.txt). The relative speed fit is suspect (odd offset; wraps beyond about -23 m/s closing).
+# Car camera field scales: a fit of logged frames against the radar. The relative speed fit is suspect (odd offset; wraps beyond about -23 m/s closing).
 CAMERA_DIST_SCALE = 0.05244
 CAMERA_DIST_OFFSET = -0.17
 CAMERA_LAT_SCALE = 0.0941  # left positive
@@ -48,7 +47,7 @@ RADAR_SIGNALS = frozenset({"CHECKSUM", "COUNTER"} | {
   prefix + name for prefix in ("1_", "2_")
   for name in ("STATE", "STATE_ALT", "AGE", "LONG_DIST", "LAT_DIST", "REL_SPEED", "MOTION_STATE", "NEW_SIGNAL_4", "TRACK_QUALITY")})
 
-# Track id rule of the stock-target study (untracked/c3x_logs_2026-12-17/stockacc_target/build_tab.py, object_ids): a slot
+# Track id rule of the stock-target study: a slot
 # keeps its id while it stays occupied (STATE != 0), its AGE does not fall by more than 1 and its distance does not jump by
 # more than 3 m against the previous cycle's distance + REL_SPEED * dt; any gap of more than 0.3 s between cycles starts new ids.
 TRACK_ID_JUMP_M = 3.0
@@ -123,7 +122,7 @@ class Ego:
   a_ego: float = 0.0  # m/s^2
   yaw_rate_deg: float = 0.0  # deg/s, left positive, as sent (ESP12)
   gas_pressed: bool = False
-  # inputs of the control law, decoded as in its study (stockacc_accel/build.py, lib.py): CarState.stock_acc_chassis, bus 1
+  # inputs of the control law, decoded as in its study: CarState.stock_acc_chassis, bus 1
   v_wheels_rear: float = 0.0  # m/s, mean of WHL_SPD11 WHL_SPD_RL and WHL_SPD_RR (km/h) / 3.6
   v_cluster_mph: float = 0.0  # mph, CLU11 CF_Clu_Vanz + CF_Clu_VanzDecimal (converted from km/h on a metric cluster: untested)
   a_long_esp: float = 0.0  # m/s^2, ESP12 LONG_ACCEL

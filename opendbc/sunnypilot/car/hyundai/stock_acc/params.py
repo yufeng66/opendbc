@@ -2,11 +2,11 @@
 Thresholds and limits of the stock-like cruise, in one place.
 
 Two parameter sets exist:
-  DEFAULT_PARAMS  the copy of the car's own cruise (HyundaiStockLikeAcc = 1, controller 2). FROZEN: it is not touched again
+  DEFAULT_PARAMS  the copy of the car's own cruise (HyundaiStockLikeAcc = 1, Stock Copy). FROZEN: it is not touched again
                   unless a major problem shows up (tests/test_stock_acc_freeze.py pins it and the bytes it sends). One change since the
                   freeze (user decision 12-18): law version 5, hard braking as firm as the car's own unit (law.py; the
                   freeze test's expected data was made again for it, and only the hard-braking moments differ).
-  TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 3, controller 4): the same classes with this set and the live tuning. All
+  TUNED_PARAMS    the tuned controller (HyundaiStockLikeAcc = 3, Stock+Model): the same classes with this set and the live tuning. All
                   tuning goes here and in the new parameters of StockAccParams.
 
 RULE for every tuning feature: it is a new field of StockAccParams whose DEFAULT_PARAMS value switches the feature off, so that the
@@ -39,7 +39,7 @@ class StockAccParams:
   input_recover_s: float = 2.0  # an input fault clears once the inputs were healthy (radar fresh) this long
 
   # car camera object list (0x180/0x181): older than this counts as no camera data (no camera confirmation for the
-  # target selector, no object ahead for the radar-empty check)
+  # target selector)
   camera_stale_s: float = 0.3
 
   # the cluster fields of the cruise frame (object distance, relative speed, object valid) carry the target selector's
@@ -89,8 +89,8 @@ class StockAccParams:
   accel_cap: tuple[float, ...] = ()
   # accel_start_jerk = (j0, a_lo, j1, a_hi) m/s^3, m/s^2, m/s^3, m/s^2: an extra upper bound on the rise rate of a request that is >= 0 and
   # rising (the S curve above; needs accel_snap > 0), by the level of the request: j0 at or below a_lo, j1 at or above a_hi, linear
-  # between. It keeps the first second of a climb gentle (the car's transmission downshifts when the request rises fast, not when it is high:
-  # untracked/stockacc_build/accel_start). It never touches the reported JerkUpperLimit field, falling requests or the release of a brake
+  # between. It keeps the first second of a climb gentle (the car's transmission downshifts when the request rises fast, not when it is high). It
+  # never touches the reported JerkUpperLimit field, falling requests or the release of a brake
   # (item 5). The bound holds at every step: the rate carried over from a brake release is cut to it when the request crosses 0, and a bound
   # that falls with the level (j1 < j0) takes the rate down with it. () = off. accel_snap = 0 also turns this rule off (and the launch fields
   # below): the bound acts through the S curve, which accel_snap = 0 does not use.
@@ -144,8 +144,8 @@ class StockAccParams:
   # eases); t = 1 s otherwise (the lead is gone, or the law asks to accelerate): that release ends within 1 s. It only keeps the brake on longer.
   rel_jerk: float = 0.0
   rel_time: float = 1.0
-  # item 6, the network's own command (CC.actuators.accel, openpilot's planner): net_mode 0 off (the copy), 2 plain minimum (controller 4;
-  # the value 1 is retired). Mode 2: the planner's request is always one more upper bound on aReqRaw (before the law's ramp, so the hand-over
+  # item 6, the network's own command (CC.actuators.accel, openpilot's planner): net_mode 0 off (the copy), 2 on (Stock+Model).
+  # On: the planner's request is always one more upper bound on aReqRaw (before the law's ramp, so the hand-over
   # keeps the ramp's jerk limits): the literal minimum. It is a bound, never a floor, so the controller is never weaker than without it. This
   # keeps what only the network does (a slow-down for a curve, a red light, a stop sign).
   # net_stop_hold: while the planner is in its stopping state (v < 0.3 m/s), StopReq is set below 0.85 m/s (law.py V_STOPREQ) with no target and
@@ -158,39 +158,39 @@ class StockAccParams:
   # level / jerk_lower_max seconds to reach 0 where its time is longer than accel_liftoff_s allows (above 1.0 m/s^2 of level at 4.0).
   # The copy (0) does not use it; every other parameter set needs a value above 0 (at 0 its request could not fall).
   jerk_lower_max: float = 0.0
-  # item 8, urgent braking (controller 4 only, see openpilot/sunnypilot/selfdrive/controls/lib/stock_acc_urgency.py): the planner sends
+  # item 8, urgent braking (Stock+Model only, see openpilot/sunnypilot/selfdrive/controls/lib/stock_acc_urgency.py): the planner sends
   # CarControlSP.urgency u (0 to 1) from the model's hardest planned braking. While u > 0 and the request falls below 0, the lower jerk limit is
   # the table's value raised toward urgent_jl by u (jl = table + u x (urgent_jl - table)); u = 1 gives urgent_jl (at most jerk_lower_max).
-  # urgent = False: u is not read at all. Controller 4 starts with it on (controller.py); the live tune key "urgent": false is the kill switch
-  # (the planner reads the same key: it does not lower the request and sends u = 0). Controller 2 never gets it (controller.py).
+  # urgent = False: u is not read at all. Stock+Model starts with it on (controller.py); the live tune key "urgent": false is the kill switch
+  # (the planner reads the same key: it does not lower the request and sends u = 0). Stock Copy never gets it (controller.py).
   urgent: bool = False
   urgent_jl: float = 4.0  # m/s^3
 
-  # item 9, extra smoothness inside the tolerance band (controller 4, bars 3-4), on the rise side only. The band of bar b = the following distances
+  # item 9, extra smoothness inside the tolerance band (Stock+Model, bars 3-4), on the rise side only. The band of bar b = the following distances
   # that are closer to bar b's reference distance than to the neighbouring bars' (between the midpoints to bars b-1 and b+1 at the speed; bar 4 has
   # no bar 5: its upper edge mirrors its lower half-width). Inside it the request gets two tighter limits (each tuple is per bar 1-4: 0 = off for
   # that bar, () = off, bar 1 always 0): band_cap = highest positive request (m/s^2), band_ju = highest rate of rise of the request (m/s^3; this
   # also slows the release of a brake: the brake stays on a little longer, never shorter). There is no limit on the braking side (user decision of 12-20;
   # a limit there costs 0.4-0.6 m of the smallest gap in a hard stop of the lead): the band does not act on it directly. Through the ramp state that a
-  # slowed release leaves behind, a later release of a brake can differ slightly from the law without the band (DESIGN.md section 10).
+  # slowed release leaves behind, a later release of a brake can differ slightly from the law without the band.
   # The limits fade in over band_enter_s (a new lead, entering the band, a start, a gas override)
   # and out AT ONCE on any sign of a need for more: the gap outside the band by band_fade x the half-width, closing on the lead (the deceleration
   # that stops the closing before the band's lower edge, against 0.5 m/s^2), the lead braking (acceleration below -0.4, none at -0.9), an ego
   # below 7-10 m/s or a lead below 2-4 m/s, urgent braking (urgency > 0) and any bound (the network's request, the anticipation) that asks for
-  # more braking than the law. Bars 1-2, stops and hard braking are as before. Design and numbers: untracked/stockacc_build/smooth_band/DESIGN.md
+  # more braking than the law. Bars 1-2, stops and hard braking are as before.
   band_cap: tuple[float, ...] = ()
   band_ju: tuple[float, ...] = ()
   band_fade: float = 0.25
   band_enter_s: float = 2.0
 
-  # item 10, softer light braking at bar 4 (controller 4, the tuned set only; user decision of 12-20, option "B" of untracked/stockacc_build/decel_band).
+  # item 10, softer light braking at bar 4 (Stock+Model, the tuned set only; user decision of 12-20).
   # decel_soft is the master switch (the live tune key "decel_soft": false turns the whole item off). brk_k (per bar, 0 = off, bars 1-3 always 0):
   # a braking request b (= -request) lighter than 1.5 m/s^2 is lowered to b (1 - brk_k w s(b)), s = 1 up to 0.8, falling to 0 at 1.5. brk_jl (per bar, 0 = off,
   # bars 1-3 always 0): the highest rate of fall of the request (m/s^3) while the law's own request is lighter than 0.6 m/s^2 of braking, lowered toward this
   # value by the weight w. w is the band's kind of weight (tuning.py brake_weight): 1 while the car sits close to the bar's reference distance and nothing
   # asks for more braking, 0 at once on any sign of a need (closing, a braking lead, any urgency, a lower request from the network or the anticipation).
   # The network's and the anticipation's own requests are never softened and the fall-rate limit never acts while one of them is the lowest request
-  # (law.py); braking deeper than 1.5 m/s^2 is never changed. Design and numbers: untracked/stockacc_build/decel_build/DESIGN.md
+  # (law.py); braking deeper than 1.5 m/s^2 is never changed.
   decel_soft: bool = False
   brk_k: tuple[float, ...] = ()
   brk_jl: tuple[float, ...] = ()
@@ -198,8 +198,8 @@ class StockAccParams:
   # item 11, the ease of a HARD brake before a stop (the tuned set only; user decision of 12-21). hard_ease_j > 0 on: once the request reached -3.0 m/s^2
   # behind a standing target (below 8 m/s), the brake is let go from a higher speed on and at a planned rate, not at the table's 5.0 m/s^3 below stop_soft_v.
   # hard_ease_j: the rate (m/s^3) that the ease is planned with; hard_ease_d: the gap (m) it aims at. Above stop_soft_v only the law's own request is eased
-  # (never the planner's or the urgent rule's), below it the request is never above item 4's floor. Rules and constants: tuning.py hard_ease; numbers:
-  # untracked/c3x_logs_2026-12-21/analysis_smooth/design_C. It needs item 4 (stop_end_a > 0).
+  # (never the planner's or the urgent rule's), below it the request is never above item 4's floor. Rules and constants: tuning.py hard_ease.
+  # It needs item 4 (stop_end_a > 0).
   hard_ease_j: float = 0.0
   hard_ease_d: float = 6.5
 
@@ -239,16 +239,16 @@ TUNED_PARAMS = replace(
   accel_snap=0.6,
   accel_cap=(2.0, 1.8, 1.5, 1.3),  # raised 12-19 (was 1.6 / 1.5 / 1.2 / 1.0): the climb is slow now, so it may go higher later
   # rise rate at most 0.22 m/s^3 at every level up to 1.0 (a_lo, a_hi only matter when j1 differs from j0): the request gains about 0.2 m/s^2
-  # in the first second and 0.4 in the second. Estimated chance of an engine rev-up in a start: 59 % -> 21 % (6 s window; accel_start_jerk
-  # study in untracked/stockacc_build/accel_start). Faster, 23 %: [0.22, 0.5, 0.30, 1.2]
+  # in the first second and 0.4 in the second. Estimated chance of an engine rev-up in a start: 59 % -> 21 % (6 s window).
+  # Faster, 23 %: (0.22, 0.5, 0.30, 1.2)
   accel_start_jerk=(0.22, 0.5, 0.22, 1.0),
   accel_launch_v=4.5,  # a launch from a stop is exempt below about 10 mph (user decision 12-19)
   accel_launch_snap=1.2,  # and uses the S curve of before (1.2): the standing start behind a lead is then as it was (10 mph at 6.8 s)
   # lift-off (12-19, the user's decision after the review of the raised cap): when the law's own demand is below -0.5 m/s^2 for 3 law frames
   # (60 ms) while the request is above 0, the request falls to 0 within 0.25 s (rate = level / 0.25, at most jerk_lower_max).
   # Closed loop (28 braking scenes, 8-24 m/s): the request crosses 0 no later than before the raised cap (+0.02 s at most, in 1 scene); the 3 frames
-  # cost 0.4 m of minimum gap on average against a lift-off at once (worst scene 0.7 m). Replay of 2.5 h of law frames (1.8 h with long control;
-  # untracked/stockacc_build/accel_start/dip_an.py): a demand below -0.5 with a positive request began 13 times with the gated net bound and
+  # cost 0.4 m of minimum gap on average against a lift-off at once (worst scene 0.7 m). Replay of 2.5 h of law frames (1.8 h with long control):
+  # a demand below -0.5 with a positive request began 13 times with the planner's bound (as it was then, not on at all times) and
   # 13 times in the law's own request; a brake (request below -0.3 within 3 s) followed in 11 and 9. The rest: one 1-frame dip (filtered), dips of
   # 20 and 30 frames (0.4 and 0.6 s) with no brake after them, and two long demands where the request stayed above -0.3. No dip of 2 to 19 frames
   # was recorded; the shortest brake lasted 30 frames.
@@ -278,13 +278,13 @@ TUNED_PARAMS = replace(
   net_mode=2,
   net_stop_hold=True,
   # item 7: no JerkLowerLimit and no fall of the request above 4.0 m/s^3 (user decision 12-19: margin below the car's own 4.3). The jerk table's
-  # own highest value is 3.7. Urgent braking (item 8) stays off here: controller.py turns it on for controller 4 only.
+  # own highest value is 3.7. Urgent braking (item 8) stays off here: controller.py turns it on for Stock+Model only.
   jerk_lower_max=4.0,
   urgent_jl=4.0,
-  # item 9: extra smoothness in the tolerance band of bars 3 and 4 (controller 4), the rise side only: a cap on the positive request and on its rate
-  # of rise / the release of a brake. Bar 3: cap 0.35 m/s^2 (the 89th percentile of the positive request in 8 min of controller 4's bar-3 band),
-  # rise rate 0.25 m/s^3 (92nd percentile); bar 4: 0.30 and 0.20 (tighter: 84th and 86th percentile of the bar-3 data; bar 4 has no controller-4 data
-  # yet). No limit on the braking side (user decision of 12-20), see untracked/stockacc_build/smooth_band/DESIGN.md.
+  # item 9: extra smoothness in the tolerance band of bars 3 and 4 (Stock+Model), the rise side only: a cap on the positive request and on its rate
+  # of rise / the release of a brake. Bar 3: cap 0.35 m/s^2 (the 89th percentile of the positive request in 8 min of Stock+Model's bar-3 band),
+  # rise rate 0.25 m/s^3 (92nd percentile); bar 4: 0.30 and 0.20 (tighter: 84th and 86th percentile of the bar-3 data; bar 4 has no Stock+Model data
+  # yet). No limit on the braking side (user decision of 12-20).
   band_cap=(0.0, 0.0, 0.35, 0.30),
   band_ju=(0.0, 0.0, 0.25, 0.20),
   # item 10: softer light braking at bar 4 only (option "B", user decision of 12-20): 30 % off a braking request lighter than 0.8 m/s^2, fading out to
@@ -302,10 +302,10 @@ TUNED_PARAMS = replace(
 )
 
 
-# *** live tuning (controller 4 only) ***
+# *** live tuning (Stock+Model only) ***
 # The param HyundaiStockAccTune holds a JSON object, for example {"urgent": false, "ant_k": 0}. At card start its keys
 # replace the fields of TUNED_PARAMS. It can only switch a feature on or off: a key that is not in TUNABLE or has another value is ignored (the
-# built-in value stays) with one error line that names the key. Nothing here can fault the car. The copy (controller 2) never reads it.
+# built-in value stays) with one error line that names the key. Nothing here can fault the car. Stock Copy never reads it.
 
 def _bool() -> Callable[[Any], bool]:
   def check(v):

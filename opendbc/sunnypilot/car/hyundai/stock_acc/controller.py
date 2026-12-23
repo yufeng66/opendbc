@@ -17,44 +17,43 @@ SCC12 StopReq and ACC_ObjDist_Ref (the reference distance); SCC14 ObjStatus (0 n
 StockAccParams.cluster_from_selector (on) also the cluster fields SCC12 ACC_ObjDist, SCC14 ACC_ObjRelSpd and ObjValid from
 the selector's held target. Every other field is today's.
 
-Camera fusion (controller 4 only, StockAccParams.fuse_cameras; fusion.py): the selector is a FusedTargetSelector, which also takes the
+Camera fusion (Stock+Model only, StockAccParams.fuse_cameras; fusion.py): the selector is a FusedTargetSelector, which also takes the
 comma camera's lead (CarControlSP.leadOne, a reference stored by the car controller step and read in the after-send step) and the car
 camera's in-lane object as leads. The radar measures; a standing radar track is followed only while a camera confirms it
 (StockAccParams.fuse_stand_confirm). The copy never stores or reads the lead.
 
-The network's own command (item 6, controller 4 only, StockAccParams.net_mode = 2; CarControl.actuators.accel is openpilot's planner request):
-at every law step the planner's request is one more upper bound on aReqRaw (the law's net_max, before item 4's soft-stop floor and before the
+The network's own command (item 6, Stock+Model only, StockAccParams.net_mode; CarControl.actuators.accel is openpilot's planner request): at every law
+step the planner's request is one more upper bound on aReqRaw (the law's net_max, before item 4's soft-stop floor and before the
 ramp), the plain minimum. So it only ever lowers the request, never raises it, and the hand-over follows the ramp's jerk limits. A planner
 request that is NaN or inf is no bound (logged once). With net_stop_hold the planner's stopping state (longControlState) also sets the stop
-hold without a target (law.py). The copy (net_mode 0) never reads any of it.
-Controller 4 is HyundaiStockLikeAcc = 3 (flag STOCK_LIKE_ACC_MODEL). The planner's request is its cruise law alone, or, while its model gate is
+hold without a target (law.py). The copy never reads any of it.
+Stock+Model is HyundaiStockLikeAcc = 3 (flag STOCK_LIKE_ACC_MODEL). The planner's request is its cruise law alone, or, while its model gate is
 open (the model plans a stop, a curve or slow traffic), the lower of the cruise law and the driving model's request (longitudinal_planner.py,
 stock_acc_model_gate.py), so the car runs the lower of the tuned law's request and the planner's. The planner side is in longitudinal_planner.py.
-Urgent braking (item 8, controller 4 only, StockAccParams.urgent; planner side: stock_acc_urgency.py): the planner reads the driving model's
+Urgent braking (item 8, Stock+Model only, StockAccParams.urgent; planner side: stock_acc_urgency.py): the planner reads the driving model's
 hardest planned braking and, when it is hard, lowers its request toward the model's own and sends the urgency u (0 to 1) as
 LongitudinalPlanSP.urgency -> CarControlSP.urgency. Here u only makes the fall of the request below 0 faster (law.py: the lower jerk limit,
 at most urgent_jl = 4.0 m/s^3). The planner's lowered request reaches the law as the net bound (before the ramp), as any other. The live tune
-key "urgent": false switches the whole rule off (the planner reads the same key). Controller 2 never reads u.
+key "urgent": false switches the whole rule off (the planner reads the same key). Stock Copy never reads u.
 Tolerance band (item 9, the tuned controller's bars 3 and 4, StockAccParams.band_*): while the following distance is closer to the bar's own reference
 than to the neighbouring bars' (and no sign of a need for more is there: closing, a braking lead, urgency, a lower bound from the network or the
 anticipation), the positive request is capped (band_cap) and its rate of rise is lower (band_ju; this also slows the release of a brake). The weight
 of the limits rises over band_enter_s and falls at once. There is no limit on the braking side: the band does not act on it directly (through the
 carried ramp state a later release can differ slightly).
-Live tune keys: band_cap, band_ju (lists of 4, one per bar; [] = off), band_fade, band_enter_s. Design: untracked/stockacc_build/smooth_band/DESIGN.md.
+Live tune keys: band_cap, band_ju ([] = off).
 Softer light braking (item 10, the tuned controller's bar 4 only, StockAccParams.decel_soft / brk_k / brk_jl; user decision of 12-20, option "B"):
 while the following distance is close to bar 4's reference and nothing asks for more braking (the same kind of weight as the band's, with its own
 thresholds: tuning.py brake_weight), a braking request of the law lighter than 1.5 m/s^2 is lowered by up to 30 % (in full up to 0.8), and while the
 law's own request is lighter than 0.6 m/s^2 of braking its rate of fall is lowered toward 0.30 m/s^3. The network's request and the anticipation are
 never softened, and the fall limit is not on while one of them (or the mode's bound or the soft stop) is the lowest request. Any urgency, a lead that
-brakes hard, a fast closing, a request from the network that brakes more: the weight is 0 at once. Bars 1-3, the copy (controller 2) and braking
-deeper than 1.5 m/s^2 are as without it. Live tune keys: decel_soft (false = the whole item off, the kill switch), brk_k, brk_jl (lists of 4: bars 1-3
-must be 0). Design and numbers: untracked/stockacc_build/decel_build/DESIGN.md.
+brakes hard, a fast closing, a request from the network that brakes more: the weight is 0 at once. Bars 1-3, Stock Copy and braking
+deeper than 1.5 m/s^2 are as without it. Live tune key: decel_soft (false = the whole item off, the kill switch).
 Ease of a hard brake before a stop (item 11, the tuned controller only, StockAccParams.hard_ease_j / hard_ease_d; user decision of 12-21): once the
 request reached -3.0 m/s^2 behind a standing target (at or below 1.0 m/s) with the car below 8 m/s, the brake is let go from about 5 m/s on at a planned
 rate (hard_ease_j = 1.7 m/s^3, more where the speed left is short) instead of below 3 m/s at the table's 5.0. Above 3 m/s only the law's own request is
 eased: the planner's request (also the urgent one) stays the lower bound it is. Below 3 m/s the request is never above item 4's floor. It ends at the stop
-hold, when the target is gone or moves, on gas and on disengage. A stop with a lighter brake is as without it. Live tune keys: hard_ease_j (0 = off,
-the kill switch), hard_ease_d (the gap it aims at). Rules: tuning.py hard_ease. Numbers: untracked/c3x_logs_2026-12-21/analysis_smooth/design_C.
+hold, when the target is gone or moves, on gas and on disengage. A stop with a lighter brake is as without it. Live tune key: hard_ease_j (0 = off,
+the kill switch). Rules: tuning.py hard_ease.
 The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
 acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its
 state. Live tune keys: release_start, raw_to_value (false = off, the kill switches).
@@ -68,8 +67,8 @@ Faults, two classes:
     card restarts: the car controller sends today's frames (its own tuning and lead data) and CarState reports accFaulted,
     so openpilot disengages with an alert and cannot engage again in this drive.
   - input fault: no complete radar cycle, or no valid arrival of one of the 16 radar frames, for radar_fault_s while engaged
-    (armed by the first cycle of the drive; before it, radar_fault_s of engaged time), or the radar-empty check (off by
-    default). CarState reports accFaulted while it lasts and until the inputs were healthy for input_recover_s; then it
+    (armed by the first cycle of the drive; before it, radar_fault_s of engaged time). CarState reports accFaulted while it lasts and until the inputs
+    were healthy for input_recover_s; then it
     clears by itself and the driver can engage again. The mode keeps sending its own frames (no target and no positive
     request while the radar is stale).
   The radar is stale when its last complete cycle or the last valid arrival (arrived, checksum and counter good) of any one of
@@ -134,7 +133,7 @@ class StockLikeAcc:
     # software fault (exception, non-finite value): latched until card restarts, the frames fall back to today's path
     self.faulted = False
     self.fault_reason = ""
-    # input fault (radar without complete cycles while engaged, radar alive but empty): carState.accFaulted while it lasts
+    # input fault (radar without complete cycles while engaged): carState.accFaulted while it lasts
     # and until the inputs were healthy for input_recover_s; the mode keeps sending its own frames
     self.input_fault = False
     self.input_fault_reason = ""
@@ -314,7 +313,7 @@ class StockLikeAcc:
     return min(u, 1.0) if u > 0.0 else 0.0  # (NaN is not above 0)
 
   def _planner_bound(self, CC) -> float:
-    """Item 6 (net_mode 2), at every law step: the bound on aReqRaw from the planner's request (math.inf = none), and self.net_stop."""
+    """Item 6 (net_mode), at every law step: the bound on aReqRaw from the planner's request (math.inf = none), and self.net_stop."""
     p = self.params
     a_net = float(CC.actuators.accel)
     self.net_stop = False
@@ -376,14 +375,14 @@ class StockLikeAccCarController:
   def __init__(self, CP, CP_SP):
     self.stock_acc: StockLikeAcc | None = None
     if stock_like_acc_enabled(CP, CP_SP):
-      # controller 2 (the frozen copy) runs DEFAULT_PARAMS; controller 4 (the tuned one) runs TUNED_PARAMS with the live tuning
-      # (HyundaiStockAccTune) and the plain minimum of its own request and the planner's request (net_mode 2: in this mode the planner's
+      # Stock Copy (frozen) runs DEFAULT_PARAMS; Stock+Model (the tuned controller) runs TUNED_PARAMS with the live tuning
+      # (HyundaiStockAccTune) and the plain minimum of its own request and the planner's request (in this mode the planner's
       # request is the cruise law, lowered by the driving model's request only while the planner's model gate is open, see
       # longitudinal_planner.py). One target selector and one law per card start (the law keeps the gap-level changes of the drive)
       model = stock_like_acc_model(CP, CP_SP)
       params = DEFAULT_PARAMS
       if model:
-        # controller 4 starts with urgent braking on (the tune's "urgent": false turns it off); controller 2 never has it
+        # Stock+Model starts with urgent braking on (the tune's "urgent": false turns it off); Stock Copy never has it
         params = apply_live_tune(dataclasses.replace(TUNED_PARAMS, urgent=True), get_live_tune())  # (never raises)
       # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
       carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "copy",
@@ -392,7 +391,7 @@ class StockLikeAccCarController:
 
   def update_stock_acc(self, CC, CS, CC_SP=None) -> None:
     """Every car controller frame (100 Hz), after the lead data and the tuning state are updated. The law runs on
-    the frames that send the cruise frame (50 Hz). CC_SP: CarControlSP (only controller 4 reads its urgency)."""
+    the frames that send the cruise frame (50 Hz). CC_SP: CarControlSP (only Stock+Model reads its urgency)."""
     acc = self.stock_acc
     if acc is not None:
       if acc.params.urgent:

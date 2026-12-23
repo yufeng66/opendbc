@@ -1,7 +1,8 @@
 """
-Tests of controller 4 (HyundaiStockLikeAcc = 3): the tuned controller with net_mode 2, so that it sends the lower of its own request and
-the planner's request (CarControl.actuators.accel). In this mode the planner's request is the driving model's own request (the planner
-side is tested in openpilot/selfdrive/controls/tests/test_longitudinal_planner_stock_acc.py). Controllers 1 and 2 stay as they are; the
+Tests of Stock+Model (HyundaiStockLikeAcc = 3): the tuned controller with item 6 on, so that it sends the lower of its own request and
+the planner's request (CarControl.actuators.accel). In this mode the planner's request is its cruise law, or the driving model's own
+request where that is lower and the planner's model gate is open (the planner side is tested in
+openpilot/selfdrive/controls/tests/test_longitudinal_planner_stock_acc.py). Openpilot's cruise and Stock Copy stay as they are; the
 retired value 2 reads as 0 (openpilot's own cruise).
 """
 import dataclasses

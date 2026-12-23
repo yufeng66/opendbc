@@ -1,6 +1,5 @@
 """
-Fitted tables of the stock-like cruise law (law.py): the FIT block of the reference model
-untracked/c3x_logs_2026-12-17/stockacc_accel/stock_accel.py, copied by untracked/stockacc_build/gen_law_fit.py
+Fitted tables of the stock-like cruise law (law.py): the FIT block of the study's reference model (not in this repository), copied by a script
 (same keys and values; one row of G per line). Do not edit by hand: refit in the study, then regenerate.
 """
 # BEGIN FITTED TABLES (written by fit.py; do not edit by hand)

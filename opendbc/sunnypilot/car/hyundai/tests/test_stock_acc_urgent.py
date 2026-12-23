@@ -289,7 +289,7 @@ class Scenes:
   def __init__(self, seed):
     self.rng = random.Random(seed)
 
-  def run(self, params, n=4000, stop_at=None):
+  def run(self, params, n=4000):
     rng = self.rng
     law = StockLikeLaw(params)
     cr_args = dict(enabled=True, gap=rng.choice([1, 2, 3]), main_on=True)

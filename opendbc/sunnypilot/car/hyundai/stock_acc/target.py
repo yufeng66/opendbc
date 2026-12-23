@@ -2,8 +2,8 @@
 Target selection of the stock-like cruise: which radar track the car follows.
 
 StockTargetSelector is the target choice of the Palisade's own adaptive cruise (the "ADRV" unit), identified from logs:
-a port of the reference model untracked/c3x_logs_2026-12-17/stockacc_target/stock_target.py, version 2.2 of 2026-12-18
-(class StockTarget, report.txt in that folder) with the same arithmetic in the same order. On held-out stock-cruise routes
+a port of the study's reference model, version 2.2 of 2026-12-18 (class StockTarget, not in this repository) with the same arithmetic in the same
+order. On held-out stock-cruise routes
 the reference has the same target as the car's unit in 98.2-98.6 % of the engaged radar cycles. The mode calls it once per
 complete radar cycle (about 20 Hz), engaged or not, as the unit runs; the target is held between cycles.
 

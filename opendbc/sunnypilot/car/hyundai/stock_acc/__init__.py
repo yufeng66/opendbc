@@ -1,8 +1,9 @@
 """
 Stock-like cruise for the CAN-FD blended Hyundai Palisade (fork-only, pal23sp).
 
-The mode picks its target from the front radar's tracks and the car camera's object list only, computes the
-acceleration request with a stock-like law and fills the cruise frame (SCC11/12/14 on the blended bus) the way the
+Stock Copy picks its target from the front radar's tracks, confirmed by the car camera's object list; Stock+Model also follows a lead that the
+comma camera or the car camera shows and never asks for more than openpilot's planner. The mode computes the acceleration request with a stock-like
+law and fills the cruise frame (SCC11/12/14 on the blended bus) the way the
 car's own unit does. It runs inside the Hyundai car controller (card).
 
 Keep this module light: the planner imports it to read the flag.
@@ -10,7 +11,8 @@ Keep this module light: the planner imports it to read the flag.
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
-PARAM_KEY = "HyundaiStockLikeAcc"  # INT: 0 openpilot's own cruise, 1 the frozen copy of the car's cruise, 3 the tuned controller (controller 4); 2 is retired
+# INT: 0 openpilot's own cruise, 1 Stock Copy (the frozen copy of the car's cruise), 3 Stock+Model (the tuned controller); 2 is retired
+PARAM_KEY = "HyundaiStockLikeAcc"
 TUNE_PARAM_KEY = "HyundaiStockAccTune"  # STRING: JSON object with the live tuning of the tuned controller (params.py)
 
 MODE_OFF, MODE_COPY, MODE_MODEL = 0, 1, 3  # value 2 is retired: a stored 2 reads as MODE_OFF
@@ -61,7 +63,7 @@ def stock_like_acc_enabled(CP, CP_SP) -> bool:
 
 
 def stock_like_acc_model(CP, CP_SP) -> bool:
-  """True when the mode runs controller 4, the tuned controller (TUNED_PARAMS + live tuning) instead of the frozen copy (controller 2). It takes
+  """True when the mode runs Stock+Model, the tuned controller (TUNED_PARAMS + live tuning), instead of Stock Copy, the frozen copy. It takes
   the plain minimum of its own request and the planner's request (the planner outputs its cruise law alone, or, while its model gate is open,
   the lower of the cruise law and the driving model's request)."""
   return stock_like_acc_enabled(CP, CP_SP) and bool(CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL)
