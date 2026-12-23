@@ -240,8 +240,10 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
       # the following-distance bar of the blended cars' pair: SCC12 TauGapSet (bar + 5) and the gap field of the radar's 0x398 (0x45 | bar << 3)
       distance_bar = StockLikeAccCarController.stock_acc_distance_bar(self, hud_control)
       if lka_steering:
-        # blended cars: ego data for the front radar; engaged as in the SCC12 openpilot sends (ACCMode)
-        can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, can_canfd_blended, CS, CC.enabled))
+        # blended cars: ego data for the front radar; engaged as in the SCC12 openpilot sends (ACCMode).
+        # With an ESCC board the ADRV is not muted and sends its own frame: keep the empty frame (no CarState)
+        adrv_cs = CS if can_canfd_blended and not self.ESCC.enabled else None
+        can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, can_canfd_blended, adrv_cs, CC.enabled))
         if can_canfd_blended and not self.ESCC.enabled:
           can_sends.extend(hyundaicanfd.create_radar_aux_messages(self.packer, self.CAN, self.frame, distance_bar))
       elif not self.ccnc_lfa_steering:

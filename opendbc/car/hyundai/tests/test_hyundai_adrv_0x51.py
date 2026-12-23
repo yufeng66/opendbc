@@ -7,6 +7,8 @@ from opendbc.car.hyundai import hyundaicanfd
 from opendbc.car.hyundai.hyundaicanfd import CanBus, adrv_0x51_can_canfd_blended_data, hkg_can_fd_checksum
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.values import CAR, DBC, HyundaiFlags
+from opendbc.sunnypilot.car.hyundai.escc import ESCC_MSG
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
 GearShifter = structs.CarState.GearShifter
 
@@ -175,6 +177,30 @@ class TestAdrv0x51CanCanfdBlended(unittest.TestCase):
     self.assertAlmostEqual(int.from_bytes(dat[8:10], 'little') / 100., 20.0, delta=0.01)
     self.assertEqual(dat[16], 0x02)
     self.assertEqual(int.from_bytes(dat[0:2], 'little'), hkg_can_fd_checksum(0x51, None, bytearray(dat)))
+
+  def test_escc_keeps_the_empty_frame(self):
+    # with an ESCC board the car's ADRV is not muted and sends its own 0x51: openpilot keeps the empty frame, byte for byte
+    fingerprint = palisade_fingerprint()
+    fingerprint[1][ESCC_MSG] = 8
+    CP = CarInterface.get_params(CAR.HYUNDAI_PALISADE_2023, fingerprint, [], True, False, False)
+    CP_SP = CarInterface.get_params_sp(CP, CAR.HYUNDAI_PALISADE_2023, fingerprint, [], True, False, False)
+    self.assertTrue(CP.openpilotLongitudinalControl and CP.flags & HyundaiFlags.CAN_CANFD_BLENDED and CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC)
+    CI = CarInterface(CP, CP_SP)
+    CAN = CanBus(CP)
+    packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+    kph = 20.0 * 3.6
+    msgs = [
+      packer.make_can_msg("ESP12", CAN.ECAN, {"YAW_RATE": -2.5}),
+      packer.make_can_msg("WHL_SPD11", CAN.ECAN, {"WHL_SPD_FL": kph, "WHL_SPD_FR": kph, "WHL_SPD_RL": kph, "WHL_SPD_RR": kph}),
+      packer.make_can_msg("SAS11", CAN.ECAN, {"SAS_Angle": -15.3}),
+    ]
+    ref_packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+    for i in range(300):
+      CI.update([(int(i * 1e7), msgs)])
+      _, sends = CI.apply(structs.CarControl(enabled=True).as_reader(), structs.CarControlSP(), int(i * 1e7))
+      sent = [s for s in sends if s[0] == 0x51]
+      self.assertEqual(sent, [ref_packer.make_can_msg("ADRV_0x51", CAN.ACAN, {})])
+    self.assertNotEqual(CI.CS.adrv_speed, 0.0)  # the ego data was there; only the ESCC gate kept it out of the frame
 
   def test_stock_long_sends_no_0x51(self):
     CP = palisade_cp(False)
