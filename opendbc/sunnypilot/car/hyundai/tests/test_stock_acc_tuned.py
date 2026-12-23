@@ -310,10 +310,10 @@ class TestLiveTune(unittest.TestCase):
     self.assertEqual(sorted(line["key"] for line in lines), ["accel_max", "nope", "rel_jerk"])
 
   def test_the_curve_speed_switch_passes_to_the_planner(self):
-    text = '{"curve_speed": true}'
+    text = '{"curve_speed": false}'
     with self.assertNoLogs("carlog", "ERROR"):
       self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS)
-    self.assertIs(planner_switches_from_tune(text).curve_speed, True)
+    self.assertIs(planner_switches_from_tune(text).curve_speed, False)
 
   def test_not_finite_numbers(self):
     for text in ('{"accel_max": NaN}', '{"accel_max": Infinity}', '{"accel_min": -Infinity}', '{"accel_max": 1e999}'):

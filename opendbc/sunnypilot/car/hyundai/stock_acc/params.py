@@ -361,7 +361,7 @@ class PlannerSwitches:
   stop_target: bool = True     # the stop-point target (stock_acc_stop_target.py)
   early_brake: bool = True     # the gentle early braking (the same file)
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
-  curve_speed: bool = False    # the curve speed rule (stock_acc_curve_speed.py)
+  curve_speed: bool = True     # the curve speed rule (stock_acc_curve_speed.py)
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
 
 
