@@ -57,6 +57,10 @@ class CarStateExt:
 
     self.aBasis = cp.vl["TCS13"]["aBasis"]
 
+    # fork (pal23sp): display only. get_can_parsers has added the message without the alive check under the same flag: this read must not add it
+    if self.CP_SP.flags & HyundaiFlagsSP.ENGINE_RPM:
+      ret.deprecated.engineRpm = cp.vl["EMS_366"]["N"]
+
     if self.CP_SP.flags & HyundaiFlagsSP.NON_SCC:
       cruise_msg = "LABEL11" if self.CP.flags & HyundaiFlags.EV else \
                    "E_CRUISE_CONTROL" if self.CP.flags & HyundaiFlags.HYBRID else \

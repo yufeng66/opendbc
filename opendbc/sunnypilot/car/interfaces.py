@@ -16,7 +16,7 @@ from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.values import HondaFlags
-from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR, HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
@@ -134,6 +134,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_hyundai_stock_cruise_buttons(CP, CP_SP, params_dict)
   _initialize_hyundai_radar_radius_smoothing(CP, CP_SP, params_dict)
   _initialize_hyundai_cluster_side_cars(CP, CP_SP, params_dict)
+  _initialize_hyundai_engine_rpm(CP, CP_SP, params_dict)
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
@@ -222,6 +223,19 @@ def _initialize_hyundai_cluster_side_cars(CP: structs.CarParams, CP_SP: structs.
     CP_SP.flags |= HyundaiFlagsSP.CLUSTER_SIDE_CARS.value
     if value == 2:
       CP_SP.flags |= HyundaiFlagsSP.CLUSTER_SIDE_CARS_BIT_19.value
+
+
+ROUND_GAUGES_PARAM = "RoundGauges"
+
+
+def _initialize_hyundai_engine_rpm(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # fork (pal23sp): the engine speed for the round gauges on the driving screen, display only. Only on the platform whose logs prove the message.
+  try:
+    on = int(params_dict.get(ROUND_GAUGES_PARAM, 0)) == 1  # a bool, or "1" / b"1"
+  except (TypeError, ValueError):
+    on = False
+  if on and CP.carFingerprint == HYUNDAI_CAR.HYUNDAI_PALISADE_2023:
+    CP_SP.flags |= HyundaiFlagsSP.ENGINE_RPM.value
 
 
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

@@ -362,7 +362,11 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     if CP.flags & HyundaiFlags.CANFD:
       return self.get_can_parsers_canfd(CP)
 
+    pt_msgs = []
+    if CP_SP.flags & HyundaiFlagsSP.ENGINE_RPM:
+      pt_msgs.append(("EMS_366", math.nan))  # display only: nan = no alive check, so this message can't make canValid false
+
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).ECAN if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 0),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_msgs, CanBus(CP).ECAN if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).CAM if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 2),
     }

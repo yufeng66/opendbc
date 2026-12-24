@@ -45,7 +45,7 @@ class HyundaiFlagsSP(IntFlag):
   RADAR_LEAD_ONLY = 2 ** 12
   RADAR_FULL_RADAR = 2 ** 13
   # fork-only (pal23sp): a high bit, clear of the flags sunnypilot adds next (CarParamsSP.flags is a UInt32).
-  # At every sync with upstream, check that no upstream flag in this class has taken bits 25-30; if one has, move these. Bits 25-30 are all taken.
+  # At every sync with upstream, check that no upstream flag in this class has taken bits 24-30; if one has, move these. Bits 24-30 are all taken.
   STOCK_LIKE_ACC = 2 ** 30  # stock-like cruise: target from the radar + car camera, stock-like law (stock_acc/)
   STOCK_LIKE_ACC_MODEL = 2 ** 28  # with STOCK_LIKE_ACC: Stock+Model, the tuned controller (TUNED_PARAMS + live tuning, never above the
   #                                 planner's request) instead of Stock Copy, the frozen copy
@@ -53,3 +53,4 @@ class HyundaiFlagsSP(IntFlag):
   RADAR_RADIUS_SMOOTHING = 2 ** 29  # the path radius sent to the front radar (ADRV_0x51) from a low-passed yaw rate (param HyundaiRadarRadiusSmoothing)
   CLUSTER_SIDE_CARS = 2 ** 26  # the cars in the neighbor lanes in 0x399 / 0x39a for the cluster, display only (param HyundaiClusterSideCars 1 or 2)
   CLUSTER_SIDE_CARS_BIT_19 = 2 ** 25  # with CLUSTER_SIDE_CARS: also bit 19 of 0x399 (param HyundaiClusterSideCars 2)
+  ENGINE_RPM = 2 ** 24  # engine speed from EMS_366 in carState.deprecated.engineRpm, display only (param RoundGauges)
