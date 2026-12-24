@@ -330,6 +330,11 @@ typedef struct {
   RxStatus rx_status[MAX_RX_CHECKS];  // dynamic state of current_safety_config.rx_checks
 
   uint32_t honda_brake;
+  // Accord on the angle-loop EPS firmware, see honda_angle_loop_steer_check
+  int honda_angle_valid_samples;   // STEERING_SENSORS samples in a row with a valid absolute angle, up to MAX_SAMPLE_VALS + 1
+  int honda_angle_limiter_min;     // range of openpilot's angle limiter setpoint that is consistent with the frames so far,
+  int honda_angle_limiter_max;     // in 0xE4 units
+  int honda_angle_blocked_frames;  // steering requests blocked in a row
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;
 
@@ -381,6 +386,7 @@ typedef struct {
   bool honda_bosch_long;
   bool honda_bosch_radarless;
   bool honda_bosch_canfd;
+  bool honda_angle_loop;  // Accord on the angle-loop EPS firmware: 0xE4 carries an angle setpoint
   HondaHw honda_hw;
 
   bool hyundai_ev_gas_signal;
