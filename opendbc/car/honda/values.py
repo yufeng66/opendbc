@@ -58,6 +58,20 @@ class CarControllerParams:
   ANGLE_ERROR_MAX_V = [35.4, 23.4, 45.0, 61.0, 25.0, 12.2]  # deg
   ANGLE_ARM = 2  # 0xE4 STEER_CONTROL_ARM: the EPS angle loop runs only while it reads 2; sent on every frame
   ANGLE_STEER_ACTUATOR_DELAY = 0.15  # s, the inner angle loop's lag (model value; lagd learns the rest)
+  # Extra look-ahead by speed for modeld's steering delay (lat_delay.py, param HondaLookAheadTable); nothing else uses it.
+  # The EPS angle loop follows the setpoint more slowly at low speed, and lagd learns one delay for all speeds. Lateness
+  # of the real curvature behind the model's intention, measured by cross-correlation: 0.21 s at 11-13.4 m/s, 0.16 s at
+  # 13.4-15.6, 0.10 s at 15.6-17.9, 0.04 s at 17.9-20.1, no trend above that. Each node is uncertain by about 0.05 s.
+  # These were measured with lateralDelay at its 0.35 s default, so the table is a floor relative to REF, not a plain
+  # addition: with extra > 0 the delay becomes max(delay, min(delay, REF) + extra), so a learned delay that already covers
+  # part of the lateness is not counted twice; with extra = 0 it is left as it is.
+  # They were also measured with a model whose plan was read at the delay. A model that takes the look-ahead as an input
+  # may react by another amount, so the setting is off by default until that is measured.
+  # 5-9 m/s has no usable measurement and only ramps the table in; below 5 m/s nothing changes. Linear between the
+  # nodes, zero outside them.
+  ANGLE_LOOP_LAT_DELAY_EXTRA_REF = 0.35  # s, the lateralDelay the table was measured against
+  ANGLE_LOOP_LAT_DELAY_EXTRA_BP = [5.0, 9.0, 12.5, 14.5, 16.5, 18.5, 20.5]  # m/s
+  ANGLE_LOOP_LAT_DELAY_EXTRA_V = [0.0, 0.20, 0.20, 0.15, 0.10, 0.05, 0.0]  # s
 
   def __init__(self, CP):
     if CP.carFingerprint in (CAR.HONDA_CRV, CAR.HONDA_CRV_EU, CAR.ACURA_RDX):
