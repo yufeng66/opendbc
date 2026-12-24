@@ -488,6 +488,10 @@ HONDA_BOSCH_ALT_RADAR = frozenset(c for c in CAR if c.config.flags & HondaFlags.
 HONDA_BOSCH_RADARLESS = frozenset(c for c in CAR if c.config.flags & HondaFlags.BOSCH_RADARLESS)
 HONDA_BOSCH_CANFD = frozenset(c for c in CAR if c.config.flags & HondaFlags.BOSCH_CANFD)
 
+# Bosch cars whose camera object list may serve as radar points (bosch_object_list.py, param HondaCameraObjects).
+# The Accord only: the one platform where the scale constants were checked on logs.
+HONDA_BOSCH_OBJECT_LIST_CARS = frozenset({CAR.HONDA_ACCORD})
+
 
 STEER_THRESHOLD = {
   # default is 1200, overrides go here

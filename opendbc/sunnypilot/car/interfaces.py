@@ -15,7 +15,7 @@ from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
-from opendbc.car.honda.values import HondaFlags
+from opendbc.car.honda.values import HONDA_BOSCH_OBJECT_LIST_CARS, HondaFlags
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
@@ -119,6 +119,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
+  _initialize_honda(CP, params_dict)
 
 
 def _initialize_custom_longitudinal_tuning(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
@@ -204,3 +205,13 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
 
     if toyota_tss2_smooth and CP.flags & ToyotaFlags.TSS2 and CP.openpilotLongitudinalControl:
       CP_SP.flags |= ToyotaFlagsSP.TSS2_SMOOTH.value
+
+
+def _initialize_honda(CP: structs.CarParams, params_dict: dict[str, str]) -> None:
+  # The stock camera's object list as radar points. Stock cruise only on purpose: with openpilot longitudinal the points
+  # would steer the braking, and brief false objects were seen in the list. With stock cruise the car keeps gas and brake,
+  # but the lead still decides the automatic resume press at a standstill and openpilot's collision warning.
+  if CP.brand == 'honda':
+    camera_objects = int(params_dict.get("HondaCameraObjects", 0)) == 1
+    if camera_objects and CP.carFingerprint in HONDA_BOSCH_OBJECT_LIST_CARS and not CP.openpilotLongitudinalControl:
+      CP.radarUnavailable = False
