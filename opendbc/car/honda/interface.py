@@ -318,6 +318,9 @@ class CarInterface(CarInterfaceBase):
       rejections_expected = (not out.cruiseState.enabled or out.brakePressed or not out.cruiseState.available or
                              self.CS.cruise_buttons in (CruiseButtons.CANCEL, CruiseButtons.MAIN))
       self.CS.angle_loop.update_can(can_packets, rejections_expected)
+    # the stock camera's speed limit sign: a raw scan as well, outside every CAN parser and canValid
+    if self.CS.speed_limit_sign is not None:
+      self.CS.speed_limit_sign.update(can_packets)
     return super().update(can_packets)
 
   @staticmethod
