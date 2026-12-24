@@ -5,6 +5,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
+from opendbc.car.honda.speed_limit_sign import SpeedLimitSignTracker
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
                                                  GearShifter, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
@@ -122,6 +123,10 @@ class CarState(CarStateBase, CarStateExt):
     # request in the carcontroller (always True on every other car)
     self.angle_loop = AngleLoopMonitor(CanBus(CP).lkas) if CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW else None
     self.angle_loop_steer_ready = self.angle_loop is None
+
+    # The speed limit from the stock camera's sign recognition, fed by CarInterface.update from the raw frames. The Accord
+    # only: the one platform with logs, and the number on the sign is read as mph (US car)
+    self.speed_limit_sign = SpeedLimitSignTracker(CanBus(CP).pt) if CP.carFingerprint == CAR.HONDA_ACCORD else None
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -322,6 +327,9 @@ class CarState(CarStateBase, CarStateExt):
     ]
 
     CarStateExt.update_ext(self, ret, can_parsers)
+
+    if self.speed_limit_sign is not None:
+      ret_sp.speedLimit = self.speed_limit_sign.speed_limit
 
     return ret, ret_sp
 
