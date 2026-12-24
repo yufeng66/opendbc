@@ -3,9 +3,10 @@ import copy
 import math
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.common.filter_simple import FirstOrderFilter
+from opendbc.car.hyundai.hyundaicanfd import ADRV_0x51_RADIUS_YAW_TAU, CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
 
@@ -69,6 +70,8 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     # ego data for ADRV_0x51, which openpilot sends to the front radar on CAN_CANFD_BLENDED cars under openpilot long
     self.adrv_speed = 0.0  # m/s, mean of the rear wheels
     self.adrv_yaw_rate = 0.0  # deg/s, ESP12, left-positive
+    self.adrv_radius_yaw_rate = 0.0  # deg/s, adrv_yaw_rate low-passed, only for the path radius in ADRV_0x51
+    self.adrv_radius_yaw_filter = FirstOrderFilter(0.0, ADRV_0x51_RADIUS_YAW_TAU, DT_CTRL, initialized=False)
 
     # On some cars, CLU15->CF_Clu_VehicleSpeed can oscillate faster than the dash updates. Sample at 5 Hz
     self.cluster_speed = 0
@@ -157,6 +160,10 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
         # the muted ADRV took these from the same ECUs: speed matches the rear wheels, yaw rate matches ESP12
         self.adrv_speed = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"] + cp.vl["WHL_SPD11"]["WHL_SPD_RR"]) / 2. * CV.KPH_TO_MS
         self.adrv_yaw_rate = cp.vl["ESP12"]["YAW_RATE"]
+        # ESP12 marks YAW_RATE invalid with STAT = 1 (raw value 0 = -40.95, in the first 0.4-0.5 s of a drive): hold the last value. The
+        # parser gives zeros (STAT too) until the first ESP12 has arrived: that is no sample either
+        if cp.ts_nanos["ESP12"]["YAW_RATE"] and not (cp.vl["ESP12"]["YAW_RATE_STAT"] or cp.vl["ESP12"]["YAW_RATE_DIAG"]):
+          self.adrv_radius_yaw_rate = self.adrv_radius_yaw_filter.update(self.adrv_yaw_rate)
         # inputs of the stock-like cruise law (sunnypilot/car/hyundai/stock_acc, Ego), the signals of its study: rear wheel
         # speeds (km/h), cluster speed (CLU11 Vanz + its 0.125 fraction), ESP12 longitudinal acceleration
         self.stock_acc_chassis = (cp.vl["WHL_SPD11"]["WHL_SPD_RL"], cp.vl["WHL_SPD11"]["WHL_SPD_RR"],

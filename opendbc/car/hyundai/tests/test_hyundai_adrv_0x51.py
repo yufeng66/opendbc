@@ -213,5 +213,87 @@ class TestAdrv0x51CanCanfdBlended(unittest.TestCase):
     self.assertEqual((CI.CS.adrv_speed, CI.CS.adrv_yaw_rate), (0.0, 0.0))
 
 
+def radius_of(dat):
+  r = int.from_bytes(dat[12:14], 'little')
+  return r - 0x4000 if r >= 0x2000 else r
+
+
+class TestAdrv0x51RadiusSmoothing(unittest.TestCase):
+  """fork (pal23sp): the path radius (bytes 12-13) from a low-passed yaw rate, param HyundaiRadarRadiusSmoothing"""
+
+  def _ci(self, smoothing):
+    CP = palisade_cp(True)
+    CP_SP = CarInterface.get_params_sp(CP, CAR.HYUNDAI_PALISADE_2023, palisade_fingerprint(), [], True, False, False)
+    if smoothing:
+      CP_SP.flags |= HyundaiFlagsSP.RADAR_RADIUS_SMOOTHING.value
+    CI = CarInterface(CP, CP_SP)
+    packer, CAN, kph = CANPacker(DBC[CP.carFingerprint][Bus.pt]), CanBus(CP), 20.0 * 3.6
+    gear_d = next(k for k, v in CI.CS.shifter_values.items() if v == 'D')
+    frame = 1
+    CI.update([(1, [])])  # the parser registers a message on its first read: the first cycle has no data, as in a drive
+
+    def step(yaw, stat=0, diag=0):
+      nonlocal frame
+      msgs = [
+        packer.make_can_msg("ESP12", CAN.ECAN, {"YAW_RATE": yaw, "YAW_RATE_STAT": stat, "YAW_RATE_DIAG": diag}),
+        packer.make_can_msg("WHL_SPD11", CAN.ECAN, {"WHL_SPD_FL": kph, "WHL_SPD_FR": kph, "WHL_SPD_RL": kph, "WHL_SPD_RR": kph}),
+        packer.make_can_msg("LVR12", CAN.ECAN, {"CF_Lvr_Gear": gear_d}),
+      ]
+      CI.update([(int(frame * 1e7), msgs)])
+      _, sends = CI.apply(structs.CarControl(enabled=True).as_reader(), structs.CarControlSP(), int(frame * 1e7))
+      frame += 1
+      return next(s[1] for s in sends if s[0] == 0x51)
+    return CI, step
+
+  def test_builder_separate_radius_yaw(self):
+    for reverse in (False, True):
+      for speed, yaw, radius_yaw in ((20.0, 5.0, 2.0), (20.0, -5.0, 2.0), (20.0, 5.0, 0.0), (20.0, 0.0, 2.0), (0.0, 5.0, 2.0), (1.0, 0.1, 30.0),
+                                     (30.0, 5.0, -0.01), (20.0, 5.0, 0.004)):
+        with self.subTest(reverse=reverse, speed=speed, yaw=yaw, radius_yaw=radius_yaw):
+          dat = adrv_0x51_can_canfd_blended_data(7, not reverse, reverse, speed, yaw, 10.0, True, radius_yaw)
+          raw = adrv_0x51_can_canfd_blended_data(7, not reverse, reverse, speed, yaw, 10.0, True)
+          same_yaw = adrv_0x51_can_canfd_blended_data(7, not reverse, reverse, speed, radius_yaw, 10.0, True)
+          self.assertEqual(dat[2:12] + dat[14:], raw[2:12] + raw[14:])  # everything but the radius: from the raw yaw rate
+          self.assertEqual(dat[12:14], same_yaw[12:14])  # the radius: the same rule, from the other yaw rate
+          self.assertEqual(int.from_bytes(dat[0:2], 'little'), hkg_can_fd_checksum(0x51, None, bytearray(dat)))
+    self.assertEqual(radius_of(adrv_0x51_can_canfd_blended_data(0, True, False, 20.0, 5.0, 0.0, True, 2.0)), round(20.0 / math.radians(2.0)))
+    self.assertEqual(radius_of(adrv_0x51_can_canfd_blended_data(0, False, True, 20.0, 5.0, 0.0, True, 2.0)), -round(20.0 / math.radians(2.0)))
+    self.assertEqual(radius_of(adrv_0x51_can_canfd_blended_data(0, True, False, 0.0, 5.0, 0.0, True, 2.0)), -8192)
+    self.assertEqual(radius_of(adrv_0x51_can_canfd_blended_data(0, True, False, 20.0, 5.0, 0.0, True, 0.0)), 8191)
+
+  def test_car_state_filter(self):
+    CI, step = self._ci(True)
+    self.assertFalse(CI.CS.adrv_radius_yaw_filter.initialized)  # no ESP12 yet
+    for _ in range(45):  # the start of a drive: raw value 0 with STAT = 1
+      step(-40.95, stat=1)
+    self.assertAlmostEqual(CI.CS.adrv_yaw_rate, -40.95)  # the raw input stays as it is
+    self.assertEqual(CI.CS.adrv_radius_yaw_rate, 0.0)
+    step(4.0)
+    self.assertAlmostEqual(CI.CS.adrv_radius_yaw_rate, 4.0)  # the first valid sample sets the filter
+    for stat, diag in ((1, 0), (0, 1), (1, 1)):
+      step(-40.95, stat=stat, diag=diag)
+      self.assertAlmostEqual(CI.CS.adrv_radius_yaw_rate, 4.0)
+    for i in range(1, 101):  # step 4 -> 10 deg/s: backward Euler low-pass, tau 0.2 s at 100 Hz
+      step(10.0)
+      self.assertAlmostEqual(CI.CS.adrv_radius_yaw_rate, 10.0 - 6.0 * (0.2 / 0.21) ** i, places=6)
+      if i == 20:  # one time constant
+        self.assertAlmostEqual((CI.CS.adrv_radius_yaw_rate - 4.0) / 6.0, 1 - math.exp(-1), delta=0.02)
+    self.assertAlmostEqual(CI.CS.adrv_yaw_rate, 10.0)
+
+  def test_car_controller_flag(self):
+    yaws = [2.0] * 5 + [6.0] * 20 + [-3.0] * 20
+    (on_ci, on_step), (_, off_step) = self._ci(True), self._ci(False)
+    n_diff = 0
+    for yaw in yaws:
+      on, off = on_step(yaw), off_step(yaw)
+      self.assertEqual(int.from_bytes(on[4:6], 'little', signed=True), round(yaw * 100))
+      self.assertEqual(on[2:12] + on[14:], off[2:12] + off[14:])
+      self.assertEqual(radius_of(off), round(20.0 / math.radians(yaw)))  # today's rule, the raw yaw rate
+      expected = adrv_0x51_can_canfd_blended_data(0, True, False, on_ci.CS.adrv_speed, on_ci.CS.adrv_radius_yaw_rate, 0.0, True)
+      self.assertEqual(on[12:14], expected[12:14])
+      n_diff += on != off
+    self.assertGreaterEqual(n_diff, 38)
+
+
 if __name__ == "__main__":
   unittest.main()

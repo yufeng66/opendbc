@@ -132,6 +132,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_radar(CP, CP_SP, params_dict)
   _initialize_hyundai_stock_like_acc(CP, CP_SP, params_dict)
   _initialize_hyundai_stock_cruise_buttons(CP, CP_SP, params_dict)
+  _initialize_hyundai_radar_radius_smoothing(CP, CP_SP, params_dict)
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
@@ -189,6 +190,20 @@ def _initialize_hyundai_stock_cruise_buttons(CP: structs.CarParams, CP_SP: struc
   if on and CP.brand == 'hyundai' and CP.openpilotLongitudinalControl and CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
     CP_SP.flags |= HyundaiFlagsSP.STOCK_CRUISE_BUTTONS.value
     CP_SP.safetyParam |= HyundaiSafetyFlagsSP.STOCK_CRUISE_BUTTONS
+
+
+HYUNDAI_RADAR_RADIUS_SMOOTHING_PARAM = "HyundaiRadarRadiusSmoothing"
+
+
+def _initialize_hyundai_radar_radius_smoothing(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # fork (pal23sp): the path radius openpilot sends to the front radar (ADRV_0x51) comes from a low-passed yaw rate, as the car's own
+  # unit does it. Only on the CAN/CAN FD blended car under openpilot longitudinal. Off = from the raw yaw rate.
+  try:
+    on = int(params_dict.get(HYUNDAI_RADAR_RADIUS_SMOOTHING_PARAM, 0)) == 1  # a bool, or "1" / b"1"
+  except (TypeError, ValueError):
+    on = False
+  if on and CP.brand == 'hyundai' and CP.openpilotLongitudinalControl and CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+    CP_SP.flags |= HyundaiFlagsSP.RADAR_RADIUS_SMOOTHING.value
 
 
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

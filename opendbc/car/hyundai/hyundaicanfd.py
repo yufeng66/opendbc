@@ -245,6 +245,10 @@ ADRV_0x51_RADIUS_MIN = 10
 ADRV_0x51_RADIUS_STRAIGHT = 8191
 ADRV_0x51_RADIUS_STOPPED = -8192
 ADRV_0x51_ACC_MOVING_SPEED = 30  # 0.01 m/s
+# The ADRV smooths the yaw rate behind its path radius (bytes 12-13). A 0.2 s low-pass on ESP12 YAW_RATE came closer to the ADRV's own
+# radius in every speed band (stock cruise drives, 2026-12-23; median curvature error in curves: above 8 m/s 4.2e-4 -> 2.4e-4 1/m,
+# below 8 m/s 40e-4 -> 13e-4 1/m)
+ADRV_0x51_RADIUS_YAW_TAU = 0.2  # s
 ADRV_0x51_FORWARD_GEARS = (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.sport,
                            structs.CarState.GearShifter.low, structs.CarState.GearShifter.manumatic)
 
@@ -254,18 +258,21 @@ def _clip_int(x: float, lo: int, hi: int) -> int:
 
 
 def adrv_0x51_can_canfd_blended_data(counter: int, forward_gear: bool, reverse_gear: bool, speed: float,
-                                     yaw_rate_deg: float, steer_angle_deg: float, acc_engaged: bool) -> bytes:
+                                     yaw_rate_deg: float, steer_angle_deg: float, acc_engaged: bool,
+                                     radius_yaw_rate_deg: float | None = None) -> bytes:
   # speed in m/s (not signed), yaw rate in deg/s and steering angle in deg, both left-positive as on ESP12 / SAS11
+  # radius_yaw_rate_deg: the yaw rate for the path radius only (bytes 12-13), None = yaw_rate_deg; bytes 4-5 always carry yaw_rate_deg
   yaw = _clip_int(yaw_rate_deg * 100., -0x8000, 0x7FFF)
+  radius_yaw = yaw if radius_yaw_rate_deg is None else _clip_int(radius_yaw_rate_deg * 100., -0x8000, 0x7FFF)
   steer = _clip_int(steer_angle_deg * 10., -0x8000, 0x7FFF)
   spd = _clip_int(speed * 100., 0, 0xFFFF)
 
   if spd == 0:
     radius = ADRV_0x51_RADIUS_STOPPED
-  elif yaw == 0:
+  elif radius_yaw == 0:
     radius = ADRV_0x51_RADIUS_STRAIGHT
   else:
-    r = (-spd if reverse_gear else spd) / 100. / math.radians(yaw / 100.)
+    r = (-spd if reverse_gear else spd) / 100. / math.radians(radius_yaw / 100.)
     radius = int(math.copysign(min(max(abs(round(r)), ADRV_0x51_RADIUS_MIN), ADRV_0x51_RADIUS_STRAIGHT), r))
 
   dat = bytearray(32)
@@ -292,23 +299,24 @@ def adrv_0x51_can_canfd_blended_data(counter: int, forward_gear: bool, reverse_g
   return bytes(dat)
 
 
-def create_adrv_0x51_can_canfd_blended(packer, CAN, CS, acc_engaged):
+def create_adrv_0x51_can_canfd_blended(packer, CAN, CS, acc_engaged, radius_smoothing=False):
   # the counter comes from the packer, so it runs exactly as the empty frame's did
   counter = packer.make_can_msg("ADRV_0x51", CAN.ACAN, {})[1][2]
   gear = CS.out.gearShifter
   dat = adrv_0x51_can_canfd_blended_data(counter, gear in ADRV_0x51_FORWARD_GEARS, gear == structs.CarState.GearShifter.reverse,
-                                         CS.adrv_speed, CS.adrv_yaw_rate, CS.out.steeringAngleDeg, acc_engaged)
+                                         CS.adrv_speed, CS.adrv_yaw_rate, CS.out.steeringAngleDeg, acc_engaged,
+                                         CS.adrv_radius_yaw_rate if radius_smoothing else None)
   return 0x51, dat, CAN.ACAN
 
 
-def create_adrv_messages(packer, CAN, frame, can_canfd_blended, CS=None, acc_engaged=False):
+def create_adrv_messages(packer, CAN, frame, can_canfd_blended, CS=None, acc_engaged=False, radius_smoothing=False):
   # messages needed to car happy after disabling
   # the ADAS Driving ECU to do longitudinal control
 
   ret = []
 
   if can_canfd_blended and CS is not None:
-    ret.append(create_adrv_0x51_can_canfd_blended(packer, CAN, CS, acc_engaged))
+    ret.append(create_adrv_0x51_can_canfd_blended(packer, CAN, CS, acc_engaged, radius_smoothing))
   else:
     values = {
     }
