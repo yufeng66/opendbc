@@ -101,7 +101,7 @@ class CarInterface(CarInterfaceBase):
         ret.dashcamOnly = True
 
     # The Accord angle-loop EPS firmware is a comma image too, but steered by angle
-    eps_angle_loop, eps_lock = detect_accord_eps_angle_loop(candidate, car_fw, docs)
+    eps_angle_loop, eps_lock = detect_accord_eps_angle_loop(candidate, fingerprint, car_fw, docs)
     if eps_angle_loop or eps_lock:
       ret.dashcamOnly = eps_lock
 
@@ -241,7 +241,7 @@ class CarInterface(CarInterfaceBase):
     CAN = CanBus(stock_cp, fingerprint)
 
     # the angle-loop EPS is not a torque-mod one, and the lock of _get_params stays
-    eps_angle_loop, eps_lock = detect_accord_eps_angle_loop(candidate, car_fw, docs)
+    eps_angle_loop, eps_lock = detect_accord_eps_angle_loop(candidate, fingerprint, car_fw, docs)
     if eps_lock:
       stock_cp.dashcamOnly = True
     for fw in car_fw:
