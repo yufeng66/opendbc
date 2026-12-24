@@ -254,6 +254,8 @@ class CarState(CarStateBase, CarStateExt):
       ret.gearShifter = self.parse_gear_shifter(gear_position)
 
     ret.gasPressed = cp.vl["POWERTRAIN_DATA"]["PEDAL_GAS"] > 1e-5
+    # display only. ENGINE_DATA.ENGINE_RPM reads 0 on hybrids
+    ret.deprecated.engineRpm = cp.vl["POWERTRAIN_DATA"]["ENGINE_RPM"]
 
     ret.steeringTorque = cp.vl["STEER_STATUS"]["STEER_TORQUE_SENSOR"]
     ret.steeringPressed = abs(ret.steeringTorque) > STEER_THRESHOLD.get(self.CP.carFingerprint, 1200)
