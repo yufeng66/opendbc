@@ -133,6 +133,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_hyundai_stock_like_acc(CP, CP_SP, params_dict)
   _initialize_hyundai_stock_cruise_buttons(CP, CP_SP, params_dict)
   _initialize_hyundai_radar_radius_smoothing(CP, CP_SP, params_dict)
+  _initialize_hyundai_cluster_side_cars(CP, CP_SP, params_dict)
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
@@ -204,6 +205,23 @@ def _initialize_hyundai_radar_radius_smoothing(CP: structs.CarParams, CP_SP: str
     on = False
   if on and CP.brand == 'hyundai' and CP.openpilotLongitudinalControl and CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
     CP_SP.flags |= HyundaiFlagsSP.RADAR_RADIUS_SMOOTHING.value
+
+
+HYUNDAI_CLUSTER_SIDE_CARS_PARAM = "HyundaiClusterSideCars"
+
+
+def _initialize_hyundai_cluster_side_cars(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # fork (pal23sp), after _initialize_hyundai_stock_like_acc: the cars in the neighbor lanes in the frames 0x399 / 0x39a for the cluster, display
+  # only. 0 = off (the empty frames), 1 = on, 2 = on with bit 19 of 0x399 set. Only with the stock-like cruise (its flag implies the CAN/CAN FD
+  # blended car, openpilot longitudinal and the radar's tracks).
+  try:
+    value = int(params_dict.get(HYUNDAI_CLUSTER_SIDE_CARS_PARAM, 0))
+  except (TypeError, ValueError):
+    value = 0
+  if value in (1, 2) and CP.brand == 'hyundai' and CP_SP.flags & HyundaiFlagsSP.STOCK_LIKE_ACC:
+    CP_SP.flags |= HyundaiFlagsSP.CLUSTER_SIDE_CARS.value
+    if value == 2:
+      CP_SP.flags |= HyundaiFlagsSP.CLUSTER_SIDE_CARS_BIT_19.value
 
 
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

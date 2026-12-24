@@ -360,10 +360,32 @@ RADAR_0x398_GAP_BASE = 0x45
 RADAR_0x398_GAP_DEFAULT = 0x5D  # bar 3, what this emulation sent before it carried the bar (and for a bar outside 1-4)
 
 
-def create_radar_aux_messages(packer, CAN, frame, distance_bars=None):
+# The car ahead in a neighbor lane, one slot in 0x399 (left) and one in 0x39a (right): distance in 0.1 m (10 bits, 0 = no car), and with a car
+# bits 12-15 and 19 of the slot set, as in the car's own frames
+SIDE_CAR_PRESENT = 0xF << 12 | 1 << 19
+
+
+def side_car_slot(distance: float) -> int:
+  raw = _clip_int(distance * 10., 0, 0x3FF)
+  return raw | SIDE_CAR_PRESENT if raw else 0
+
+
+def side_car_frame_values(left: float, right: float, bit_19: bool) -> tuple[dict, dict]:
+  # the payload bytes 2-7 of 0x399 (slot at bit 31, bit 17 always set, bit 19 unknown) and 0x39a (slot at bit 16, byte 7 always 0xFF)
+  dat_399 = (side_car_slot(left) << 31 | (0x0A if bit_19 else 0x02) << 16).to_bytes(8, 'little')
+  dat_39a = (side_car_slot(right) << 16 | 0xFF << 56).to_bytes(8, 'little')
+  return {f"BYTE{i}": dat_399[i] for i in range(2, 8)}, {f"BYTE{i}": dat_39a[i] for i in range(2, 8)}
+
+
+def create_radar_aux_messages(packer, CAN, frame, distance_bars=None, side_cars=None):
   # distance_bars: the bar (1-4) for the gap field of RADAR_0x398, the same bar as in SCC12 TauGapSet (bar + 5); None or outside 1-4 = bar 3
   ret = []
   gap_byte = RADAR_0x398_GAP_BASE | (distance_bars << 3) if distance_bars in (1, 2, 3, 4) else RADAR_0x398_GAP_DEFAULT
+  # side_cars: SideCars (sunnypilot/car/hyundai/stock_acc/side_cars.py) for 0x399 / 0x39a, None = the empty frames
+  side_values = {}
+  if side_cars is not None and frame % 5 == 0:
+    values_399, values_39a = side_car_frame_values(side_cars.left, side_cars.right, side_cars.bit_19)
+    side_values = {"RADAR_0x399": values_399, "RADAR_0x39a": values_39a}
 
   msg_values = [
     ("RADAR_0x363", 2,  {
@@ -393,6 +415,8 @@ def create_radar_aux_messages(packer, CAN, frame, distance_bars=None):
   for addr, freq, values in msg_values:
     if frame % freq == 0:
       values["COUNTER"] = frame % 0xF
+      if addr in side_values:
+        values = side_values[addr] | {"COUNTER": frame // freq % 0xF}  # the car's own counter: +1 per frame, 0-14
       checksum = create_checksum_can_canfd_blended(packer, CAN, addr, values)
       values["CHECKSUM"] = checksum
       ret.append(packer.make_can_msg(addr, CAN.ECAN, values))

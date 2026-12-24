@@ -16,6 +16,7 @@ Frame fields from the mode: SCC11 aReqRaw, aReqValue, JerkUpperLimit, JerkLowerL
 SCC12 StopReq and ACC_ObjDist_Ref (the reference distance); SCC14 ObjStatus (0 no target, 1 target seen, 2 followed); with
 StockAccParams.cluster_from_selector (on) also the cluster fields SCC12 ACC_ObjDist, SCC14 ACC_ObjRelSpd and ObjValid from
 the selector's held target. Every other field is today's.
+Display only, with the param HyundaiClusterSideCars: the cars in the neighbor lanes (side_cars.py) in the frames 0x399 / 0x39a.
 
 Camera fusion (Stock+Model only, StockAccParams.fuse_cameras; fusion.py): the selector is a FusedTargetSelector, which also takes the
 comma camera's lead (CarControlSP.leadOne, a reference stored by the car controller step and read in the after-send step) and the car
@@ -110,7 +111,9 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Eg
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, StockAccParams, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import ReleaseStart, raw_upper_bound, shape_output
+from opendbc.sunnypilot.car.hyundai.stock_acc.side_cars import NO_SIDE_CARS, SideCars, pick_side_cars
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -158,6 +161,9 @@ class StockLikeAcc:
     self.output = AccOutput()  # last shaped output
     self.release_start = ReleaseStart() if params.release_start else None  # the start of aReqValue after an accelerator release
     self.radar_stale = True
+    # the cars in the neighbor lanes, display only (param HyundaiClusterSideCars; side_cars.py). None of it reaches the law
+    self.side_cars_on = False  # set by the car controller
+    self.side_cars: SideCars = NO_SIDE_CARS  # the pick at the latest radar cycle, held between cycles
 
     self.lead_data: LeadData = self._lead_data(NO_TARGET)
     self.tuning = LongitudinalState()
@@ -233,6 +239,18 @@ class StockLikeAcc:
     except Exception as e:
       carlog.exception("stock-like cruise: target selector exception")
       self.latch_fault(f"selector exception: {e!r}")
+    if self.side_cars_on and not self.faulted:
+      self._pick_side_cars(self.inputs.new_radar_frames[-1], ego)
+
+  def _pick_side_cars(self, radar: RadarFrame, ego: Ego) -> None:
+    """Display only: an exception here switches the side cars off for this drive, it is no fault of the cruise."""
+    try:
+      base = getattr(self.selector, "base", self.selector)  # Stock+Model's fused selector holds the stock one in base
+      self.side_cars = pick_side_cars(radar, base.yaw_f / max(ego.v_ego, 1.0))
+    except Exception:
+      carlog.exception("stock-like cruise: side cars exception, side cars off")
+      self.side_cars_on = False
+      self.side_cars = NO_SIDE_CARS
 
   def _select(self, radar: RadarFrame, ego: Ego) -> None:
     # once per complete radar cycle (of a CAN backlog of many cycles in one step, the newest RADAR_SNAPSHOTS_PER_UPDATE)
@@ -388,6 +406,11 @@ class StockLikeAccCarController:
       carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "copy",
                    "params": dataclasses.asdict(params)})
       self.stock_acc = StockLikeAcc(CP, params=params)
+    # the cars in the neighbor lanes for the cluster (param HyundaiClusterSideCars), only with the stock-like cruise
+    self.side_cars_flag = self.stock_acc is not None and bool(CP_SP.flags & HyundaiFlagsSP.CLUSTER_SIDE_CARS)
+    self.side_cars_bit_19 = self.side_cars_flag and bool(CP_SP.flags & HyundaiFlagsSP.CLUSTER_SIDE_CARS_BIT_19)
+    if self.side_cars_flag:
+      self.stock_acc.side_cars_on = True
 
   def update_stock_acc(self, CC, CS, CC_SP=None) -> None:
     """Every car controller frame (100 Hz), after the lead data and the tuning state are updated. The law runs on
@@ -420,6 +443,16 @@ class StockLikeAccCarController:
       if acc is None or acc.faulted:
         return 3
     return bar
+
+  def stock_acc_side_cars(self, CS) -> SideCars | None:
+    """The content of the side frames 0x399 / 0x39a, display only. None = the feature is off: today's frames. The car's own unit fills the
+    slots with the cruise main switch on, engaged or not. Main off, a stale or faulted radar or a faulted mode: no cars, bit 19 clear."""
+    if not self.side_cars_flag:
+      return None
+    acc = self.stock_acc
+    if acc.acc_faulted or acc.radar_stale or not getattr(CS, "main_cruise_enabled", False):
+      return NO_SIDE_CARS
+    return SideCars(acc.side_cars.left, acc.side_cars.right, self.side_cars_bit_19)
 
   def stock_acc_reported_accel(self) -> float:
     """The acceleration reported in carOutput: the aReqValue sent."""
