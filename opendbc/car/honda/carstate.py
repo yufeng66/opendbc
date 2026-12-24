@@ -19,6 +19,71 @@ BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.D
 SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, CruiseSettings.LKAS: ButtonType.lkas}
 
 
+# pandad returns each frame the panda sent with src = bus + 128, and each frame its safety rejected with src = bus + 192
+# (CAN_RETURNED_BUS_OFFSET / CAN_REJECTED_BUS_OFFSET in openpilot/selfdrive/pandad/panda.h)
+CAN_RETURNED_BUS_OFFSET = 128
+CAN_REJECTED_BUS_OFFSET = 192
+STEERING_CONTROL_ADDR = 0xE4
+
+
+class AngleLoopMonitor:
+  """Accord on the angle-loop EPS: what openpilot must know about the panda's angle setpoint check (honda.h).
+
+  - Rejected steering requests. When the panda rejects a 0xE4 frame, the radar keeps relaying the last accepted frame
+    to the EPS, request bit included, so the EPS keeps servoing to a stale setpoint. After REJECTED_REQUESTS rejected
+    steering requests in a row, a temporary steer fault releases the steering; it is held until REJECTED_HOLD_NS after
+    the last rejected request.
+  - Expected rejections. At a disengagement the panda drops lateral control a few frames before openpilot does, and
+    rejects the requests openpilot still sends (more of them the later openpilot is). While the car state shows a reason
+    the panda drops lateral control, the fault trips only after REJECTED_REQUESTS_EXPECTED requests in a row, so a
+    normal disengagement does not raise it, but requests that go on with cruise off still release the EPS. The count
+    is not reset there.
+  - Valid angle samples. The panda allows steering only after VALID_SAMPLES valid STEERING_SENSORS samples in a row (a
+    full angle window). openpilot counts them the same way and sends idle frames until it has them.
+  """
+  REJECTED_REQUESTS = 4
+  REJECTED_REQUESTS_EXPECTED = 10
+  REJECTED_HOLD_NS = 1_000_000_000
+  VALID_SAMPLES = 6
+
+  def __init__(self, steer_bus: int):
+    self.rejected_src = steer_bus + CAN_REJECTED_BUS_OFFSET
+    self.returned_src = steer_bus + CAN_RETURNED_BUS_OFFSET
+    self.rejected_in_row = 0
+    self.fault_until_nanos: int | None = None
+    self.last_nanos = 0
+    self.valid_samples = 0
+
+  def update_can(self, can_packets, rejections_expected: bool = False) -> None:
+    # rejections_expected: the car state shows a reason the panda drops lateral control (see CarInterface.update)
+    trip = self.REJECTED_REQUESTS_EXPECTED if rejections_expected else self.REJECTED_REQUESTS
+    for nanos, frames in can_packets:
+      self.last_nanos = nanos
+      for address, dat, src in frames:
+        if address != STEERING_CONTROL_ADDR:
+          continue
+        if src == self.rejected_src and dat[2] & 0x80:  # STEER_TORQUE_REQUEST
+          self.rejected_in_row += 1
+          if self.rejected_in_row >= trip or self.rejected_fault:
+            self.fault_until_nanos = nanos + self.REJECTED_HOLD_NS
+        elif src in (self.rejected_src, self.returned_src):
+          # a rejected idle frame, or any accepted frame
+          self.rejected_in_row = 0
+
+  def update_sensor_status(self, statuses) -> None:
+    # statuses: the (STEER_SENSOR_STATUS_1, _2, _3) of every STEERING_SENSORS frame received, in order
+    for status in statuses:
+      self.valid_samples = min(self.valid_samples + 1, self.VALID_SAMPLES) if all(s == 1 for s in status) else 0
+
+  @property
+  def rejected_fault(self) -> bool:
+    return self.fault_until_nanos is not None and self.last_nanos < self.fault_until_nanos
+
+  @property
+  def steer_ready(self) -> bool:
+    return self.valid_samples >= self.VALID_SAMPLES
+
+
 class CarState(CarStateBase, CarStateExt):
   def __init__(self, CP, CP_SP):
     CarStateBase.__init__(self, CP, CP_SP)
@@ -52,6 +117,11 @@ class CarState(CarStateBase, CarStateExt):
     self.dash_speed_seen = False
     self.is_metric = False
     self.v_cruise_factor = 1.
+
+    # Accord angle-loop EPS: the panda check's state as openpilot can see it. angle_loop_steer_ready gates the steering
+    # request in the carcontroller (always True on every other car)
+    self.angle_loop = AngleLoopMonitor(CanBus(CP).lkas) if CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW else None
+    self.angle_loop_steer_ready = self.angle_loop is None
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -115,6 +185,24 @@ class CarState(CarStateBase, CarStateExt):
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
       ret.steerFaultPermanent = False
       ret.steerFaultTemporary = False
+
+    if self.angle_loop is not None:
+      # the angle-loop EPS's angle is a valid absolute angle only while all three sensor status bits read 1; outside
+      # that the EPS would servo from a false angle, so do not steer
+      sensors = cp.vl["STEERING_SENSORS"]
+      # every frame of this cycle, not only the last: a short glitch also restarts the panda's count of valid samples,
+      # and closes the steering gate until it has 6 again. Raise the fault too, so that the gate never stays closed
+      # without an alert for longer than that wait
+      sensors_all = cp.vl_all["STEERING_SENSORS"]
+      statuses = list(zip(*(sensors_all[f"STEER_SENSOR_STATUS_{i}"] for i in (1, 2, 3)), strict=True))
+      if not all(sensors[f"STEER_SENSOR_STATUS_{i}"] == 1 for i in (1, 2, 3)) or \
+         not all(s == 1 for status in statuses for s in status):
+        ret.steerFaultTemporary = True
+      self.angle_loop.update_sensor_status(statuses)
+      self.angle_loop_steer_ready = self.angle_loop.steer_ready
+      # the panda rejected steering requests in a row: release the steering (update_can ran on this cycle's frames)
+      if self.angle_loop.rejected_fault:
+        ret.steerFaultTemporary = True
 
     # All Honda EPS cut off slightly above standstill, some much higher
     # Don't alert in the near-standstill range, but alert for per-vehicle configured minimums above that

@@ -5,6 +5,7 @@ from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, struc
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column, SupportType
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries, p16
+from opendbc.car.lateral import AngleSteeringLimitsVM
 
 Ecu = structs.CarParams.Ecu
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -40,6 +41,24 @@ class CarControllerParams:
   STEER_DELTA_DOWN = 3
   STEER_GLOBAL_MIN_SPEED = 3 * CV.MPH_TO_MS
 
+  # Accord on the angle-loop EPS firmware (HondaFlags.EPS_ANGLE_LOOP_FW): 0xE4 STEER_TORQUE carries an angle setpoint,
+  # raw = round(-10 * deg) in carState.steeringAngleDeg's frame, and the EPS closes its own angle loop on it. The EPS
+  # applies no rate limit or plausibility check to the setpoint. The panda (honda.h, HondaSafetyFlags.EPS_ANGLE_LOOP)
+  # mirrors the vehicle model limits below and the error clip; a change to either must be matched there.
+  ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
+    400,  # deg; the EPS clamps its setpoint at raw +-4096
+    # lateral accel and jerk: the shared vehicle model limits, ~3.6 m/s^2 and ~3.6 m/s^3
+    MAX_ANGLE_RATE=2.5,  # deg/frame at 100 Hz = 250 deg/s
+  )
+  # Error clip |setpoint - measured angle| <= ANGLE_ERROR_MAX(v): bounds the P torque the setpoint can demand. Each
+  # knot is the error at which the firmware's P term alone fills the room left under its PID sum clamp while the
+  # integral sits at its cap, at the firmware's gain-table speed knots. The panda takes a setpoint at least the
+  # smallest of these (12.2 deg) away from the wheel as one this clip pulled towards the wheel: keep every knot >= it.
+  ANGLE_ERROR_MAX_BP = [3.1, 8.0, 10.0, 11.75, 17.5, 26.9]  # m/s
+  ANGLE_ERROR_MAX_V = [35.4, 23.4, 45.0, 61.0, 25.0, 12.2]  # deg
+  ANGLE_ARM = 2  # 0xE4 STEER_CONTROL_ARM: the EPS angle loop runs only while it reads 2; sent on every frame
+  ANGLE_STEER_ACTUATOR_DELAY = 0.15  # s, the inner angle loop's lag (model value; lagd learns the rest)
+
   def __init__(self, CP):
     if CP.carFingerprint in (CAR.HONDA_CRV, CAR.HONDA_CRV_EU, CAR.ACURA_RDX):
       self.STEER_MAX = 1000  # TODO: determine if there is a dead zone at the top end
@@ -67,6 +86,7 @@ class HondaSafetyFlags(IntFlag):
   NIDEC_ALT = 4
   RADARLESS = 8
   BOSCH_CANFD = 16
+  EPS_ANGLE_LOOP = 64
 
 
 class HondaFlags(IntFlag):
@@ -90,6 +110,36 @@ class HondaFlags(IntFlag):
   HAS_BSM = 1024  # blind spot monitoring
   HYBRID = 2048
   BOSCH_TJA_CONTROL = 4096
+  # detected: the Accord EPS reports the angle-loop firmware (detect_accord_eps_angle_loop); also selects its rack map
+  EPS_ANGLE_LOOP_FW = 1 << 24
+
+
+# Accord EPS angle-loop firmware families: 39990-TVA,A16 (the A160 compile: A16A, A16B, A16C ...) or 39990-TVA,A34
+# (the A340 compile: A34C, A34D ...) + exactly one capital letter. The 2x torque images read 39990-TVA,A150 / ,A160 /
+# ,A340 (a digit) and stock reads 39990-TVA-A160 / -A340, so none of those matches.
+ACCORD_EPS_ANGLE_LOOP_FW_FAMILIES = (b"39990-TVA,A16", b"39990-TVA,A34")
+
+
+def is_accord_eps_angle_loop_fw(fw_version: bytes) -> bool:
+  v = fw_version.rstrip(b"\x00")  # the EPS pads fwVersion with NULs
+  return v[:-1] in ACCORD_EPS_ANGLE_LOOP_FW_FAMILIES and v[-1:].isupper()
+
+
+def detect_accord_eps_angle_loop(candidate, car_fw, docs: bool) -> tuple[bool, bool]:
+  """Returns (angle_loop, lock): steer by angle; keep the car in dashcam mode.
+
+  The angle-loop image is accepted only on the Accord, only at the standard EPS address, and only if every EPS image
+  reported matches the family (logging-only queries are not firmware images). Any other case with an angle-loop image
+  is inconsistent: lock. An Accord whose EPS did not answer is locked too: the angle-loop EPS gives no output on
+  torque frames, so the car would be engaged without steering. An empty list (tests) decides nothing, and neither does
+  the placeholder list of the docs.
+  """
+  eps_fw = [fw for fw in car_fw if fw.ecu == "eps" and not fw.logging]
+  seen = any(is_accord_eps_angle_loop_fw(fw.fwVersion) for fw in eps_fw)
+  angle_loop = candidate == CAR.HONDA_ACCORD and seen and all(
+    fw.address == 0x18DA30F1 and fw.subAddress == 0 and is_accord_eps_angle_loop_fw(fw.fwVersion) for fw in eps_fw)
+  no_answer = candidate == CAR.HONDA_ACCORD and len(car_fw) > 0 and len(eps_fw) == 0 and not docs
+  return angle_loop, no_answer or (seen and not angle_loop)
 
 
 # Car button codes
