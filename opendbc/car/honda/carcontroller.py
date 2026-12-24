@@ -1,3 +1,4 @@
+import math
 import numpy as np
 
 from opendbc.can import CANPacker
@@ -5,6 +6,8 @@ from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, struc
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
+from opendbc.car.lateral import apply_steer_angle_limits_vm
+from opendbc.car.vehicle_model import VehicleModel
 
 from opendbc.sunnypilot.car.honda.mads import MadsCarController
 from opendbc.sunnypilot.car.honda.gas_interceptor import GasInterceptorCarController
@@ -13,6 +16,7 @@ from opendbc.sunnypilot.car.honda.eps_mod import EpsModCarController
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
+SteerControlType = structs.CarParams.SteerControlType
 
 
 def compute_gb_honda_bosch(accel, speed):
@@ -118,6 +122,37 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.brake = 0.0
     self.last_torque = 0.0
 
+    # Accord angle-loop EPS (interface.py sets steerControlType = angle)
+    self.angle_mode = CP.steerControlType == SteerControlType.angle
+    self.VM = VehicleModel(CP) if self.angle_mode else None
+    self.apply_angle_last = None  # None until the first frame seeds the limiter from the wheel
+
+  @staticmethod
+  def _angle_lat_active(CC, CS) -> bool:
+    # no steering request until the panda has a full window of valid angle samples (honda.h): idle frames, no alert
+    return bool(CC.latActive and CS.angle_loop_steer_ready)
+
+  def _update_angle(self, CC, CS) -> tuple[float, int]:
+    """Angle setpoint (deg) and the 0xE4 STEER_TORQUE field."""
+    assert self.VM is not None
+    p = self.params
+    lat_active = self._angle_lat_active(CC, CS)
+    steering_angle = float(CS.out.steeringAngleDeg)
+    angle_last = steering_angle if self.apply_angle_last is None else self.apply_angle_last
+    self.apply_angle_last = apply_steer_angle_limits_vm(CC.actuators.steeringAngleDeg, angle_last, CS.out.vEgoRaw,
+                                                        steering_angle, lat_active, p, self.VM)
+    if not lat_active:
+      # the frame carries no setpoint while idle (the panda would drop a nonzero one): the field is 0
+      return self.apply_angle_last, 0
+    # error clip: a pure bound on what is sent, never stored back into the limiter state (a clipped value re-seeding
+    # the limiter would feed the wheel's motion into the next frame's setpoint)
+    error_max = float(np.interp(CS.out.vEgoRaw, p.ANGLE_ERROR_MAX_BP, p.ANGLE_ERROR_MAX_V))
+    apply_angle = float(np.clip(self.apply_angle_last, steering_angle - error_max, steering_angle + error_max))
+    # around a wheel past the setpoint limit the error clip lies outside it: the limit wins, and is what gets reported
+    apply_angle = float(np.clip(apply_angle, -p.ANGLE_LIMITS.STEER_ANGLE_MAX, p.ANGLE_LIMITS.STEER_ANGLE_MAX))
+    # raw = round(-10 * deg), half-up; left-positive degrees are negative raw
+    return apply_angle, math.floor(-10.0 * apply_angle + 0.5)
+
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, self.CP, CC, CC_SP)
     actuators = CC.actuators
@@ -133,8 +168,15 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       gas, brake = 0.0, 0.0
 
     # *** rate limit steer ***
-    limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
-                                self.params.STEER_DELTA_UP * DT_CTRL)
+    lat_active = CC.latActive
+    if self.angle_mode:
+      lat_active = self._angle_lat_active(CC, CS)
+      # the angle setpoint takes the place of the torque command in the 0xE4 STEER_TORQUE field
+      apply_angle, apply_torque = self._update_angle(CC, CS)
+      limited_torque = 0.0
+    else:
+      limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
+                                  self.params.STEER_DELTA_UP * DT_CTRL)
     self.last_torque = limited_torque
 
     # *** apply brake hysteresis ***
@@ -149,9 +191,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # **** process the car messages ****
 
     # steer torque is converted back to CAN reference (positive when steering right)
-    apply_torque = int(np.clip(-limited_torque, -1.0, 1.0) * self.params.STEER_MAX)
-    if self.eps_mod_lookup is not None:
-      apply_torque = EpsModCarController.get_apply_torque(self, limited_torque)
+    if not self.angle_mode:
+      apply_torque = int(np.clip(-limited_torque, -1.0, 1.0) * self.params.STEER_MAX)
+      if self.eps_mod_lookup is not None:
+        apply_torque = EpsModCarController.get_apply_torque(self, limited_torque)
 
     # Send CAN commands
     can_sends = []
@@ -162,7 +205,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         can_sends.append(make_tester_present_msg(0x18DAB0F1, 1, suppress_response=True))
 
     # Send steering command.
-    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
+    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, lat_active, self.tja_control,
+                                                      angle_arm=self.params.ANGLE_ARM if self.angle_mode else None))
 
     # wind brake from air resistance decel at high speed
     wind_brake = np.interp(CS.out.vEgo, [0.0, 2.3, 35.0], [0.001, 0.002, 0.15])
@@ -262,6 +306,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     new_actuators.brake = self.brake
     new_actuators.torque = self.last_torque
     new_actuators.torqueOutputCan = apply_torque
+    if self.angle_mode:
+      new_actuators.steeringAngleDeg = apply_angle
 
     self.frame += 1
     return new_actuators, can_sends

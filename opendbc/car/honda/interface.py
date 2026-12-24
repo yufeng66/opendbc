@@ -4,7 +4,9 @@ from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
+from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS, \
+                                      CruiseButtons, detect_accord_eps_angle_loop
+from opendbc.car.honda.steer_ratio import ACCORD_ANGLE_LOOP_STEER_RATIO
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
@@ -98,6 +100,11 @@ class CarInterface(CarInterfaceBase):
       if fw.ecu == "eps" and b"," in fw.fwVersion:
         ret.dashcamOnly = True
 
+    # The Accord angle-loop EPS firmware is a comma image too, but steered by angle
+    eps_angle_loop, eps_lock = detect_accord_eps_angle_loop(candidate, car_fw, docs)
+    if eps_angle_loop or eps_lock:
+      ret.dashcamOnly = eps_lock
+
     if candidate == CAR.HONDA_CIVIC:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[1.1], [0.33]]
 
@@ -112,6 +119,15 @@ class CarInterface(CarInterfaceBase):
 
     elif candidate == CAR.HONDA_ACCORD:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.6], [0.18]]
+      if eps_angle_loop:
+        # the EPS closes the angle loop, openpilot sends the setpoint (LatControlAngle). The PID tune is unused; it
+        # keeps the torque learner and the torque controller extensions off (they key on lateralTuning == torque).
+        ret.flags |= HondaFlags.EPS_ANGLE_LOOP_FW.value
+        ret.steerControlType = structs.CarParams.SteerControlType.angle
+        ret.steerActuatorDelay = CarControllerParams.ANGLE_STEER_ACTUATOR_DELAY
+        ret.steerRatio = ACCORD_ANGLE_LOOP_STEER_RATIO
+        # the onroad torque bar divides by this; the torque fit's value means nothing to an angle setpoint
+        ret.maxLateralAccel = CarControllerParams.ANGLE_LIMITS.MAX_LATERAL_ACCEL
 
     elif candidate == CAR.ACURA_ILX:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.8], [0.24]]
@@ -200,6 +216,8 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.RADARLESS.value
     if ret.flags & HondaFlags.BOSCH_CANFD:
       ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.BOSCH_CANFD.value
+    if ret.flags & HondaFlags.EPS_ANGLE_LOOP_FW:
+      ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.EPS_ANGLE_LOOP.value
 
     # min speed to enable ACC. if car can do stop and go, then set enabling speed
     # to a negative value, so it won't matter. Otherwise, add 0.5 mph margin to not
@@ -222,8 +240,12 @@ class CarInterface(CarInterfaceBase):
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
     CAN = CanBus(stock_cp, fingerprint)
 
+    # the angle-loop EPS is not a torque-mod one, and the lock of _get_params stays
+    eps_angle_loop, eps_lock = detect_accord_eps_angle_loop(candidate, car_fw, docs)
+    if eps_lock:
+      stock_cp.dashcamOnly = True
     for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
+      if fw.ecu == "eps" and b"," in fw.fwVersion and not (eps_angle_loop or eps_lock):
         ret.flags |= HondaFlagsSP.EPS_MODIFIED.value
         stock_cp.dashcamOnly = False
 
@@ -283,6 +305,20 @@ class CarInterface(CarInterfaceBase):
                                                      (candidate in HONDA_BOSCH_CANFD and not is_release_sp)
 
     return ret
+
+  def update(self, can_packets) -> tuple[structs.CarState, structs.CarStateSP]:
+    # Accord angle-loop EPS: the frames the panda sent or rejected come back with their own sources (bus + 128 / 192),
+    # which no CAN parser reads (so canValid is untouched); scan them before the car state uses the result
+    assert isinstance(self.CS, CarState)
+    if self.CS.angle_loop is not None:
+      # the panda drops lateral control on these (honda.h honda_rx_hook): cruise off (POWERTRAIN_DATA ACC_STATUS), the
+      # brake (POWERTRAIN_DATA / BRAKE_MODULE), main off (SCM_FEEDBACK MAIN_ON), the cancel or main button
+      # (SCM_BUTTONS). As the car state of the last cycle shows them, openpilot's requests may be rejected for a few frames
+      out = self.CS.out
+      rejections_expected = (not out.cruiseState.enabled or out.brakePressed or not out.cruiseState.available or
+                             self.CS.cruise_buttons in (CruiseButtons.CANCEL, CruiseButtons.MAIN))
+      self.CS.angle_loop.update_can(can_packets, rejections_expected)
+    return super().update(can_packets)
 
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send, communication_control=None):

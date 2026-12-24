@@ -14,6 +14,13 @@ FW_VERSIONS_EXT = {
   CAR.HONDA_ACCORD: {
     (Ecu.eps, 0x18da30f1, None): [
       b'39990-TVA,A150\x00\x00',
+      b'39990-TVA,A160\x00\x00',
+      b'39990-TVA,A16A\x00\x00',
+      b'39990-TVA,A16B\x00\x00',
+      b'39990-TVA,A16C\x00\x00',
+      b'39990-TVA,A340\x00\x00',
+      b'39990-TVA,A34C\x00\x00',
+      b'39990-TVA,A34D\x00\x00',
     ],
   },
   CAR.HONDA_CIVIC: {
