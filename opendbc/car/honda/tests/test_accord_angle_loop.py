@@ -188,10 +188,9 @@ class TestAccordAngleLoop(unittest.TestCase):
     # the panda waits for 6 valid angle samples in a row (MAX_SAMPLE_VALS); openpilot mirrors it
     assert AngleLoopMonitor.VALID_SAMPLES == 6
 
-  @parameterized("fw", [None, b"39990-TVA-A160\x00\x00", *TORQUE_MOD_FW])
+  @parameterized("fw", [b"39990-TVA-A160\x00\x00", *TORQUE_MOD_FW])
   def test_other_fw_keeps_torque_control(self, fw):
-    # None: an empty firmware list (docs, tests) decides nothing
-    CP, CP_SP = accord_params(*([] if fw is None else [fw]))
+    CP, CP_SP = accord_params(fw)
     stock = accord_cp()
     assert CP.steerControlType == SteerControlType.torque
     assert not CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW and not CP.dashcamOnly
@@ -217,6 +216,23 @@ class TestAccordAngleLoop(unittest.TestCase):
     assert not CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW and not CP_SP.flags & HondaFlagsSP.EPS_MODIFIED
     # the Accord only
     assert not params(CAR.HONDA_CIVIC_BOSCH, firmware)[0].dashcamOnly
+
+  @parameterized("candidate, live, locked", [
+    (CAR.HONDA_ACCORD, True, True),         # selected by hand, every firmware query silent
+    (CAR.HONDA_ACCORD, False, False),       # no car: tests
+    (CAR.HONDA_CIVIC_BOSCH, True, False),   # the Accord only
+    (CAR.HONDA_CIVIC_BOSCH, False, False),
+  ])
+  def test_empty_firmware_list_locks_a_live_accord(self, candidate, live, locked):
+    fingerprint = gen_empty_fingerprint()
+    if live:
+      fingerprint[1][0x1A3] = 8
+    CP = CarInterface.get_params(candidate, fingerprint, [], False, False, False)
+    assert CP.dashcamOnly == locked
+    CP_SP = CarInterface.get_params_sp(CP, candidate, fingerprint, [], False, False, False)
+    assert CP.dashcamOnly == locked
+    assert CP.steerControlType == SteerControlType.torque
+    assert not CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW and not CP_SP.flags & HondaFlagsSP.EPS_MODIFIED
 
   def test_docs_placeholder_firmware_does_not_lock(self):
     # the docs and car list generators pass one entry of an unknown ECU

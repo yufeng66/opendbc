@@ -139,20 +139,22 @@ def is_accord_eps_angle_loop_fw(fw_version: bytes) -> bool:
   return v[:-1] in ACCORD_EPS_ANGLE_LOOP_FW_FAMILIES and v[-1:].isupper()
 
 
-def detect_accord_eps_angle_loop(candidate, car_fw, docs: bool) -> tuple[bool, bool]:
+def detect_accord_eps_angle_loop(candidate, fingerprint, car_fw, docs: bool) -> tuple[bool, bool]:
   """Returns (angle_loop, lock): steer by angle; keep the car in dashcam mode.
 
   The angle-loop image is accepted only on the Accord, only at the standard EPS address, and only if every EPS image
   reported matches the family (logging-only queries are not firmware images). Any other case with an angle-loop image
   is inconsistent: lock. An Accord whose EPS did not answer is locked too: the angle-loop EPS gives no output on
-  torque frames, so the car would be engaged without steering. An empty list (tests) decides nothing, and neither does
-  the placeholder list of the docs.
+  torque frames, so the car would be engaged without steering. An empty list is the same case on a live car (messages in
+  the CAN fingerprint): the user selected the Accord by hand and every firmware query stayed silent. An empty list with
+  an empty fingerprint (tests) decides nothing, and neither does the placeholder list of the docs.
   """
   eps_fw = [fw for fw in car_fw if fw.ecu == "eps" and not fw.logging]
   seen = any(is_accord_eps_angle_loop_fw(fw.fwVersion) for fw in eps_fw)
   angle_loop = candidate == CAR.HONDA_ACCORD and seen and all(
     fw.address == 0x18DA30F1 and fw.subAddress == 0 and is_accord_eps_angle_loop_fw(fw.fwVersion) for fw in eps_fw)
-  no_answer = candidate == CAR.HONDA_ACCORD and len(car_fw) > 0 and len(eps_fw) == 0 and not docs
+  queried = len(car_fw) > 0 or any(fingerprint.values())
+  no_answer = candidate == CAR.HONDA_ACCORD and queried and len(eps_fw) == 0 and not docs
   return angle_loop, no_answer or (seen and not angle_loop)
 
 
