@@ -18,6 +18,11 @@
 #define HONDA_ALT_BRAKE_ADDR_CHECK(pt_bus)                                                                                              \
   {.msg = {{0x1BE, (pt_bus), 3, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* BRAKE_MODULE */  \
 
+// Accord on the angle-loop EPS firmware: the measured angle and the wheel speeds the angle setpoint check uses
+#define HONDA_ANGLE_LOOP_RX_CHECKS(pt_bus)                                                                                              \
+  {.msg = {{0x14A, (pt_bus), 8, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEERING_SENSORS */  \
+  {.msg = {{0x1D0, (pt_bus), 8, 50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* WHEEL_SPEEDS */  \
+
 #define HONDA_GAS_INTERCEPTOR_ADDR_CHECK \
   {.msg = {{0x201, 0, 6, 50U, .max_counter = 15U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
@@ -70,6 +75,13 @@ static int HONDA_GET_INTERCEPTOR(const CANPacket_t *msg) {
   uint16_t avg  = (uint16_t)((val1 + val2) / 2U);
 
   return (int)avg;
+}
+
+// restart the angle limiter range at the wheel: the last 6 STEERING_SENSORS samples, within openpilot's setpoint limit
+static void honda_angle_limiter_restart(void) {
+  const int max_angle = 4000;  // 400 deg, as HONDA_ANGLE_LOOP_LIMITS.max_angle
+  safety.honda_angle_limiter_min = safety_clamp_int(safety.angle_meas.min, -max_angle, max_angle);
+  safety.honda_angle_limiter_max = safety_clamp_int(safety.angle_meas.max, -max_angle, max_angle);
 }
 
 static void honda_rx_hook(const CANPacket_t *msg) {
@@ -169,6 +181,43 @@ static void honda_rx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // Accord angle-loop EPS: inputs of the angle setpoint check, all on the powertrain bus
+  if (safety_setup.honda_angle_loop) {
+    // STEERING_SENSORS: STEER_ANGLE in -0.1 deg, the scale and sign of the 0xE4 setpoint
+    if (msg_matches(msg, 0x14AU, pt_bus)) {
+      update_sample(&safety.angle_meas, to_signed(GET_BYTES_BE(msg, 0, 2), 16));
+      // the angle is a valid absolute angle only while all three STEER_SENSOR_STATUS bits are 1. Count the valid
+      // samples in a row, so that no sample from an invalid state is left in the angle window when steering resumes
+      if ((msg->data[4] & 0x7U) == 0x7U) {
+        safety.honda_angle_valid_samples += 1;
+        // the window has just become fully valid: restart the limiter range at it. A restart while steering was not
+        // allowed may have used samples from the invalid state
+        if (safety.honda_angle_valid_samples == MAX_SAMPLE_VALS) {
+          honda_angle_limiter_restart();
+        }
+        safety.honda_angle_valid_samples = safety_min_int(safety.honda_angle_valid_samples, MAX_SAMPLE_VALS + 1);
+      } else {
+        safety.honda_angle_valid_samples = 0;
+      }
+    }
+
+    // WHEEL_SPEEDS: the average of the four wheels, as openpilot's vEgoRaw above 6 m/s
+    if (msg_matches(msg, 0x1D0U, pt_bus)) {
+      uint32_t fl = ((uint32_t)msg->data[0] << 7) | ((uint32_t)msg->data[1] >> 1);
+      uint32_t fr = (((uint32_t)msg->data[1] & 0x1U) << 14) | ((uint32_t)msg->data[2] << 6) | ((uint32_t)msg->data[3] >> 2);
+      uint32_t rl = (((uint32_t)msg->data[3] & 0x3U) << 13) | ((uint32_t)msg->data[4] << 5) | ((uint32_t)msg->data[5] >> 3);
+      uint32_t rr = (((uint32_t)msg->data[5] & 0x7U) << 12) | ((uint32_t)msg->data[6] << 4) | ((uint32_t)msg->data[7] >> 4);
+      UPDATE_VEHICLE_SPEED((float)(fl + fr + rl + rr) / 4.0f * 0.01f * KPH_TO_MS);
+    }
+
+    // ENGINE_DATA: XMISSION_SPEED as the second speed source. On this car it reads 2.6-3.2 % below the wheel-speed
+    // average (median ratio 1.027 over the drive logs), so it is compared scaled by 1.028: the largest difference over
+    // those logs is then 0.41 m/s above 5 m/s (1.08 m/s unscaled) and 0.79 m/s near standstill
+    if (msg_matches(msg, 0x158U, pt_bus)) {
+      speed_mismatch_check((float)GET_BYTES_BE(msg, 0, 2) * 0.01f * KPH_TO_MS * 1.028f);
+    }
+  }
+
   if (msg_matches(msg, 0x1FAU, 2U)) {
     bool honda_stock_aeb = GET_BIT(msg, 29U);
     uint32_t honda_stock_brake = GET_BYTES_BE(msg, 0, 2) >> 6;
@@ -179,6 +228,145 @@ static void honda_rx_hook(const CANPacket_t *msg) {
 
     safety.honda_fwd_brake = honda_stock_aeb && (safety.honda_fwd_brake || (honda_stock_brake >= safety.honda_brake));
   }
+}
+
+// Accord on the angle-loop ("6x") EPS firmware. The EPS closes its own angle loop on the 0xE4 setpoint and applies no
+// rate limit or plausibility check of its own. openpilot sends the setpoint of the vehicle model limiter (lateral
+// accel and jerk, as Tesla), but it clips what it SENDS to the measured angle +/- an error band, and it does not feed
+// the clipped value back into the limiter (carcontroller.py _update_angle). The panda cannot see that limiter, so it
+// keeps [honda_angle_limiter_min, honda_angle_limiter_max], the range of every limiter setpoint that is consistent
+// with the frames so far. A steering frame passes if
+//  - it is a limiter setpoint: within one jerk step of that range and inside the lateral accel limit, or
+//  - it is a limiter setpoint pulled towards the wheel by the error clip: at least the smallest error band away
+//    from a recent measured angle, on the side away from the wheel. The limiter setpoint then lies beyond it.
+// So every setpoint that passes lies between a setpoint the Tesla rule accepts and the wheel.
+// A blocked steering request never reaches the EPS (the radar repeats the last accepted frame to the EPS) and says
+// nothing about openpilot's limiter, which runs on: the range then carries the prediction for a few frames, and
+// restarts at the wheel after that and on every idle frame.
+static bool honda_angle_loop_steer_check(const CANPacket_t *msg) {
+  const AngleSteeringLimits HONDA_ANGLE_LOOP_LIMITS = {
+    .max_angle = 4000,  // 400 deg, openpilot's setpoint limit (the EPS clamps its setpoint at +-4096)
+    .angle_deg_to_can = 10.0f,
+    .frequency = 100U,
+  };
+
+  // NOTE: HONDA_ACCORD on the angle-loop EPS, to match openpilot
+  const AngleSteeringParams HONDA_ANGLE_LOOP_PARAMS = {
+    .slip_factor = -0.0006999872680281922f,  // calc_slip_factor(VM)
+    .steer_ratio = 16.84f,
+    .wheelbase = 2.83f,
+  };
+
+  // smallest error band openpilot clips the sent setpoint to (ANGLE_ERROR_MAX_V), 12.2 deg
+  const int HONDA_ANGLE_LOOP_MIN_ERROR = 122;
+  const uint8_t HONDA_ANGLE_LOOP_ARM = 2U;  // STEER_CONTROL_ARM: the EPS angle loop runs only while it reads 2
+  // openpilot's MAX_ANGLE_RATE, 2.5 deg per frame, + 1 count: the step limit where the jerk limit is looser (low speed)
+  const int HONDA_ANGLE_LOOP_MAX_DELTA = 26;
+  // blocked steering requests in a row over which the range carries the prediction, before it restarts at the wheel
+  const int HONDA_ANGLE_LOOP_MAX_CARRY = 4;
+
+  // as steer_angle_cmd_checks_vm
+  const float MAX_LATERAL_ACCEL = ISO_LATERAL_ACCEL + (EARTH_G * AVERAGE_ROAD_ROLL);  // ~3.6 m/s^2
+  const float MAX_LATERAL_JERK = 3.0f + (EARTH_G * AVERAGE_ROAD_ROLL);  // ~3.6 m/s^3
+
+  // STEER_TORQUE carries the setpoint in -0.1 deg, STEER_TORQUE_REQUEST is byte 2 bit 7, STEER_CONTROL_ARM bits 3:2
+  const int desired_angle = to_signed(GET_BYTES_BE(msg, 0, 2), 16);
+  const bool steer_req = GET_BIT(msg, 23U);
+  const uint8_t arm = (msg->data[2] >> 2) & 0x3U;
+
+  // only controls_allowed, not controls_allowed_lateral: the check is designed for steering inside a cruise engagement.
+  // the measured angle must be valid over the whole angle window: the EPS servoes from it and every limit below is
+  // relative to it
+  const bool steer_allowed = safety.controls_allowed && (safety.honda_angle_valid_samples >= MAX_SAMPLE_VALS) && !safety.safety_rx_checks_invalid;
+
+  bool limit_violation = false;
+  int predicted_min = safety.honda_angle_limiter_min;
+  int predicted_max = safety.honda_angle_limiter_max;
+
+  if (steer_req) {
+    // fudge the speed by 1 m/s each way, so that openpilot's speed lies between the two
+    const float speed_lower = safety_max_float(vehicle_speed_ms(safety.vehicle_speed.min) - 1.0f, 1.0f);
+    const float speed_upper = safety_max_float(vehicle_speed_ms(safety.vehicle_speed.max) + 1.0f, 1.0f);
+    const float curvature_factor_lower = get_curvature_factor(speed_lower, HONDA_ANGLE_LOOP_PARAMS);
+    const float curvature_factor_upper = get_curvature_factor(speed_upper, HONDA_ANGLE_LOOP_PARAMS);
+
+    // *** ISO lateral jerk limit, as steer_angle_cmd_checks_vm ***
+    const float max_curvature_rate_sec = MAX_LATERAL_JERK / (speed_lower * speed_lower);
+    const float max_angle_rate_sec = get_angle_from_curvature(max_curvature_rate_sec, curvature_factor_lower, HONDA_ANGLE_LOOP_PARAMS);
+    const float max_angle_delta = max_angle_rate_sec / (float)HONDA_ANGLE_LOOP_LIMITS.frequency;
+    const int max_angle_delta_can = safety_min_int(limit_to_can(max_angle_delta, HONDA_ANGLE_LOOP_LIMITS.angle_deg_to_can, 1.0f), HONDA_ANGLE_LOOP_MAX_DELTA);
+
+    // *** ISO lateral accel limit: the highest limit openpilot can use as steer_angle_cmd_checks_vm, and the lowest ***
+    const float max_angle_upper = get_angle_from_curvature(MAX_LATERAL_ACCEL / (speed_lower * speed_lower), curvature_factor_lower, HONDA_ANGLE_LOOP_PARAMS);
+    const float max_angle_lower = get_angle_from_curvature(MAX_LATERAL_ACCEL / (speed_upper * speed_upper), curvature_factor_upper, HONDA_ANGLE_LOOP_PARAMS);
+    const int max_angle_upper_can = safety_min_int(limit_to_can(max_angle_upper, HONDA_ANGLE_LOOP_LIMITS.angle_deg_to_can, 1.0f), HONDA_ANGLE_LOOP_LIMITS.max_angle);
+    const int max_angle_lower_can = safety_clamp_int(limit_to_can(max_angle_lower, HONDA_ANGLE_LOOP_LIMITS.angle_deg_to_can, -1.0f), 0, max_angle_upper_can);
+
+    // the limiter setpoint of this frame: one jerk step beyond last frame's range, then clipped to the accel limit as
+    // openpilot clips it. The clip can step a setpoint that is beyond the limit down to the limit, as on activation
+    // while cornering above the limit
+    const int stepped_min = safety.honda_angle_limiter_min - max_angle_delta_can;
+    const int stepped_max = safety.honda_angle_limiter_max + max_angle_delta_can;
+    predicted_min = (stepped_min >= 0) ? safety_min_int(stepped_min, max_angle_lower_can) : safety_max_int(stepped_min, -max_angle_upper_can);
+    predicted_max = (stepped_max <= 0) ? safety_max_int(stepped_max, -max_angle_lower_can) : safety_min_int(stepped_max, max_angle_upper_can);
+
+    if (steer_allowed) {
+      // the error clip pulls the sent setpoint towards the wheel, so a setpoint that is at least the smallest error band
+      // below (above) a recent measured angle may come from a limiter setpoint at or below (above) it
+      const bool limiter_at_or_below = desired_angle <= (safety.angle_meas.max - HONDA_ANGLE_LOOP_MIN_ERROR + 1);
+      const bool limiter_at_or_above = desired_angle >= (safety.angle_meas.min + HONDA_ANGLE_LOOP_MIN_ERROR - 1);
+      const int new_limiter_min = limiter_at_or_below ? predicted_min : safety_max_int(predicted_min, desired_angle);
+      const int new_limiter_max = limiter_at_or_above ? predicted_max : safety_min_int(predicted_max, desired_angle);
+
+      const bool range_violation = new_limiter_min > new_limiter_max;
+      if (!range_violation) {
+        safety.honda_angle_limiter_min = new_limiter_min;
+        safety.honda_angle_limiter_max = new_limiter_max;
+      }
+
+      // *** angle real time rate limit check ***
+      // start a new window first if the last one has expired: rt_angle_rate_limit_check compares the count before it
+      // restarts the window, so after a burst the first request of any later window (as when steering resumes after
+      // an idle period) would be blocked by the old count
+      if (safety_get_ts_elapsed(safety_ts, safety.ts_angle_check_last) >= MAX_RT_INTERVAL) {
+        safety.rt_angle_msgs = 0U;
+        safety.ts_angle_check_last = safety_ts;
+      }
+      const bool rt_violation = rt_angle_rate_limit_check(HONDA_ANGLE_LOOP_LIMITS);
+
+      // the EPS angle loop must be armed whenever a setpoint is requested
+      const bool arm_violation = arm != HONDA_ANGLE_LOOP_ARM;
+      limit_violation = range_violation || rt_violation || arm_violation;
+    }
+  }
+
+  // not steering: the field carries no setpoint (not the measured angle, as on Tesla)
+  const bool inactive_angle_violation = !steer_req && (desired_angle != 0);
+
+  // no steering request while lateral control is not allowed
+  const bool controls_violation = !steer_allowed && steer_req;
+  const bool violation = limit_violation || inactive_angle_violation || controls_violation;
+
+  // a blocked steering request: carry the predicted range, as openpilot's limiter runs on, for up to
+  // HONDA_ANGLE_LOOP_MAX_CARRY requests in a row. This does not widen the envelope: the range grows by one jerk step per
+  // frame whether the frame passes or not
+  if (steer_req && violation) {
+    safety.honda_angle_blocked_frames = safety_min_int(safety.honda_angle_blocked_frames + 1, HONDA_ANGLE_LOOP_MAX_CARRY + 1);
+  } else {
+    safety.honda_angle_blocked_frames = 0;
+  }
+
+  if (steer_req && violation && (safety.honda_angle_blocked_frames <= HONDA_ANGLE_LOOP_MAX_CARRY)) {
+    safety.honda_angle_limiter_min = predicted_min;
+    safety.honda_angle_limiter_max = predicted_max;
+  } else if (violation || !steer_req) {
+    // otherwise restart the limiter range from the wheel: openpilot seeds its limiter from the measured angle while not
+    // steering
+    honda_angle_limiter_restart();
+  } else {
+  }
+
+  return violation;
 }
 
 static bool honda_tx_hook(const CANPacket_t *msg) {
@@ -273,13 +461,19 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   }
 
   // STEER: safety check
-  if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
+  if (safety_setup.honda_angle_loop && (msg->addr == 0xE4U)) {
+    // Accord angle-loop EPS: 0xE4 carries an angle setpoint
+    if (honda_angle_loop_steer_check(msg)) {
+      tx = false;
+    }
+  } else if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
     if (!(safety.controls_allowed || safety.controls_allowed_lateral)) {
       bool steer_applied = (msg->data[0] | msg->data[1]) != 0U;
       if (steer_applied) {
         tx = false;
       }
     }
+  } else {
   }
 
   // Bosch supplemental control check
@@ -336,6 +530,7 @@ static safety_config honda_nidec_init(uint16_t param) {
   safety_setup.honda_bosch_long = false;
   safety_setup.honda_bosch_radarless = false;
   safety_setup.honda_bosch_canfd = false;
+  safety_setup.honda_angle_loop = false;
 
   safety_config ret;
 
@@ -440,6 +635,7 @@ static safety_config honda_bosch_init(uint16_t param) {
   const uint16_t HONDA_PARAM_ALT_BRAKE = 1;
   const uint16_t HONDA_PARAM_RADARLESS = 8;
   const uint16_t HONDA_PARAM_BOSCH_CANFD = 16;
+  const uint16_t HONDA_PARAM_EPS_ANGLE_LOOP = 64;  // matches python HondaSafetyFlags.EPS_ANGLE_LOOP
 
   // Bosch radarless has the powertrain bus on bus 0
   static const RxCheck honda_bosch_pt0_rx_checks[] = {
@@ -461,11 +657,25 @@ static safety_config honda_bosch_init(uint16_t param) {
     HONDA_ALT_BRAKE_ADDR_CHECK(1)
   };
 
+  // Accord on the angle-loop EPS firmware (powertrain on bus 1). Without these inputs, the angle never becomes valid
+  // and the angle-loop setpoint check allows no steering
+  static const RxCheck honda_bosch_pt1_angle_loop_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ANGLE_LOOP_RX_CHECKS(1)
+  };
+
+  static const RxCheck honda_bosch_pt1_alt_brake_angle_loop_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ALT_BRAKE_ADDR_CHECK(1)
+    HONDA_ANGLE_LOOP_RX_CHECKS(1)
+  };
+
   safety_setup.honda_hw = HONDA_BOSCH;
   safety_setup.honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
   safety_setup.honda_bosch_canfd = GET_FLAG(param, HONDA_PARAM_BOSCH_CANFD);
   // Checking for alternate brake override from safety parameter
   safety_setup.honda_alt_brake_msg = GET_FLAG(param, HONDA_PARAM_ALT_BRAKE);
+  safety_setup.honda_angle_loop = GET_FLAG(param, HONDA_PARAM_EPS_ANGLE_LOOP);
 
   // radar disabled so allow gas/brakes
 #ifdef ALLOW_DEBUG
@@ -479,6 +689,12 @@ static safety_config honda_bosch_init(uint16_t param) {
       SET_RX_CHECKS(honda_bosch_pt0_alt_brake_rx_checks, ret);
     } else {
       SET_RX_CHECKS(honda_bosch_pt0_rx_checks, ret);
+    }
+  } else if (safety_setup.honda_angle_loop) {
+    if (safety_setup.honda_alt_brake_msg) {
+      SET_RX_CHECKS(honda_bosch_pt1_alt_brake_angle_loop_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(honda_bosch_pt1_angle_loop_rx_checks, ret);
     }
   } else {
    if (safety_setup.honda_alt_brake_msg) {

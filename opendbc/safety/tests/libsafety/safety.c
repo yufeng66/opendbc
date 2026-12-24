@@ -274,6 +274,19 @@ void set_honda_alt_brake_msg(bool c){
   safety_b.setup.honda_alt_brake_msg = c;
 }
 
+void set_honda_angle_limiter(int min, int max){
+  SAFETY_SET(honda_angle_limiter_min, min);
+  SAFETY_SET(honda_angle_limiter_max, max);
+}
+
+int get_honda_angle_limiter_min(void){
+  return safety.honda_angle_limiter_min;
+}
+
+int get_honda_angle_limiter_max(void){
+  return safety.honda_angle_limiter_max;
+}
+
 void set_honda_fwd_brake(bool c){
   SAFETY_SET(honda_fwd_brake, c);
 }
