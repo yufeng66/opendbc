@@ -1,5 +1,5 @@
 """
-The keys of the live tune HyundaiStockAccTune that openpilot's planner reads at its start (planner_switches_from_tune): seven switches, no
+The keys of the live tune HyundaiStockAccTune that openpilot's planner reads at its start (planner_switches_from_tune): eight switches, no
 numbers. The car side must accept the planner's keys without an error line (and without a change of its own parameters); a wrong type is an error
 line, and a key that is not a switch (also the number keys of earlier builds) is an unknown key: one error line, and the rest of the tune applies.
 """
@@ -13,8 +13,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import PLANNER_KEYS, TUNED_
                                                            urgent_from_tune
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
-SWITCHES = ("urgent", "urgent_release", "stop_target", "early_brake", "curve_drop", "curve_speed", "glide")
-DEFAULTS = dict.fromkeys(SWITCHES, True)
+SWITCHES = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "curve_speed", "glide")
+DEFAULTS = {**dict.fromkeys(SWITCHES, True), "steady_stop": False}  # (steady_stop is off until the tune switches it on)
 # keys that earlier builds read, with a value that they accepted
 REMOVED_KEYS = {"glide_a": 0.4, "curve_drop_frac": 0.1, "curve_drop_lat": 2.0, "curve_lat_only": True, "curve_speed_lat": 2.0, "curve_speed_cap": 1.5,
                 "curve_speed_jerk": 0.5, "curve_speed_share": 0.9, "curve_speed_tol": 0.0, "curve_speed_steer": False}
@@ -51,6 +51,13 @@ class TestPlannerSwitches(unittest.TestCase):
     for key in SWITCHES:
       for bad in ('0', '1', '"false"', 'null', '[]', '2.5', '9' * 400):
         self.assertEqual(read('{"%s": %s}' % (key, bad)), (DEFAULTS, [key]), (key, bad[:10]))
+
+  def test_steady_stop_is_off_until_the_tune_switches_it_on(self):
+    for text, on, lines in ((None, False, []), ('{"steady_stop": true}', True, []), ('{"steady_stop": false}', False, []),
+                            ('{"steady_stop": 1}', False, ["steady_stop"]), ('{"steady_stop": "true"}', False, ["steady_stop"]),
+                            ('{"steady_stop": null}', False, ["steady_stop"]), ('{"glide": false}', False, []), ("not json", False, ["<json>"])):
+      out, err = read(text)
+      self.assertEqual((out["steady_stop"], err), (on, lines), text)
 
   def test_a_removed_key_is_an_unknown_key(self):
     for key, value in {**REMOVED_KEYS, "stop_targt": False}.items():
