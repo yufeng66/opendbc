@@ -109,8 +109,10 @@ UNIT_STOP_D = 4.15              # m, on the law's scale: the center of the repor
 UNIT_STOP_LEAD_V = 0.25         # m/s
 UNIT_STOP_STAND_V = 0.1         # m/s: the car stands farther back (another request than the law's stopped it): the hold is set as without the rule
 # hold_watch (not in the reference): the limits of HoldWatch, from the logged holds (its docstring)
-WATCH_STAND_V = UNIT_STOP_STAND_V  # m/s: at or above this speed the car is not at rest (a held car reads at most 0.05 after its halt)
-WATCH_STAND_N = 15              # frames (0.3 s): after a failed hold the car must read below that speed this long before StopReq comes back
+WATCH_STAND_V = UNIT_STOP_STAND_V  # m/s: at or above this speed the car is not at rest
+WATCH_REST_V = 0.05             # m/s: a held car reads at most this after its halt (highest logged reading 0.048; at most 0.026 from 2 s later on)
+WATCH_STAND_N = 15              # frames (0.3 s): after a failed hold the car must read at most WATCH_REST_V this long before StopReq comes back
+WATCH_READ_N = 3                # frames (0.06 s): every rule needs this many readings in a row (one wrong reading must not end StopReq)
 WATCH_RISE = 0.05               # m/s: the speed is this far above its lowest value since StopReq: the car rolls off
 WATCH_RISE_NEAR = 0.2           # m/s: ... behind a car ahead, before the car has stood
 WATCH_SLOW_N = 15               # frames (0.3 s): over this time ...
@@ -118,6 +120,9 @@ WATCH_SLOW_DV = 0.06            # m/s: ... the speed fell by less than this (0.2
 WATCH_SLOW_V = 0.15             # m/s: ... counted above this speed only (just before the halt every hold slows less)
 WATCH_GRACE_N = 40              # frames (0.8 s): ... and not before this time after StopReq
 WATCH_LONG_N = 150              # frames (3 s): the car still rolls this long after StopReq
+WATCH_CREEP_V = 0.15            # m/s: the car creeps between WATCH_REST_V and this speed (WATCH_SLOW_V, where the other rules begin) ...
+WATCH_CREEP_N = 50              # frames (1 s): ... this long without a break ...
+WATCH_CREEP_FROM_N = 125        # frames (2.5 s): ... counted from this time after StopReq on
 WATCH_GAP = 3.0                 # m: the car ahead is closer than this (the radar's distance)
 WATCH_TRAVEL = 1.5              # m: the car rolled this far after StopReq
 WATCH_BRAKE = 0.5               # m/s^2: the least braking of the request after the watch ended StopReq
@@ -283,7 +288,7 @@ class HoldWatch:
   """hold_watch: does the car come to rest after StopReq, and does it stay there? The car's brake controller has to hold the car then: the law sends
   request 0. In route 0000024f it did not (4 stops with no car ahead: it rolled on at 0.5 m/s, or stood and crept off), and no later request got through.
 
-  When the hold fails, update() returns True until the car stands (below WATCH_STAND_V for WATCH_STAND_N). Meanwhile the law sends no StopReq and brakes: its
+  When the hold fails, update() returns True until the car stands (at most 0.05 m/s for 0.3 s). Meanwhile the law sends no StopReq and brakes: its
   request as without the hold (the law's own behind a target, the planner's bound in its stopping state), at least WATCH_BRAKE. At the standstill StopReq
   comes back and the watch starts again. The law's own rules for the end of a hold (gas, the car ahead or the planner moves off) act as without the watch.
 
@@ -291,6 +296,8 @@ class HoldWatch:
     - the speed is more than 0.05 m/s above its lowest value since StopReq;
     - from 0.8 s after StopReq on, above 0.15 m/s: it fell by less than 0.06 m/s in the last 0.3 s;
     - the car still rolls 3 s after StopReq.
+  Each rule needs three readings in a row (0.06 s). With and without a car ahead the hold has also failed when, from 2.5 s after StopReq on, the speed is
+  between 0.05 and 0.15 m/s for 1 s without a break (a creep). After a first failure it is 1 s at any time after StopReq.
   Behind a car (within STOP_D), until the hold has failed once, a light hold is normal (the car's own unit: it slows by 0 to 0.2 m/s^2 for a
   second or more, once the speed rose from 0.19 to 0.30 m/s). There it has failed when
     - the car stood (0.05 m/s or less) and the speed is more than 0.05 m/s above the lowest value;
@@ -298,7 +305,9 @@ class HoldWatch:
     - the first or second rule above is true and the gap is below 3 m;
     - the car rolled more than 1.5 m since StopReq.
   The data (12-30). 51 flags of our frames that held: slowest slowing after 0.8 s 0.36 m/s^2, rise 0.00, below 0.1 m/s after 2.0 s at most, travel at most
-  1.01 m. The unit's 48 flags: rise at most 0.13 (0.01 after the halt), travel at most 1.11 m, smallest gap 3.1 m. The four that failed: 0.15 m/s^2 and less
+  1.01 m. The unit's 48 flags: rise at most 0.13 (0.01 after the halt), travel at most 1.11 m, smallest gap 3.1 m. Time without a break between 0.05 and
+  0.15 m/s: ours at most 0.72 s, the unit's at most 0.86 s; from 2.5 s after StopReq on: ours 0, the unit's at most 0.60 s. (Above 0.05 m/s without the
+  upper limit one slow hold of the unit has 1.40 s there.) The four that failed: 0.15 m/s^2 and less
   at 0.8 s (two), a rise of 0.11 and 0.78 after the halt (two)."""
 
   def __init__(self):
@@ -311,6 +320,8 @@ class HoldWatch:
 
   def _start(self) -> None:
     self.failed = False
+    self.roll = self.up = self.up_near = self.slow = 0  # readings in a row: at or above WATCH_STAND_V; and with a rise, a rise of WATCH_RISE_NEAR, no slowing
+    self.creep = 0        # frames in a row between WATCH_REST_V and WATCH_CREEP_V
     self.stand = 0        # frames in a row at rest, while the law brakes
     self.n = 0            # frames since StopReq
     self.travel = 0.0     # m since StopReq
@@ -325,7 +336,7 @@ class HoldWatch:
         self.reset()
       return False
     if self.failed:
-      self.stand = self.stand + 1 if v < WATCH_STAND_V else 0
+      self.stand = self.stand + 1 if v <= WATCH_REST_V else 0
       if self.stand < WATCH_STAND_N:
         return True
       self._start()
@@ -335,16 +346,25 @@ class HoldWatch:
     if len(self.hist) > WATCH_SLOW_N + 1:
       self.hist.pop(0)
     rise = v - self.low if self.n > 1 else 0.0
-    stood = self.low <= 0.05
+    stood = self.low <= WATCH_REST_V
     self.low = min(self.low, v)
-    if v < WATCH_STAND_V:
+    self.roll = self.roll + 1 if v >= WATCH_STAND_V else 0
+    self.up = self.up + 1 if self.roll and rise > WATCH_RISE else 0
+    self.up_near = self.up_near + 1 if self.roll and rise > WATCH_RISE_NEAR else 0
+    self.slow = self.slow + 1 if v > WATCH_SLOW_V and self.hist[0] - v < WATCH_SLOW_DV else 0
+    self.creep = self.creep + 1 if WATCH_REST_V < v <= WATCH_CREEP_V and (self.again or self.n > WATCH_CREEP_FROM_N) else 0
+    creeps = self.creep >= WATCH_CREEP_N
+    if self.roll < WATCH_READ_N and not creeps:
       return False
-    slow = self.n >= WATCH_GRACE_N and v > WATCH_SLOW_V and self.hist[0] - v < WATCH_SLOW_DV
-    if gap >= STOP_D or self.again:
-      why = "rises" if rise > WATCH_RISE else "does not slow" if slow else "still rolls" if self.n >= WATCH_LONG_N else None
-    elif rise > (WATCH_RISE if stood else WATCH_RISE_NEAR):
+    rises = self.up >= WATCH_READ_N
+    slow = self.n >= WATCH_GRACE_N and self.slow >= WATCH_READ_N
+    if creeps:
+      why = "creeps"
+    elif gap >= STOP_D or self.again:
+      why = "rises" if rises else "does not slow" if slow else "still rolls" if self.n >= WATCH_LONG_N else None
+    elif (rises if stood else self.up_near >= WATCH_READ_N):
       why = "rises"
-    elif gap < WATCH_GAP and (rise > WATCH_RISE or slow):
+    elif gap < WATCH_GAP and (rises or slow):
       why = "gap"
     else:
       why = "travel" if self.travel > WATCH_TRAVEL else None
@@ -812,6 +832,8 @@ class AccLaw(ABC):
     """t: CAN time in s. Called once per sent cruise frame (50 Hz), engaged or not. raw_upper: upper bound on aReqRaw before
     the law's ramp (shaping.raw_upper_bound). net_stop: the planner is in its stopping state and item 6's stop hold is on. net_bound:
     item 6's bound (the planner's request), applied before the soft stop's floor. urgency: item 8 (urgent braking), 0 to 1."""
+
+  no_hold = False  # the law brakes in place of StopReq, because the car's hold failed (StockLikeLaw with hold_watch)
 
   def reset(self) -> None:
     """Clear the ramp state. Called whenever the shaping step forced the request to zero (not longActive, or gas pressed)."""

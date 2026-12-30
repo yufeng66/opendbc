@@ -57,8 +57,8 @@ hold, when the target is gone or moves, on gas and on disengage. A stop with a l
 the kill switch). Rules: tuning.py hard_ease.
 Stops as the car's own unit makes them (item 12, the tuned controller only, all off by default; a test version of 12-30): unit_stop (law.py: StopReq by
 the unit's gap and lead-speed rule, items 4 and 11 off, item 5 not at the end of the stop), unit_389 and unit_421_398 (the encoding of three frames, only
-while the cruise frames carry a target: without one every byte is as with the switches off), hold_watch (law.py HoldWatch: ends a StopReq that does not hold
-the car, and brakes to the standstill). Live tune keys of the same names (true = on).
+while the cruise frames carry a target, and during StopReq only a near one: else every byte is as with the switches off), hold_watch (law.py HoldWatch:
+ends a StopReq that does not hold the car, and brakes to the standstill). Live tune keys of the same names (true = on).
 The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
 acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its
 state. Live tune keys: release_start, raw_to_value (false = off, the kill switches).
@@ -112,7 +112,7 @@ from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalS
 from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_model
 from opendbc.sunnypilot.car.hyundai.stock_acc.fusion import FusedTargetSelector, read_comma_lead
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import AccLaw, AccOutput, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import STOP_D, AccLaw, AccOutput, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, StockAccParams, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import ReleaseStart, raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.side_cars import NO_SIDE_CARS, SideCars, pick_side_cars
@@ -170,7 +170,8 @@ class StockLikeAcc:
     self.side_cars: SideCars = NO_SIDE_CARS  # the pick at the latest radar cycle, held between cycles
 
     self.lead_data: LeadData = self._lead_data(NO_TARGET)
-    self.unit_target = False  # item 12: the cruise frames of the latest law step carry a target (stock_acc_unit_fields)
+    self.unit_target = False  # item 12: the frames of the latest law step may have the unit's content (_update_unit_target, stock_acc_unit_fields)
+    self.unit_off = False  # item 12: during this StopReq the content was today's once: it stays so until StopReq ends
     self.tuning = LongitudinalState()
 
     self.selector = selector
@@ -299,7 +300,6 @@ class StockLikeAcc:
       self.lead_data = self._lead_data(target)
 
     if run_law:
-      self.unit_target = self.lead_data.lead_visible
       self.law_target = self.target  # no target while the radar is stale
       raw_upper = raw_upper_bound(p, radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation),
                                   planner_accel=float(CC.actuators.accel))
@@ -317,10 +317,20 @@ class StockLikeAcc:
       if reset_ramp:
         self.law.reset()
       self.output = shaped
+      self._update_unit_target(shaped.stop_req or self.law.no_hold)
       self.tuning = LongitudinalState(desired_accel=shaped.a_req_raw, actual_accel=shaped.a_req_value, accel_last=shaped.a_req_value,
                                       jerk_upper=shaped.jerk_upper, jerk_lower=shaped.jerk_lower,
                                       comfort_band_upper=shaped.comfort_upper, comfort_band_lower=shaped.comfort_lower,
                                       stopping=shaped.stop_req)
+
+  def _update_unit_target(self, stop: bool) -> None:
+    """item 12, after every law step (the step that sends 0x421 and 0x389): may the frames have the unit's content (unit_389, unit_421_398)? Only with a
+    target. stop: StopReq is sent, or the law brakes in its place (hold_watch). Then the target must also be nearer than STOP_D, because the unit never
+    sends StopReq with a far object or none. Once this is not true during a StopReq, the content stays today's until StopReq ends: the content never
+    changes to the unit's while the car is held."""
+    lead = self.lead_data
+    self.unit_off = stop and (self.unit_off or not lead.lead_visible or not lead.lead_distance < STOP_D)
+    self.unit_target = lead.lead_visible and not self.unit_off
 
   def _read_urgency(self) -> float:
     """Item 8: CarControlSP.urgency of this step, clipped to [0, 1]; 0 for anything else (no CarControlSP, no such field, not finite). Never raises."""
@@ -440,9 +450,10 @@ class StockLikeAccCarController:
 
   def stock_acc_unit_fields(self) -> tuple[bool, bool]:
     """item 12, (unit_389, unit_421_398): the fields of these frames are encoded as the car's own unit encodes them (hyundaican.py,
-    hyundaicanfd.py). False, False = today's bytes: the mode or the switches are off, the mode is faulted, or there is no target. The unit's content
-    without an object together with StopReq loses the car's hold (route 0000024f). This is the one place of the condition, for all three frames: it is set in
-    the step that sends 0x421 and 0x389 (50 Hz), so a 0x398 sent in between agrees with the last pair."""
+    hyundaicanfd.py). False, False = today's bytes: the mode or the switches are off, the mode is faulted, or there is no target (during
+    StopReq: no near one, _update_unit_target). The unit's content without an object together with StopReq loses the car's hold (route 0000024f). The
+    condition is the same for all three frames and is set in the step that sends 0x421 and 0x389 (50 Hz), so a 0x398 sent in between agrees with the last
+    pair."""
     acc = self.stock_acc
     if acc is None or acc.faulted or not acc.unit_target:
       return False, False

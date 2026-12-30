@@ -272,6 +272,68 @@ class TestFrames(unittest.TestCase):
           self.assertNotIn(a, (0x421, 0x389, 0x398), i)
     self.assertEqual(diffs, {True: {0x421, 0x389, 0x398}, False: set()})
 
+  def stop_run(self, scene):
+    """the whole car controller with all keys on, the planner in its stopping state. scene: (seconds, speed, distance of a car at rest or None) in a row.
+    -> per 50 Hz step: (scene, StopReq, the watch brakes, the unit's content), the last (in 0x421, 0x389 and 0x398) equal in all three from then on"""
+    CC = structs.CarControl(enabled=True, longActive=True)
+    CC.actuators.longControlState = structs.CarControl.Actuators.LongControlState.stopping
+    CC.actuators.accel = -1.0
+    CC.hudControl.leadDistanceBars = 3
+    CC = CC.as_reader()
+    ci = make_car("3", ALL_ON)
+    ci.CS.lfa_block_msg = defaultdict(int)
+    ci.CS.main_cruise_enabled = True
+    acc, seen, out = ci.CC.stock_acc, {}, []
+    for k, (T, v, d) in enumerate(scene):
+      for _ in range(round(T * 100)):
+        ego = Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH)
+        acc.selector_target = NO_TARGET if d is None else Target(present=True, d_rel=d, v_rel=-v)
+        with mock.patch.object(type(acc), "_update_input_fault"), mock.patch.object(L.Ego, "from_car_state", return_value=ego):
+          acc.inputs.radar_frame = dataclasses.replace(acc.inputs.radar_frame, age_s=0.0, frames_age_s=0.0)
+          sent = {m[0]: bytes(m[1]) for m in ci.CC.update(CC, structs.CarControlSP(), ci.CS, 0)[1]}
+        self.assertFalse(acc.faulted, acc.fault_reason)
+        seen.update(sent)
+        bits = [field(seen[0x389], b, 1) for b in (25, 26, 31, 34, 35, 50)]
+        unit = bits == [1] * 6
+        self.assertTrue(unit or bits == [0] * 6)
+        if 0x398 in sent:
+          self.assertEqual(sent[0x398][6], int(unit))
+        if 0x421 in sent:
+          has = field(seen[0x389], 27, 1) == 0
+          self.assertEqual(field(sent[0x421], 16, 11), (int((d - 0.05) * 10 + 1e-6) if unit else int(d) * 10) if has else 0)
+          out.append((k, field(sent[0x421], 49, 1), acc.law.no_hold, unit))
+    return out
+
+  def part(self, out, k):
+    return {x[1:] for x in out if x[0] == k}
+
+  def test_a_far_target_during_a_stop_never_gets_the_units_content(self):
+    out = self.stop_run([(0.4, 1.0, None), (1.0, 0.0, None), (1.0, 0.0, 35.4), (0.5, 0.0, None), (0.5, 0.0, 3.5)])
+    self.assertEqual(self.part(out, 0), {(0, False, False)})
+    for k in (1, 2, 3, 4):  # also a near target that comes during this stop
+      self.assertEqual(self.part(out, k), {(1, False, False)}, k)
+    # a far target alone sets no StopReq in the law. If StopReq ever comes with one, the content is today's from the first frame on
+    acc = make_car("3", ALL_ON).CC.stock_acc
+    for stop, d, unit in ((False, 35.4, True), (True, 35.4, False), (True, 3.5, False), (False, 35.4, True), (True, 7.9, True), (True, 8.0, False),
+                          (True, 7.9, False), (False, 7.9, True), (True, math.nan, False)):
+      acc.lead_data = mock.Mock(lead_visible=True, lead_distance=d)
+      acc._update_unit_target(stop)
+      self.assertEqual(acc.unit_target, unit, (stop, d))
+
+  def test_the_content_leaves_the_units_once_during_a_stop(self):
+    out = self.stop_run([(0.5, 1.0, 3.5), (0.5, 0.0, 3.5), (0.5, 0.0, 9.5), (0.5, 0.0, 3.5), (0.5, 0.0, None), (0.5, 1.0, None), (0.1, 1.0, 3.5)])
+    self.assertEqual(self.part(out, 1), {(1, False, True)})
+    for k in (2, 3, 4):
+      self.assertEqual(self.part(out, k), {(1, False, False)}, k)
+
+  def test_the_watch_does_not_switch_the_content(self):
+    # the car ahead is lost, the car rolls off, stands and is held again: today's content all the time, although the near target is back
+    out = self.stop_run([(0.5, 0.0, 3.5), (0.3, 0.0, None), (0.5, 0.3, 3.5), (0.5, 0.0, 3.5)])
+    self.assertEqual(self.part(out, 0), {(1, False, True)})
+    self.assertEqual(self.part(out, 1), {(1, False, False)})
+    self.assertEqual(self.part(out, 2), {(1, False, False), (0, True, False)})
+    self.assertEqual(self.part(out, 3), {(0, True, False), (1, False, False)})
+
   def test_a_faulted_mode_sends_todays_frames(self):
     ci = make_car("3", ALL_ON)
     self.assertEqual(ci.CC.stock_acc_unit_fields(), (False, False))  # no target yet
@@ -336,6 +398,43 @@ class TestHoldWatch(unittest.TestCase):
     self.assertAlmostEqual(self.first([0.5] * 400, lambda i: 3.5 - 0.01 * i), 1.02, delta=0.05)  # or when the gap falls below 3 m
     self.assertIsNotNone(self.first(slow, lambda i: 3.6 if i < 45 else math.inf))  # the target is lost while the car rolls: the strict rules
 
+  def test_the_strict_rules_after_a_first_failure_behind_a_car(self):
+    slow = [0.0] * 5 + [0.2] * 5  # not a rise of more than 0.2 m/s, but the car stood: it fails at once
+    light = speeds("0.12 0.20 0.20", 0.6)  # after a start above 0.05 m/s: a rise that is normal behind a car ...
+    for again in (False, True):
+      w = HoldWatch()
+      if again:
+        self.assertTrue([w.update(True, v, 5.0) for v in slow][-1])
+        for _ in range(L.WATCH_STAND_N):
+          held = w.update(True, 0.0, 5.0)
+        self.assertFalse(held)
+        w.low = 0.12  # (the car stood between the two: without this the rule of a car that stood acts too)
+      self.assertEqual(any(w.update(True, v, 5.0) for v in light), again)  # ... but not when this hold failed before
+
+  def test_a_creep_below_the_standstill_speed(self):
+    for gap in (math.inf, 5.0):
+      for v in (0.06, 0.08, 0.099, 0.14):
+        self.assertAlmostEqual(self.first([v] * 400, gap), (L.WATCH_CREEP_FROM_N + L.WATCH_CREEP_N) * 0.02 if v < 0.1 or gap < 9 else 3.0, delta=0.021)
+      self.assertIsNone(self.first(([0.08] * 45 + [0.04]) * 20, gap))  # with breaks
+      self.assertIsNone(self.first([0.05] * 4000, gap))
+    w = HoldWatch()
+    while not w.update(True, 0.08, 5.0):
+      pass
+    self.assertTrue(all(w.update(True, 0.08, 5.0) for _ in range(500)))  # still creeping: StopReq does not come back
+    self.assertEqual([w.update(True, 0.05, 5.0) for _ in range(L.WATCH_STAND_N)], [True] * (L.WATCH_STAND_N - 1) + [False])
+    n = next(i for i in range(500) if w.update(True, 0.08, 5.0))
+    self.assertLess(n * 0.02, 1.05)  # a second creep: after 1 s
+    self.assertEqual([c.args[0]["why"] for c in self.log.call_args_list][-2:], ["creeps", "creeps"])
+
+  def test_one_or_two_wrong_readings_do_not_end_the_flag(self):
+    for gap in (math.inf, 5.0, 2.5):
+      still = [0.27, 0.15, 0.05] + [0.03] * 50
+      for wrong in (0.12, 0.3):
+        self.assertIsNone(self.first(still + [wrong, wrong, 0.03] * 100, gap))
+      self.assertAlmostEqual(self.first(still + [0.15] * 10, gap), (len(still) + 3) * 0.02, places=6)
+    self.assertIsNone(self.first([0.2] + [0.45, 0.45, 0.2] * 5, 5.0))
+    self.assertAlmostEqual(self.first([0.2] + [0.45] * 5, 5.0), 0.08, places=6)
+
   def law_step(self, law, n=1, v=0.27, target=None, bound=math.inf, stop=False, gas=False, enabled=True):
     ego = Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH, gas_pressed=gas)
     for _ in range(n):
@@ -370,6 +469,21 @@ class TestHoldWatch(unittest.TestCase):
     self.assertEqual(self.log.call_count, 1)
     self.assertFalse(self.law_step(law, 5, v=0.12, bound=-0.1).stop_req)  # it creeps off again
     self.assertEqual(self.log.call_count, 2)
+
+  def test_every_ramp_starts_at_zero_after_a_failure(self):
+    # a planner hold with a car 4.5 m ahead: the copy of the law without the planner's bound is not in a hold and brakes on its own; no step to its request
+    law = StockLikeLaw(WATCH)
+    car = Target(present=True, d_rel=4.5, v_rel=-0.5)
+    self.law_step(law, 60, v=0.5, target=car, bound=-0.6)
+    for _ in range(300):
+      deep = law.shadow.areq
+      out = self.law_step(law, v=0.5, target=car, bound=-0.6, stop=True)
+      if law.no_hold:
+        break
+      self.assertTrue(out.stop_req)
+    self.assertLess(deep, -0.2)
+    self.assertFalse(out.stop_req)
+    self.assertGreaterEqual(out.a_req_value, -out.jerk_lower * 0.02 - 0.005)
 
   def test_a_failed_hold_behind_a_car(self):
     law = StockLikeLaw(WATCH)
