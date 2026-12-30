@@ -1,5 +1,5 @@
 """
-The keys of the live tune HyundaiStockAccTune that openpilot's planner reads at its start (planner_switches_from_tune): ten switches, no
+The keys of the live tune HyundaiStockAccTune that openpilot's planner reads at its start (planner_switches_from_tune): twelve switches, no
 numbers. The car side must accept the planner's keys without an error line (and without a change of its own parameters); a wrong type is an error
 line, and a key that is not a switch (also the number keys of earlier builds) is an unknown key: one error line, and the rest of the tune applies.
 """
@@ -14,7 +14,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import PLANNER_KEYS, TUNED_
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
 ON = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "curve_speed", "glide")
-OFF = ("unit_profile", "unit_early")  # off by default
+OFF = ("unit_profile", "unit_early", "copy_go")  # off by default
 SWITCHES = ON + OFF
 DEFAULTS = {**dict.fromkeys(ON, True), **dict.fromkeys(OFF, False)}
 # keys that earlier builds read, with a value that they accepted
@@ -32,7 +32,7 @@ def read(text):
 class TestPlannerSwitches(unittest.TestCase):
   def test_the_keys_and_the_defaults(self):
     self.assertEqual(dataclasses.asdict(PlannerSwitches()), DEFAULTS)
-    self.assertEqual(set(PLANNER_KEYS), set(SWITCHES) - {"urgent"})  # ("urgent" is a key of the car controller too)
+    self.assertEqual(set(PLANNER_KEYS), set(SWITCHES) - {"urgent", "copy_go"})  # (these are keys of the car controller too)
     for text in (None, "", "   ", b"", "{}", b"{}"):
       self.assertEqual(read(text), (DEFAULTS, []), repr(text))
 
@@ -98,6 +98,10 @@ class TestPlannerSwitches(unittest.TestCase):
     for text, on in ((None, True), ('{"urgent": false}', False), ('{"stop_target": false, "urgent": false}', False), ('{"stop_target": false}', True),
                      ('{"urgent": 0}', True), ("not json", True)):
       self.assertEqual((urgent_from_tune(text), planner_switches_from_tune(text).urgent), (on, on), text)
+
+  def test_copy_go_is_the_same_for_the_planner_and_the_car_controller(self):
+    for text, on in ((None, False), ("{}", False), ('{"copy_go": true}', True), ('{"copy_go": false}', False), ('{"copy_go": 1}', False), ("not json", False)):
+      self.assertEqual((apply_live_tune(C4, text).copy_go, planner_switches_from_tune(text).copy_go), (on, on), text)
 
 
 if __name__ == "__main__":

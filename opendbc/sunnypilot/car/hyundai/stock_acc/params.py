@@ -216,6 +216,12 @@ class StockAccParams:
   # brakes again until the car stands; then StopReq is set again. Off: StopReq stays and the request stays 0, whatever the car does.
   hold_watch: bool = False
 
+  # copy_go (test version of 12-30, off by default, user decision of 12-30; Stock+Model only): the copy of the car's cruise decides the go when the car
+  # ahead moves off. While the law holds the car behind a target and the planner is in its stopping state, the law's own request can end the hold and
+  # start the car (law.py CopyGo). The planner reads the same key: it sees the start in the request that was sent and lets go of the stop
+  # (stock_acc_model_gate.py). It needs net_mode and net_stop_hold.
+  copy_go: bool = False
+
   # the last step before the cruise frame (shaping.py; the tuned set only, decided 12-21). raw_to_value: the sent aReqRaw is never above the sent
   # aReqValue (the car speeds up toward aReqRaw). release_start: after an accelerator release aReqValue continues from the car's own acceleration
   # when the target is above 0. Each is its own kill switch (the live tune keys "raw_to_value", "release_start": false = off).
@@ -364,6 +370,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "unit_389": _bool(),
   "unit_421_398": _bool(),
   "hold_watch": _bool(),
+  "copy_go": _bool(),
   # the last step before the cruise frame (shaping.py)
   "raw_to_value": _bool(),
   "release_start": _bool(),
@@ -382,6 +389,7 @@ class PlannerSwitches:
   # test version of 12-30, off by default. (The car side's unit_stop, unit_389, unit_421_398 and hold_watch are StockAccParams fields: TUNABLE)
   unit_profile: bool = False   # a stop with no car ahead follows the stopping profile of the car's own cruise unit (the same file)
   unit_early: bool = False     # ... and the early braking may go down to 0.85 instead of 0.7 m/s^2; no effect without unit_profile
+  copy_go: bool = False        # the copy decides the go behind a car (the model gate's go latch, stock_acc_model_gate.py); the car controller reads it too
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
   curve_speed: bool = True     # the curve speed rule (stock_acc_curve_speed.py)
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
@@ -410,7 +418,8 @@ def _load_tune(text: str | bytes | None) -> dict[str, Any]:
 def planner_switches_from_tune(text: str | bytes | None) -> PlannerSwitches:
   """The planner's switches for this live-tune text. The planner asks this of the param HyundaiStockAccTune at its start. An invalid or missing
   tune gives the defaults, a value that is not true / false the default of its key. Never raises."""
-  out = PlannerSwitches(urgent=urgent_from_tune(text))  # (this also writes the error lines for the whole text)
+  car = apply_live_tune(replace(TUNED_PARAMS, urgent=True), text)  # the keys that both sides read (this also writes the error lines for the whole text)
+  out = PlannerSwitches(urgent=car.urgent, copy_go=car.copy_go)
   try:
     tune = _load_tune(text)
   except Exception:  # RecursionError and others: the defaults

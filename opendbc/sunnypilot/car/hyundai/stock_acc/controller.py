@@ -59,6 +59,10 @@ Stops as the car's own unit makes them (item 12, the tuned controller only, all 
 the unit's gap and lead-speed rule, items 4 and 11 off, item 5 not at the end of the stop), unit_389 and unit_421_398 (the encoding of three frames, only
 while the cruise frames carry a target, and during StopReq only a near one: else every byte is as with the switches off), hold_watch (law.py HoldWatch:
 ends a StopReq that does not hold the car, and brakes to the standstill). Live tune keys of the same names (true = on).
+The copy decides the go (copy_go, Stock+Model only, off by default; a test version, user decision of 12-30): the law may end its stop hold behind a car
+that moves off while the planner still reports a stop. Then the planner's stopping state and its falling request do not count for at most 1.0 s; the
+planner sees the start in carOutput and lets go of its stop (stock_acc_model_gate.py). Never for a stop without a target, during a forced deceleration,
+urgent braking or with a stale radar. Rules: law.py CopyGo. Live tune key: copy_go (true = on; the planner reads it too).
 The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
 acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its
 state. Live tune keys: release_start, raw_to_value (false = off, the kill switches).
@@ -307,7 +311,10 @@ class StockLikeAcc:
         # item 6: the law gets the planner's stopping state and its request as a bound (its second model is the tuned law without the item)
         net_bound = max(self._planner_bound(CC), p.accel_min)
         self.urgency = self._read_urgency() if p.urgent else 0.0  # item 8 (the tune's "urgent": false turns it off)
-        out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound, urgency=self.urgency)
+        go = {}
+        if p.copy_go:
+          go["go_allowed"] = not (CC.driverMonitoringEscalation or self.radar_stale or self.input_fault)
+        out = self.law.update(t, self.law_target, ego, cruise, raw_upper, net_stop=self.net_stop, net_bound=net_bound, urgency=self.urgency, **go)
       else:
         out = self.law.update(t, self.law_target, ego, cruise, raw_upper)
       if self.release_start is not None:

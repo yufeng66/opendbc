@@ -127,6 +127,12 @@ WATCH_GAP = 3.0                 # m: the car ahead is closer than this (the rada
 WATCH_TRAVEL = 1.5              # m: the car rolled this far after StopReq
 WATCH_BRAKE = 0.5               # m/s^2: the least braking of the request after the watch ended StopReq
 WATCH_JL = 2.0                  # m/s^3: the least lower jerk limit of that request
+# copy_go (not in the reference): the limits of CopyGo
+GO_MAX_D = 20.0                 # m: the car ahead is nearer than this (the radar's distance)
+GO_MOVED_V = 0.3                # m/s: the car ahead moves off: it is faster than this ...
+GO_MOVED_D = 0.5                # m: ... or the gap is this much above its lowest value in this hold
+GO_CONFIRM_N = 5                # frames (0.1 s): the law's own request is above RESTART_A this long before a go
+GO_TIMEOUT_N = 50               # frames (1.0 s): the planner must have left its stopping state after this much time of a go
 # --- input stage: turns the raw radar track of the target into the values the unit reports, which the law was
 #     fitted on (relmap.txt / rawinput.txt). The unit's relative speed is the track's REL_SPEED cut toward zero to 0.1 m/s (code =
 #     164 + trunc(10 x REL_SPEED); the opendbc scale 0.1025 / offset -16.8 then decodes it; the law's tables use that decoding);
@@ -376,6 +382,72 @@ class HoldWatch:
     return True
 
 
+class CopyGo:
+  """copy_go: the law may end a stop hold behind a car although the planner still reports a stop (user decision of 12-30). Without it the driving model
+  alone decides the go: while it hesitates (it asks for less than 0.1 m/s^2), the car stands, although the law's own request is to follow.
+
+  A go starts when the law holds the car behind a target (not a hold that the planner's stopping state set without one), the planner is in its stopping
+  state, the target is nearer than GO_MAX_D, it moves off (GO_MOVED_V, or GO_MOVED_D once in this hold) and the law's own request was above RESTART_A, all
+  for GO_CONFIRM_N frames. (The request alone is no sign of a go: behind a standing car it is above RESTART_A at every gap of more than about 4.5 m, so
+  the car would start again right after most stops, and use up the time of the go before the car ahead moves.) During the go the planner's stopping
+  state and its request do not count (update() returns True); every other bound stays. The planner sees the start in the sent request and leaves its
+  stopping state (stock_acc_model_gate.py): then the go is over and its request is the bound again.
+  If the planner does not follow, the go ends after GO_TIMEOUT_N frames, the car is held again and there is no new go in this stop. The go also ends, with
+  the hold, when one of its conditions ends (the target, the request, or allowed: no forced deceleration, no urgency, fresh inputs, a hold that did not
+  fail). The time counts over all goes of a stop, so a target that comes and goes cannot make the car creep. The planner out of its stopping state or the
+  accelerator clears the time and the lock."""
+
+  def __init__(self):
+    self.on = False
+    self.locked = False  # the planner did not follow in this stop
+    self.confirm = 0     # frames in a row with every condition for a go
+    self.n = 0           # frames of go in this stop
+    self.low = math.inf  # the smallest gap in this hold
+    self.moved = False   # the gap grew by GO_MOVED_D in this hold
+    self.start: dict = {}
+
+  def reset(self, why: str = "reset") -> None:
+    if self.on:
+      self._end(why, math.nan)
+    self.locked = False
+    self.confirm = 0
+    self.n = 0
+    self.low = math.inf
+    self.moved = False
+
+  def _end(self, why: str, v: float) -> None:
+    self.on = False
+    carlog.info({"event": "stock-like cruise copy go", **self.start, "ended": why, "seconds": round(self.n * DT, 2), "v_ego": round(v, 2) if v == v else None})
+
+  def update(self, *, engaged: bool, hold: bool, net_stop: bool, allowed: bool, gas: bool, gap: float, v_lead: float, v: float, req: float) -> bool:
+    """Once per law step. hold: the law holds the car behind a target. gap: the distance to the target (inf = none). req: the law's own request, without the
+    planner's bound, of the step before. Returns True while the planner's stop does not count."""
+    if gas or not net_stop or not engaged:
+      self.reset("accelerator" if gas else "planner follows" if engaged else "disengaged")
+      return False
+    want = allowed and gap < GO_MAX_D and req > RESTART_A
+    if self.on:
+      if want and self.n < GO_TIMEOUT_N:
+        self.n += 1
+        return True
+      self.locked = self.n >= GO_TIMEOUT_N
+      self._end("planner did not follow" if want else "not allowed" if not allowed else "target" if not gap < GO_MAX_D else "request", v)
+      self.confirm = 0
+      return False
+    if hold:
+      self.low = min(self.low, gap)
+      self.moved = self.moved or self.low + GO_MOVED_D <= gap < math.inf
+    else:
+      self.low, self.moved = math.inf, False
+    self.confirm = self.confirm + 1 if want and hold and not self.locked and (self.moved or v_lead > GO_MOVED_V) else 0
+    if self.confirm < GO_CONFIRM_N:
+      return False
+    self.on = True
+    self.n += 1
+    self.start = {"gap": round(gap, 1), "v_lead": round(v_lead, 2), "request": round(req, 2)}
+    return True
+
+
 class StockAccel:
   """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
 
@@ -426,6 +498,7 @@ class StockAccel:
     self.brk_fall = False                     # tuning item 10: its lower rate of fall acted on the lower jerk limit of this step
     self.hard_armed = False                   # tuning item 11: a hard brake behind a standing target is on (the ease before the stop acts)
     self.near_stop = False                    # item 12: the copy would hold already, the unit's rule still waits for a smaller gap
+    self.req = 0.0                            # copy_go: the request that the rules of the stop hold saw in the last step
 
   def _input_stage(self, target, d, rel):
     """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames, then continuous through the
@@ -646,6 +719,7 @@ class StockAccel:
       self.brk_fall = False
       self.hard_armed = False
       self.near_stop = False
+      self.req = 0.0
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -657,6 +731,7 @@ class StockAccel:
     self.engaged_prev = True
 
     # stop and go
+    self.req = raw
     if gas or (target and raw > RESTART_A) or v > V_STOPREQ:
       self.near_stop = False  # (as the hold below ends; above the StopReq speed there is no hold to wait for)
     if self.stopreq:
@@ -901,6 +976,7 @@ class StockLikeLaw(AccLaw):
     self.params = params
     self.watch = HoldWatch() if params.hold_watch else None  # one watch for all models: they brake and hold again in the same step
     self.no_hold = False
+    self.go = CopyGo() if params.copy_go and params.net_mode else None
     if params.decel_soft and any(x > 0.0 for x in params.brk_k + params.brk_jl):
       twin_params = replace(params, decel_soft=False)
       self.twin = build(twin_params)
@@ -912,9 +988,10 @@ class StockLikeLaw(AccLaw):
     self.last_gap = 0  # the last valid gap level (1-4) the law got, 0 = none yet
 
   def update(self, t: float, target: Target, ego: Ego, cruise: Cruise, raw_upper: float = math.inf, net_stop: bool = False,
-             net_bound: float = math.inf, urgency: float = 0.0) -> AccOutput:
+             net_bound: float = math.inf, urgency: float = 0.0, go_allowed: bool = False) -> AccOutput:
     """net_bound: item 6's bound (math.inf = none); the second model gets raw_upper only. urgency: item 8 (0 to 1); both models get it (the
-    second one falls toward its own, higher request at the same raised rate, so the lower of the two ramps is the first one's)"""
+    second one falls toward its own, higher request at the same raised rate, so the lower of the two ramps is the first one's). go_allowed: copy_go,
+    False during a forced deceleration and while the inputs are stale or faulted (the caller)"""
     m = self.model
     sh = self.shadow
     tw = self.twin
@@ -948,6 +1025,16 @@ class StockLikeLaw(AccLaw):
           x.areq = 0.0
           x.areq_np = False
           x.rel_peak = 0.0
+    if self.go is not None:
+      was = self.go.on
+      if self.go.update(engaged=cruise.enabled, hold=m.stopreq and not m.net_hold, net_stop=net_stop,
+                        allowed=go_allowed and not urgency > 0.0 and not self.no_hold, gas=ego.gas_pressed,
+                        gap=target.d_rel if target.present else math.inf, v_lead=ego.v_wheels_rear + target.v_rel, v=ego.v_wheels_rear, req=sh.req):
+        net_stop, net_bound = False, math.inf
+      elif was and net_stop and not ego.gas_pressed and ego.v_wheels_rear < V_STOPREQ:
+        for x in (m, tw):  # the go ended and the planner still stops the car: the hold is back as it was, at any distance and without a target too
+          if x is not None:
+            x.stopreq = True
     o = self._pair(m, sh, target, ego, cruise, vset_mph, gap, raw_upper, net_stop, net_bound, urgency)
     if tw is not None:
       ou = self._pair(tw, self.twin_shadow, target, ego, cruise, vset_mph, gap, raw_upper, net_stop, net_bound, urgency)
@@ -1060,6 +1147,8 @@ class StockLikeLaw(AccLaw):
     return out
 
   def _watch_reset(self) -> None:
+    if self.go is not None:
+      self.go.reset()
     self.no_hold = False
     if self.watch is not None:
       self.watch.reset()

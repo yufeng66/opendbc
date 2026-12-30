@@ -52,7 +52,7 @@ OFF_SET = dataclasses.replace(
   raw_to_value=False, release_start=False)
 # the keys of the live tune: true / false, or the off value alone
 BOOL_KEYS = ("fuse_cameras", "fuse_car_camera", "fuse_stand_confirm", "net_stop_hold", "urgent", "decel_soft", "raw_to_value", "release_start",
-             "unit_stop", "unit_389", "unit_421_398", "hold_watch")
+             "unit_stop", "unit_389", "unit_421_398", "hold_watch", "copy_go")
 OFF_KEYS = {"ant_k": 0, "stop_end_a": 0, "stop_ref_shift": 0, "rel_jerk": 0, "hard_ease_j": 0, "accel_snap": 0, "accel_start_jerk": [],
             "accel_launch_v": 0, "accel_liftoff_s": 0, "accel_cap": [], "accel_ju_scale": 1, "band_cap": [], "band_ju": []}
 # keys that a tune could set before 12-23

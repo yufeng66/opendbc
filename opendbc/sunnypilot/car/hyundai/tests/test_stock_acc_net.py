@@ -12,11 +12,13 @@ import math
 import random
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from opendbc.car import structs
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, RadarFrame
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import RESTART_A, V_STOPREQ, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc import law as L
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import GO_CONFIRM_N, GO_TIMEOUT_N, RESTART_A, V_STOPREQ, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
@@ -387,6 +389,216 @@ class TestStopHold(unittest.TestCase):
         if lcs != LongCtrlState.stopping:
           self.assertLessEqual(r.acc.law.last['aReqRaw'] if r.acc.law.last else 0.0, 0.0 + RESTART_A + 1e-9)
     self.assertGreater(held_by_net, 100)
+
+
+GO = dataclasses.replace(C4, copy_go=True)
+STOPPING = dict(lcs=LongCtrlState.stopping, accel=-2.0, v=0.0)  # the planner stops the car; its request has fallen
+
+
+def car_ahead(d, v=0.0):
+  return Target(True, TargetSource.RADAR, 1, d, v)
+
+
+class TestCopyGo(unittest.TestCase):
+  """copy_go: the law ends its stop hold behind a car that moves off while the planner still reports a stop"""
+
+  def setUp(self):
+    patch = mock.patch.object(L.carlog, "info")
+    log = patch.start()
+    self.addCleanup(patch.stop)
+    self.log = lambda: [c.args[0] for c in log.call_args_list if c.args[0]["event"] == "stock-like cruise copy go"]
+
+  def held(self, params=GO, d=4.0, **kw):
+    """a car held behind a standing car at d"""
+    r = Rig(params, v=0.5)
+    r.run(10, target=car_ahead(d, -0.5), **{**STOPPING, "v": 0.5, "accel": -0.5, **kw})
+    r.run(50, target=car_ahead(d), **{**STOPPING, **kw})
+    self.assertTrue(r.out.stop_req)
+    return r
+
+  def goes(self, r, n=200, **kw):
+    """steps without StopReq in a row of n steps, from the first one"""
+    out = [not r.step(**{**STOPPING, "target": car_ahead(9.0, 1.0), **kw}).stop_req for _ in range(n)]
+    self.assertEqual(out, sorted(out[:out.index(True)]) + sorted(out[out.index(True):], reverse=True) if any(out) else out)  # at most one attempt
+    return sum(out)
+
+  def test_off_the_planner_alone_decides(self):
+    r = self.held(C4)
+    self.assertEqual(self.goes(r), 0)
+    self.assertIsNone(r.acc.law.go)
+    self.assertIsNone(StockLikeLaw(dataclasses.replace(NET_OFF, copy_go=True)).go)  # never without the planner's bound (net_mode)
+
+  def test_the_go_and_the_hand_over(self):
+    r = self.held()
+    k = next(i for i in range(100) if not r.step(target=car_ahead(6.0, 1.0), **STOPPING).stop_req)
+    self.assertLess(k, 60)
+    values = [r.step(target=car_ahead(6.0 + 0.02 * i, 1.0), **STOPPING).a_req_value for i in range(25)]
+    self.assertGreater(values[-1], RESTART_A + 0.005)  # the planner sees this start within half a second
+    self.assertTrue(r.acc.law.go.on)
+    self.assertTrue(r.acc.net_stop)
+    last = values[-1]
+    for _ in range(100):  # the planner follows: its request is a bound again, no step
+      out = r.step(target=car_ahead(7.0, 1.0), accel=NO_BOUND, v=0.0)
+      self.assertLessEqual(abs(out.a_req_value - last), 0.08)
+      last = out.a_req_value
+    self.assertFalse(r.acc.law.go.on)
+    self.assertLessEqual(max(r.step(target=car_ahead(7.0, 1.0), accel=0.1, v=0.0).a_req_value for _ in range(100)[60:]), 0.1 + 1e-9 + last)
+    self.assertAlmostEqual(r.run(100, target=car_ahead(7.0, 1.0), accel=0.1, v=0.0)[-1].a_req_raw, 0.1)
+    self.assertEqual([(e["ended"], e["gap"], e["v_lead"]) for e in self.log()], [("planner follows", 6.0, 1.0)])
+    self.assertGreater(self.log()[0]["request"], RESTART_A)
+
+  def test_the_start_is_the_one_of_the_law_without_the_planner(self):
+    r, alone = self.held(), self.held(accel=NO_BOUND, lcs=LongCtrlState.pid)
+    a, b = [], []
+    for _ in range(80):
+      a.append(r.step(target=car_ahead(6.0, 1.0), **STOPPING))
+      b.append(alone.step(target=car_ahead(6.0, 1.0), accel=NO_BOUND, v=0.0))
+    ka, kb = next(i for i, o in enumerate(a) if not o.stop_req), next(i for i, o in enumerate(b) if not o.stop_req)
+    self.assertEqual(ka - kb, GO_CONFIRM_N)
+    self.assertEqual([o.a_req_value for o in a[ka:ka + GO_TIMEOUT_N]], [o.a_req_value for o in b[kb:kb + GO_TIMEOUT_N]])
+    self.assertGreater(a[ka + GO_TIMEOUT_N - 1].a_req_value, 0.3)
+
+  def test_it_needs_the_request_for_five_steps(self):
+    r = self.held()
+    go = r.acc.law.go
+    kw = dict(engaged=True, hold=True, net_stop=True, allowed=True, gas=False, gap=6.0, v_lead=1.0, v=0.0)
+    for _ in range(20):
+      self.assertFalse(any(go.update(req=0.5, **kw) for _ in range(GO_CONFIRM_N - 1)))
+      self.assertFalse(go.update(req=RESTART_A, **kw))
+    self.assertTrue([go.update(req=0.5, **kw) for _ in range(GO_CONFIRM_N)][-1])
+
+  def test_no_go_behind_a_car_that_stands(self):
+    for d in (6.0, 7.0, 7.5):  # the law's own request is to close up
+      r = self.held(d=d)
+      self.assertEqual(self.goes(r, 500, target=car_ahead(d)), 0)
+      self.assertGreater(r.acc.law.shadow.req, RESTART_A)
+      self.assertEqual(self.goes(r, 100, target=car_ahead(d + 0.4, 0.2)), 0)
+      self.assertGreater(self.goes(r, 100, target=car_ahead(d + 0.6)), 0)  # it moved 0.6 m and stands again
+    self.assertGreater(self.goes(self.held(d=6.0), 100, target=car_ahead(6.0, 0.35)), 0)
+
+  def test_the_planner_never_follows_one_attempt_then_the_hold(self):
+    for tune in (GO, dataclasses.replace(GO, unit_stop=True, hold_watch=True)):
+      for d in (6.0, 9.0, 15.0):  # also with the car ahead farther than the law's own hold distance
+        r = self.held(tune)
+        self.assertEqual(self.goes(r, 1500, target=car_ahead(d, 1.0)), GO_TIMEOUT_N)
+        self.assertTrue(r.out.stop_req)
+        self.assertEqual((r.out.a_req_raw, r.out.a_req_value), (0.0, 0.0))
+        # out of the stopping state once: a later stop may go again
+        r.step(target=car_ahead(4.0), accel=0.0, v=0.0)
+        r.run(30, target=car_ahead(4.0), **STOPPING)
+        self.assertTrue(r.out.stop_req)
+        self.assertEqual(self.goes(r), GO_TIMEOUT_N)
+    self.assertEqual({e["ended"] for e in self.log()}, {"planner did not follow"})
+    self.assertEqual(len(self.log()), 12)
+
+  def test_the_accelerator_clears_the_lock(self):
+    r = self.held()
+    self.assertEqual(self.goes(r), GO_TIMEOUT_N)
+    r.step(target=car_ahead(4.0), gas=True, **{**STOPPING, "v": 0.0})
+    r.run(30, target=car_ahead(4.0), **STOPPING)
+    self.assertTrue(r.out.stop_req)
+    self.assertEqual(self.goes(r), GO_TIMEOUT_N)
+
+  def test_never_from_a_hold_of_the_planner_without_a_target(self):
+    r = Rig(GO, v=0.5)
+    r.run(30, **{**STOPPING, "v": 0.5})
+    self.assertTrue(r.hold)
+    self.assertEqual(self.goes(r, 300, target=NO_TARGET), 0)
+    for d, v in ((4.0, 0.0), (6.0, 1.0), (12.0, 3.0)):  # a car appears later in that stop, stands and moves off
+      self.assertEqual(self.goes(r, 300, target=car_ahead(d, v)), 0)
+    self.assertEqual(self.log(), [])
+
+  def test_no_go_without_a_near_target_or_a_request(self):
+    for target in (NO_TARGET, car_ahead(20.0, 2.0), car_ahead(60.0, 5.0), car_ahead(4.0)):
+      self.assertEqual(self.goes(self.held(), target=target), 0)
+    self.assertGreater(self.goes(self.held(), target=car_ahead(19.9, 2.0)), 0)
+
+  def block(self, r, name):
+    kw = {}
+    if name == "dm":
+      kw = dict(dm=True, accel=-0.5)
+    elif name == "urgency":
+      r.acc.urgency_ref = SimpleNamespace(urgency=0.2)
+    elif name == "stale":
+      r.acc.inputs.radar_frame = dataclasses.replace(r.acc.inputs.radar_frame, age_s=0.5, frames_age_s=0.5)
+    elif name == "fault":
+      r.acc.input_fault = True  # (the radar is fresh again: the fault stays for input_recover_s)
+    elif name == "watch":
+      r.acc.law.watch = mock.Mock(update=mock.Mock(return_value=True))
+    return kw
+
+  def test_blocked(self):
+    for name in ("dm", "urgency", "stale", "fault", "watch"):
+      with self.subTest(name):
+        r = self.held()
+        r.run(90, target=car_ahead(9.0, 1.0), **{**STOPPING, **self.block(r, name)})
+        self.assertEqual(self.log(), [])
+        self.assertFalse(r.acc.law.go.on)
+        self.assertLessEqual(r.out.a_req_value, 0.0)
+
+  def test_each_condition_ends_a_go_and_the_hold_is_back(self):
+    for name in ("dm", "urgency", "stale", "fault", "target", "far", "request", "disengage", "gas"):
+      with self.subTest(name):
+        r = self.held()
+        while not r.acc.law.go.on:
+          r.step(target=car_ahead(9.0, 1.0), **STOPPING)
+        r.run(20, target=car_ahead(9.0, 1.0), **STOPPING)
+        kw = {"target": NO_TARGET, "far": car_ahead(25.0, 1.0), "request": car_ahead(3.0)}
+        kw = dict(target=kw[name]) if name in kw else {"disengage": dict(long_active=False), "gas": dict(gas=True)}.get(name) or self.block(r, name)
+        n = len(self.log())
+        out = r.run(12, **{**STOPPING, "v": 0.2, "target": car_ahead(9.0, 1.0), **kw})
+        self.assertFalse(r.acc.law.go.on)
+        self.assertEqual([e["ended"] for e in self.log()[n:]], [{"target": "target", "far": "target", "request": "request", "disengage": "planner follows",
+                                                                 "gas": "accelerator"}.get(name, "not allowed")])
+        if name in ("disengage", "gas"):
+          self.assertEqual((r.out.a_req_raw, r.out.a_req_value), (0.0, 0.0))
+        else:
+          self.assertEqual([o.stop_req for o in out[-6:]], [True] * 6)  # (the input stage delays the law's target by 4 steps)
+
+  def test_a_flickering_target_gets_one_second_in_all(self):
+    r = self.held()
+    n = sum(not r.step(target=car_ahead(9.0, 1.0) if i % 60 < 45 else NO_TARGET, **STOPPING).stop_req for i in range(3000))
+    self.assertLessEqual(n, GO_TIMEOUT_N)
+    self.assertGreater(len(self.log()), 1)
+
+  def test_the_go_with_every_unit_switch(self):
+    r = self.held(dataclasses.replace(GO, unit_stop=True, unit_389=True, unit_421_398=True, hold_watch=True))
+    acc = r.acc
+    self.assertTrue(acc.unit_target)
+    while r.step(target=car_ahead(9.0, 1.0), **STOPPING).stop_req:
+      self.assertFalse(acc.unit_target)  # the car ahead is far: today's content until StopReq ends
+    self.assertTrue(acc.unit_target)  # the start: the unit's content
+    r.run(GO_TIMEOUT_N, target=car_ahead(9.0, 1.0), **{**STOPPING, "v": 0.2})
+    self.assertTrue(r.out.stop_req)
+    self.assertFalse(acc.unit_target)  # held again behind a far car: today's content
+    self.assertFalse(acc.law.no_hold)
+    r.run(100, target=car_ahead(9.0, 1.0), **{**STOPPING, "v": 0.3})  # the car does not hold there: the watch acts, and there is no go
+    self.assertTrue(acc.law.no_hold)
+    self.assertLess(r.out.a_req_value, -0.3)
+    self.assertFalse(acc.law.go.on)
+
+  def test_bar_4_and_random_inputs(self):
+    """the switch only acts in the planner's stopping state, from a hold that a target set, and at most 1 s for each stop"""
+    rng = random.Random(5)
+    for _ in range(20):
+      on, off = Rig(GO), Rig(C4)
+      n = 0
+      for _ in range(60):
+        kw = dict(v=rng.choice((0.0, 0.0, 0.0, 0.3)), lcs=rng.choice((LongCtrlState.stopping, LongCtrlState.stopping, LongCtrlState.pid)),
+                  accel=rng.uniform(-1, 1), gas=rng.random() < 0.05, dm=rng.random() < 0.05,
+                  target=rng.choice((NO_TARGET, car_ahead(rng.uniform(3, 25), rng.uniform(-0.3, 2.0)))))
+        if kw["lcs"] == LongCtrlState.stopping:
+          kw["accel"] = -abs(kw["accel"])
+        for _ in range(rng.randint(1, 40)):
+          a, b = on.step(**kw), off.step(**kw)
+          go = on.acc.law.go
+          n = n + 1 if go.on else 0 if kw["lcs"] != LongCtrlState.stopping or kw["gas"] else n
+          self.assertLessEqual(n, GO_TIMEOUT_N)
+          if go.on:
+            self.assertFalse(kw["dm"] or kw["gas"] or not kw["target"].present or on.hold)
+          elif kw["lcs"] == LongCtrlState.stopping and not kw["gas"] and a.stop_req:
+            self.assertEqual((a.a_req_raw, a.a_req_value), (0.0, 0.0))
+          del b
 
 
 class TestScenes(unittest.TestCase):
