@@ -55,6 +55,9 @@ rate (hard_ease_j = 1.7 m/s^3, more where the speed left is short) instead of be
 eased: the planner's request (also the urgent one) stays the lower bound it is. Below 3 m/s the request is never above item 4's floor. It ends at the stop
 hold, when the target is gone or moves, on gas and on disengage. A stop with a lighter brake is as without it. Live tune key: hard_ease_j (0 = off,
 the kill switch). Rules: tuning.py hard_ease.
+Stops as the car's own unit makes them (item 12, the tuned controller only, all off by default; a test version of 12-30): unit_stop (law.py: StopReq by
+the unit's gap and lead-speed rule, items 4 and 11 off, item 5 not at the end of the stop), unit_389 and unit_421_398 (the encoding of three frames).
+Live tune keys of the same names (true = on).
 The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
 acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its
 state. Live tune keys: release_start, raw_to_value (false = off, the kill switches).
@@ -87,7 +90,7 @@ Known behaviors, accepted (second review of 2026-12-18):
   - After a software fault the car controller sends today's frames (openpilot's own request) for the 1-3 frames until
     openpilot disengages, so aReqValue can step once.
   - The cluster fields (ACC_ObjDist in whole meters, ACC_ObjRelSpd with the DBC scale 0.1 / -20) are encoded as in today's
-    path, not with the unit's own scale (relative speed raw x 0.1025 - 16.8). Display only.
+    path, not with the unit's own scale (relative speed 0 = code 164, 0.1 m/s per code). item 12's unit_389 / unit_421_398 encode them as the unit.
 
 Known behaviors, accepted (third review of 2026-12-18):
   - On the first one or two engaged frames the set speed the law gets (hudControl.setSpeed) can still be the old one.
@@ -431,6 +434,14 @@ class StockLikeAccCarController:
       out = acc.output
       return (acc.lead_data if acc.params.cluster_from_selector else self.lead_data), acc.tuning, out.status, out.ref_distance
     return self.lead_data, self.tuning, None, None
+
+  def stock_acc_unit_fields(self) -> tuple[bool, bool]:
+    """item 12, (unit_389, unit_421_398): the fields of these frames are encoded as the car's own unit encodes them (hyundaican.py,
+    hyundaicanfd.py). False, False = today's bytes: the mode or the switches are off, or the mode is faulted."""
+    acc = self.stock_acc
+    if acc is None or acc.faulted:
+      return False, False
+    return acc.params.unit_389, acc.params.unit_421_398
 
   def stock_acc_distance_bar(self, hud_control) -> int:
     """The following-distance bar that both frames of the blended cars carry: SCC12 TauGapSet (the car's own bar + 5) and the gap field of the

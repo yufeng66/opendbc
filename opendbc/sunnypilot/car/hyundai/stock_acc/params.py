@@ -202,6 +202,17 @@ class StockAccParams:
   hard_ease_j: float = 0.0
   hard_ease_d: float = 6.5
 
+  # item 12, stops as the car's own unit makes them (test version of 12-30, off by default, live tune keys of the same names; the tuned set only).
+  # unit_stop: the end of a stop behind a car ahead. StopReq is set by the unit's rule (law.py UNIT_STOP_*: the gap at most 4.1 m and the car ahead
+  # nearly still, on top of the copy's speed rule; or the planner is stopping the car, or it stands) instead of anywhere below 8 m. Items 4 and 11 (which
+  # ease the brake before the stop) are off and item 5 (slow release) does not act at the end of the stop, so the law's request before StopReq and
+  # the distance at rest are the copied law's own.
+  # unit_389: the relative speed and the constant bits of 0x389 (SCC14) as the unit encodes them. unit_421_398: the object distance of 0x421 (SCC12) in
+  # 0.1 m, and byte 6 of the radar's 0x398. Both change only what the frames say, not the law (hyundaican.py, hyundaicanfd.py).
+  unit_stop: bool = False
+  unit_389: bool = False
+  unit_421_398: bool = False
+
   # the last step before the cruise frame (shaping.py; the tuned set only, decided 12-21). raw_to_value: the sent aReqRaw is never above the sent
   # aReqValue (the car speeds up toward aReqRaw). release_start: after an accelerator release aReqValue continues from the car's own acceleration
   # when the target is above 0. Each is its own kill switch (the live tune keys "raw_to_value", "release_start": false = off).
@@ -346,6 +357,9 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "net_stop_hold": _bool(),  # item 6 (net_mode is not tunable: Stock+Model always takes the plain minimum)
   "urgent": _bool(),  # item 8
   "decel_soft": _bool(),  # item 10
+  "unit_stop": _bool(),  # item 12
+  "unit_389": _bool(),
+  "unit_421_398": _bool(),
   # the last step before the cruise frame (shaping.py)
   "raw_to_value": _bool(),
   "release_start": _bool(),

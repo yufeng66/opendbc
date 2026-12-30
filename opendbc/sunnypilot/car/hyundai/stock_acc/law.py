@@ -101,6 +101,12 @@ A_FLOOR_PANDA = -3.5            # the safety limit of the car code
 # --- stop and go (stop_go section of report.txt)
 V_STOPREQ = 0.85                # m/s: StopReq is set below this speed when the law asks to brake (onsets at 0.46-0.83 m/s)
 RESTART_A = 0.05                # m/s^2: the hold ends when the law asks for more than this (lead pulled away)
+STOP_D = 8.0                    # m: StopReq needs a target closer than this
+# item 12 (unit_stop, not in the reference): the unit's own rule, fitted on its 38 complete stops of the logs (12-30). It sets StopReq when, on top of the
+#   speed and the braking request above, its reported gap is at most 4.1 m and the car ahead is slower than 0.25 m/s: 35 of 38 within 0.2 s, 30 within 0.1 s.
+UNIT_STOP_D = 4.15              # m, on the law's scale: the center of the reported 0.1 m step 4.1 is 4.1, so 4.15 is its upper edge
+UNIT_STOP_LEAD_V = 0.25         # m/s
+UNIT_STOP_STAND_V = 0.1         # m/s: the car stands farther back (another request than the law's stopped it): the hold is set as without the rule
 # --- input stage: turns the raw radar track of the target into the values the unit reports, which the law was
 #     fitted on (relmap.txt / rawinput.txt). The unit's relative speed is the track's REL_SPEED cut toward zero to 0.1 m/s (code =
 #     164 + trunc(10 x REL_SPEED); the opendbc scale 0.1025 / offset -16.8 then decodes it; the law's tables use that decoding);
@@ -307,6 +313,7 @@ class StockAccel:
     self.brk_need = False                     # tuning item 10: a real need for braking ends it (urgency, a closing or braking lead, a binding bound)
     self.brk_fall = False                     # tuning item 10: its lower rate of fall acted on the lower jerk limit of this step
     self.hard_armed = False                   # tuning item 11: a hard brake behind a standing target is on (the ease before the stop acts)
+    self.near_stop = False                    # item 12: the copy would hold already, the unit's rule still waits for a smaller gap
 
   def _input_stage(self, target, d, rel):
     """raw track -> the unit's (d, rel) on the scale of the fitted tables: delay INPUT_DELAY frames, then continuous through the
@@ -498,6 +505,8 @@ class StockAccel:
         soft_stop = fl > -math.inf
         if raw < fl:
           raw, raw_np = fl, False
+      if tn.unit_stop and target and v < tn.stop_soft_v and v + rel <= tn.stop_lead_v:
+        soft_stop = True  # item 12: no floor (item 4 is off), but the release before the stop is at the law's own rate here too (item 5 does not act)
     raw, raw_np = _min(raw, raw_np, raw_max, False)  # the mode's bound (not in the reference)
     # item 10: the law's own (softened) request is the lowest of all, strictly: the network's bound, the anticipation, the mode's bound and the soft stop
     # are not the request that is sent. The fall-rate limit below acts only then; NaN gives False
@@ -522,6 +531,7 @@ class StockAccel:
       self.brk_need = False
       self.brk_fall = False
       self.hard_armed = False
+      self.near_stop = False
       out.update(aReqRaw=0.0, aReqValue=0.0, JerkUpperLimit=f['ju_off'], JerkLowerLimit=1.0, ComfortBandUpper=0.0,
                  ComfortBandLower=0.0, stopreq=0)
       self.engaged_prev = False
@@ -533,6 +543,8 @@ class StockAccel:
     self.engaged_prev = True
 
     # stop and go
+    if gas or (target and raw > RESTART_A):
+      self.near_stop = False  # (as the hold below ends)
     if self.stopreq:
       # a hold set by the planner's stopping state ends when the planner leaves it and the request is above RESTART_A (item 6; a target
       # alone does not end it); otherwise, hold_without_target (not in the reference): without a target only gas ends the hold
@@ -542,8 +554,14 @@ class StockAccel:
           self.net_hold = False
       elif gas or (raw > RESTART_A and (target or not self.hold_without_target)):
         self.stopreq = False
-    elif target and v < V_STOPREQ and raw < 0 and d < 8.0:
-      self.stopreq = True
+    elif target and v < V_STOPREQ and raw < 0 and d < STOP_D:
+      # item 12: the unit waits until the gap is small and the car ahead is nearly still. A car that stands already, or that the planner is stopping here
+      # (net_stop: its request then ramps down as long as the car is not held), is held at any gap below STOP_D
+      self.stopreq = (tn is None or not tn.unit_stop or v < UNIT_STOP_STAND_V or net_stop or (d < UNIT_STOP_D and v + rel < UNIT_STOP_LEAD_V))
+      self.near_stop = not self.stopreq and not gas
+    elif self.near_stop and not target:
+      self.stopreq = True  # item 12: the target is lost in the last metres. The copy holds here since the start of near_stop: no move-off without a target
+      self.near_stop = False
     elif net_stop and not target and v < V_STOPREQ and raw < 0:
       self.stopreq = True
       self.net_hold = True
@@ -740,18 +758,21 @@ class StockLikeLaw(AccLaw):
     if params != DEFAULT_PARAMS and params.jerk_lower_max <= 0.0:
       raise ValueError("jerk_lower_max must be above 0 in a tuned set: at 0 the request could not fall")
 
-    def build(params=params):
+    def build(params):
       return StockAccel(speed_profile=params.speed_profile, gap3_profile=params.gap3_profile,
                         hold_without_target=params.hold_without_target,
                         gap_mix=None if params.gap_mix == IDENTITY_GAP_MIX else params.gap_mix,  # identity: the copy's own path
                         tune=None if params == DEFAULT_PARAMS else params)
-    self.model = build()
+    if params.unit_stop:
+      # item 12: the end of a stop is the copied law's own: no ease before the stop (item 4, and item 11 that needs it), no added reference distance
+      params = replace(params, stop_end_a=0.0, stop_ref_shift=0.0, hard_ease_j=0.0)
+    self.model = build(params)
     # item 6 (net_mode on): a second model of the same law that gets the same inputs and none of the network's bound (and no network
     # stop hold): the tuned law without item 6. The law's ramp has jerk limits that depend on the sign of its own request, so a request
     # that a bound lowered can rise or fall at another rate than the unbounded one, and for some frames end up above it. The output is
     # the lower of the two ramps' values: never above the tuned law without the bound, and the minimum of two jerk-limited ramps is
     # jerk-limited (no step when the lower one changes sides)
-    self.shadow = build() if params.net_mode else None
+    self.shadow = build(params) if params.net_mode else None
     # item 10 (softer light braking at bar 4): a twin of the pair (main + shadow) WITHOUT it, fed the same inputs. The softened ramp of the pair above
     # carries a state that is lighter than the law's own, so a real need that ends item 10 (urgency, a binding network bound or anticipation, a
     # closing or braking lead) or its end (another bar, a gate of the gap or the speed) would find the request lighter than the law without it.
@@ -924,6 +945,7 @@ class StockLikeLaw(AccLaw):
       m.brk_w = 0.0
       m.brkjl_w = 0.0
       m.hard_armed = False
+      m.near_stop = False
       m.stopreq = False  # the stop hold ends too (longitudinal control not active, or gas)
       m.net_hold = False
     for m in (self.shadow, self.twin_shadow):
@@ -941,4 +963,5 @@ class StockLikeLaw(AccLaw):
       m.brk_w = 0.0
       m.brkjl_w = 0.0
       m.hard_armed = False
+      m.near_stop = False
       m.stopreq = False

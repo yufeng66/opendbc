@@ -1,3 +1,5 @@
+import math
+
 from opendbc.car.crc import CRC8J1850, mk_crc8_fun
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
@@ -20,6 +22,26 @@ def blended_scc12_tau_gap(bar: int) -> int:
 
 
 hyundai_checksum = mk_crc8_fun(CRC8J1850, init_crc=0xFD, xor_out=0xDF)
+
+# How the car's own cruise unit fills the object fields of SCC12 and SCC14 (logs of 2026-09-30 to 12-09). The DBC's offset of ACC_ObjRelSpd (-20: zero is
+# code 200) is not the unit's: its zero is code 164. The DBC stays as it is, because logs and parsers use it; the code is computed here.
+UNIT_REL_SPEED_ZERO = 164  # code = 164 + trunc(10 x relative speed in m/s)
+UNIT_REL_SPEED_NO_OBJ = 510  # the code without an object
+UNIT_OBJ_DIST_NO_OBJ = 2046  # SCC12 ACC_ObjDist without an object: 204.6 m
+UNIT_SCC14_SET_BITS = sum(1 << b for b in (25, 26, 31, 34, 35, 50))  # bits outside the known SCC14 fields: 1 in every frame of the unit, in every state
+
+
+def unit_rel_speed_code(lead_data: LeadData) -> int:
+  if not lead_data.lead_visible:
+    return UNIT_REL_SPEED_NO_OBJ
+  return min(max(UNIT_REL_SPEED_ZERO + int(lead_data.lead_rel_speed * 10. + math.copysign(1e-6, lead_data.lead_rel_speed)), 0), UNIT_REL_SPEED_NO_OBJ - 1)
+
+
+def unit_obj_dist_code(lead_data: LeadData) -> int:
+  # the unit reports the radar's distance minus 0.05 m, cut down to 0.1 m
+  if not lead_data.lead_visible:
+    return UNIT_OBJ_DIST_NO_OBJ
+  return min(max(int((lead_data.lead_distance - 0.05) * 10. + 1e-6), 0), UNIT_OBJ_DIST_NO_OBJ - 1)
 
 
 def create_lkas11(packer, frame, CP, apply_torque, steer_req,
@@ -149,9 +171,11 @@ def create_lfahda_mfc(packer, enabled, lfa_icon):
 def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, idx, lead_data: LeadData,
                                           hud_control, set_speed, stopping, long_override, use_fca, CP,
                                           main_cruise_enabled, tuning, CAN, v_ego, ESCC: EnhancedSmartCruiseControl = None,
-                                          obj_status: int | None = None, obj_dist_ref: float | None = None, distance_bar: int | None = None):
+                                          obj_status: int | None = None, obj_dist_ref: float | None = None, distance_bar: int | None = None,
+                                          unit_scc12: bool = False, unit_scc14: bool = False):
   # obj_status / obj_dist_ref: SCC14 ObjStatus and SCC12 ACC_ObjDist_Ref from the stock-like cruise (None: today's fields)
   # distance_bar: the bar for TauGapSet, the same one as in the gap field of the radar's 0x398 frame (None: hud_control.leadDistanceBars)
+  # unit_scc12 / unit_scc14: the object distance of SCC12 / the relative speed and the constant bits of SCC14 as the car's own unit encodes them
   commands = []
   bus = CAN.ECAN
 
@@ -173,7 +197,7 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
       "ACCMode_Inactive": 0 if enabled else 1,
       "TauGapSet": blended_scc12_tau_gap(hud_control.leadDistanceBars if distance_bar is None else distance_bar),
       "VSetDis": set_speed if main_cruise_enabled else 0,
-      "ACC_ObjDist": int(lead_data.lead_distance),
+      "ACC_ObjDist": unit_obj_dist_code(lead_data) * 0.1 if unit_scc12 else int(lead_data.lead_distance),
       "ACCMode": 2 if enabled and long_override else 1 if enabled else 0,
       "StopReq": 1 if tuning.stopping else 0,
       # "ACC_ObjDist_Ref": int(desired_distance_m), #this is the cars desired distance
@@ -184,7 +208,7 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
 
   def get_scc14_values():
     return {
-      "ACC_ObjRelSpd": lead_data.lead_rel_speed,
+      "ACC_ObjRelSpd": unit_rel_speed_code(lead_data) * 0.1 - 20. if unit_scc14 else lead_data.lead_rel_speed,  # (- 20: the DBC's offset)
       "ObjValid": 0 if int(lead_data.lead_visible) == 1 else 1,
       "ObjStatus": (2 if enabled and int(lead_data.lead_visible) == 1 else 1 if enabled else 0) if obj_status is None else obj_status,
     }
@@ -211,7 +235,12 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
 
   scc14_values = get_scc14_values()
   scc14_values = calculate_checksum("SCC14", scc14_values)
-  commands.append(packer.make_can_msg("SCC14", bus, scc14_values))
+  scc14 = packer.make_can_msg("SCC14", bus, scc14_values)
+  if unit_scc14:  # these bits have no signal in the DBC
+    dat = bytearray((int.from_bytes(scc14[1], 'little') | UNIT_SCC14_SET_BITS).to_bytes(8, 'little'))
+    dat[0] = hyundai_checksum(dat[1:8])
+    scc14 = (scc14[0], bytes(dat), scc14[2])
+  commands.append(scc14)
 
   # Only send FCA11 on cars where it exists on the bus
   # On Camera SCC cars, FCA11 is not disabled, so we forward stock FCA11 back to the car forward hooks
