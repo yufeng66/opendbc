@@ -14,7 +14,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import PLANNER_KEYS, TUNED_
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
 SWITCHES = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "curve_speed", "glide")
-DEFAULTS = {**dict.fromkeys(SWITCHES, True), "steady_stop": False}  # (steady_stop is off until the tune switches it on)
+DEFAULTS = dict.fromkeys(SWITCHES, True)
 # keys that earlier builds read, with a value that they accepted
 REMOVED_KEYS = {"glide_a": 0.4, "curve_drop_frac": 0.1, "curve_drop_lat": 2.0, "curve_lat_only": True, "curve_speed_lat": 2.0, "curve_speed_cap": 1.5,
                 "curve_speed_jerk": 0.5, "curve_speed_share": 0.9, "curve_speed_tol": 0.0, "curve_speed_steer": False}
@@ -52,10 +52,11 @@ class TestPlannerSwitches(unittest.TestCase):
       for bad in ('0', '1', '"false"', 'null', '[]', '2.5', '9' * 400):
         self.assertEqual(read('{"%s": %s}' % (key, bad)), (DEFAULTS, [key]), (key, bad[:10]))
 
-  def test_steady_stop_is_off_until_the_tune_switches_it_on(self):
-    for text, on, lines in ((None, False, []), ('{"steady_stop": true}', True, []), ('{"steady_stop": false}', False, []),
-                            ('{"steady_stop": 1}', False, ["steady_stop"]), ('{"steady_stop": "true"}', False, ["steady_stop"]),
-                            ('{"steady_stop": null}', False, ["steady_stop"]), ('{"glide": false}', False, []), ("not json", False, ["<json>"])):
+  def test_steady_stop_is_on_until_the_tune_switches_it_off(self):
+    for text, on, lines in ((None, True, []), ("{}", True, []), ('{"steady_stop": true}', True, []), ('{"steady_stop": false}', False, []),
+                            ('{"steady_stop": 0}', True, ["steady_stop"]), ('{"steady_stop": 1}', True, ["steady_stop"]),
+                            ('{"steady_stop": "off"}', True, ["steady_stop"]), ('{"steady_stop": "false"}', True, ["steady_stop"]),
+                            ('{"steady_stop": null}', True, ["steady_stop"]), ('{"glide": false}', True, []), ("not json", True, ["<json>"])):
       out, err = read(text)
       self.assertEqual((out["steady_stop"], err), (on, lines), text)
 

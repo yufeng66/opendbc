@@ -360,7 +360,7 @@ class PlannerSwitches:
   urgent_release: bool = True  # the hold and the slow rise after urgent braking (the same file); "urgent": false switches it off too
   stop_target: bool = True     # the stop-point target (stock_acc_stop_target.py)
   early_brake: bool = True     # the gentle early braking (the same file)
-  steady_stop: bool = False    # the end of a stop at the target: one steady release, no creep (the same file); OFF by default, not road tested
+  steady_stop: bool = True     # the end of a stop at the target: one steady release (the same file); road tested 2026-12-29 (6 stops), kill switch: false
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
   curve_speed: bool = True     # the curve speed rule (stock_acc_curve_speed.py)
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
