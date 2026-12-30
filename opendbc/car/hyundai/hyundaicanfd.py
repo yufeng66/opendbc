@@ -379,7 +379,8 @@ def side_car_frame_values(left: float, right: float, bit_19: bool) -> tuple[dict
 
 def create_radar_aux_messages(packer, CAN, frame, distance_bars=None, side_cars=None, unit_398=False):
   # distance_bars: the bar (1-4) for the gap field of RADAR_0x398, the same bar as in SCC12 TauGapSet (bar + 5); None or outside 1-4 = bar 3
-  # unit_398: byte 6 of RADAR_0x398 as in the car's own frames (0x01: bit 48 set, in most drives; the others have bit 47 instead. This emulation: neither)
+  # unit_398: byte 6 of RADAR_0x398 as in the car's own frames (0x01: bit 48 set, in most drives; the others have bit 47 instead. This emulation: neither).
+  # Only with an object in the cruise frames (the caller's rule: stock_acc_unit_fields)
   ret = []
   gap_byte = RADAR_0x398_GAP_BASE | (distance_bars << 3) if distance_bars in (1, 2, 3, 4) else RADAR_0x398_GAP_DEFAULT
   # side_cars: SideCars (sunnypilot/car/hyundai/stock_acc/side_cars.py) for 0x399 / 0x39a, None = the empty frames

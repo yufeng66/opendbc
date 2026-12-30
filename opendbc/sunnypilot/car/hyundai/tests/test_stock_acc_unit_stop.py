@@ -1,36 +1,44 @@
 """
-Tests of item 12, stops as the car's own cruise unit makes them (StockAccParams.unit_stop, unit_389, unit_421_398; all off by default): the keys of the
-live tune, the unit's rule for StopReq, never earlier and never weaker than the copied law before the hold, a target lost in the last metres, and
-the encoding of the frames 0x389, 0x421 and 0x398 against frames that the car's own unit sent (logs of 2026-09-30 and 12-09).
+Tests of item 12, stops as the car's own cruise unit makes them (StockAccParams.unit_stop, unit_389, unit_421_398, hold_watch; all off by default): the keys of
+the live tune, the unit's rule for StopReq, never earlier and never weaker than the copied law before the hold, a target lost in the last metres, and
+the encoding of the frames 0x389, 0x421 and 0x398 against frames that the car's own unit sent (logs of 2026-09-30 and 12-09),
+only with a target, and the watch on the car's hold (speeds after StopReq as in the logs of 12-29 and 12-30).
 """
 import dataclasses
 import json
+import math
 import random
 import unittest
+from collections import defaultdict
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 
 from opendbc.can import CANPacker
+from opendbc.car import structs
 from opendbc.car.hyundai import hyundaican
 from opendbc.car.hyundai.hyundaican import hyundai_checksum
 from opendbc.car.hyundai.hyundaicanfd import create_radar_aux_messages
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanLeadData
 from opendbc.sunnypilot.car.hyundai.stock_acc import params as P
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import V_STOPREQ, StockAccel, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc import law as L
+from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import V_STOPREQ, HoldWatch, StockAccel, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, PlannerSwitches, apply_live_tune, \
                                                            planner_switches_from_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target
 from opendbc.sunnypilot.car.hyundai.tests import stock_acc_sim as sim
 from opendbc.sunnypilot.car.hyundai.tests import test_stock_acc_freeze as freeze
 from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
 
 MPH = 0.44704
-KEYS = ("unit_stop", "unit_389", "unit_421_398")
+KEYS = ("unit_stop", "unit_389", "unit_421_398", "hold_watch")
 ALL_ON = json.dumps(dict.fromkeys(KEYS, True))
 C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)
 UNIT = dataclasses.replace(C4, unit_stop=True)
+WATCH = dataclasses.replace(UNIT, hold_watch=True)
 
 
 def step(m, n=1, **kw):
@@ -126,6 +134,14 @@ class TestStopFlag(unittest.TestCase):
     law.reset()
     self.assertFalse(step(law.model, 1, v=0.8, target=False)["stopreq"])
 
+  def test_no_such_hold_above_the_stopreq_speed(self):
+    m = StockLikeLaw(UNIT).model
+    step(m, 60, v=0.8, rel=-0.8, d=5.0)
+    self.assertTrue(m.near_stop)
+    step(m, 1, v=0.9, rel=-0.9, d=5.0)  # (the request still brakes)
+    self.assertFalse(m.near_stop)
+    self.assertFalse(step(m, 1, v=0.9, target=False)["stopreq"])
+
   def test_never_earlier_and_never_weaker_than_the_copied_law_before_its_hold(self):
     """the copied law at the same following distance on the same inputs: until it holds, the request with unit_stop is at or below its request at every
     step; the flag never comes before the copy's rule is true"""
@@ -198,8 +214,6 @@ class TestFrames(unittest.TestCase):
       dat = cruise_frames(lead=CanLeadData(2, 5.0, rel, True), unit_scc14=True)[0x389]
       self.assertEqual((field(dat, 16, 9), field(dat, 27, 1)), (code, 0), rel)
       self.assertEqual(dat[0], hyundai_checksum(dat[1:8]))
-    dat = cruise_frames(lead=CanLeadData(0, 0.0, 0.0, False), status=0, unit_scc14=True)[0x389]
-    self.assertEqual((field(dat, 16, 9), field(dat, 27, 1), field(dat, 51, 3)), (510, 1, 0))  # no object, as the unit
     fields = {*range(16), *range(16, 25), 27, 51, 52, 53}  # checksum, counter, relative speed, ObjValid, ObjStatus
     self.assertEqual([b for b in range(64) if field(dat, b, 1) and b not in fields], [25, 26, 31, 34, 35, 50])
 
@@ -208,7 +222,6 @@ class TestFrames(unittest.TestCase):
       dat = cruise_frames(lead=CanLeadData(2, d, 0.0, True), unit_scc12=True)[0x421]
       self.assertEqual(field(dat, 16, 11), code, d)
       self.assertEqual(dat[0], hyundai_checksum(dat[1:8]))
-    self.assertEqual(field(cruise_frames(lead=CanLeadData(0, 0.0, 0.0, False), unit_scc12=True)[0x421], 16, 11), 2046)
 
   def test_each_switch_changes_its_frame_and_no_other(self):
     base = cruise_frames()
@@ -229,13 +242,172 @@ class TestFrames(unittest.TestCase):
     self.assertEqual((on[0x398].hex()), "8e000000805d0100")  # a frame of the unit with counter 0
     self.assertEqual(on[0x398][0], hyundai_checksum(on[0x398][1:8]))
 
+  def test_only_with_a_target_and_all_three_together(self):
+    # the frames of the whole car controller, target on for a while: without one every byte is as with the switches off
+    CC = structs.CarControl().as_reader()
+    cis = [make_car("3", tune) for tune in (None, ALL_ON)]
+    for ci in cis:
+      ci.CS.lfa_block_msg = defaultdict(int)
+    seen = {}  # the last frames: address -> (off, on)
+    diffs = {True: set(), False: set()}
+    for i in range(400):
+      target = Target(present=True, d_rel=12.34, v_rel=-1.2) if 101 <= i < 253 else NO_TARGET
+      sent = []
+      for ci in cis:
+        acc = ci.CC.stock_acc
+        with mock.patch.object(type(acc), "_update_input_fault"):
+          acc.inputs.radar_frame = dataclasses.replace(acc.inputs.radar_frame, age_s=0.0, frames_age_s=0.0)
+          acc.selector_target = target
+          sent.append({m[0]: bytes(m[1]) for m in ci.CC.update(CC, structs.CarControlSP(), ci.CS, 0)[1]})
+        self.assertFalse(acc.faulted, acc.fault_reason)
+      self.assertEqual(sent[0].keys(), sent[1].keys())
+      seen.update({a: (sent[0][a], sent[1][a]) for a in sent[0]})
+      if not {0x421, 0x389, 0x398} <= seen.keys():
+        continue
+      has = field(seen[0x389][0], 27, 1) == 0
+      for a in sent[0]:
+        if sent[0][a] != sent[1][a]:
+          diffs[has].add(a)
+        elif has:
+          self.assertNotIn(a, (0x421, 0x389, 0x398), i)
+    self.assertEqual(diffs, {True: {0x421, 0x389, 0x398}, False: set()})
+
   def test_a_faulted_mode_sends_todays_frames(self):
     ci = make_car("3", ALL_ON)
+    self.assertEqual(ci.CC.stock_acc_unit_fields(), (False, False))  # no target yet
+    ci.CC.stock_acc.unit_target = True
     self.assertEqual(ci.CC.stock_acc_unit_fields(), (True, True))
     ci.CC.stock_acc.latch_fault("test")
     self.assertEqual(ci.CC.stock_acc_unit_fields(), (False, False))
     self.assertEqual(make_car("3").CC.stock_acc_unit_fields(), (False, False))
     self.assertEqual(make_car("1", ALL_ON).CC.stock_acc_unit_fields(), (False, False))
+
+
+def speeds(text, T=6.0):
+  """speeds every 0.25 s after StopReq (the last one stays) -> one per law step"""
+  v = [float(x) for x in text.split()]
+  return [float(x) for x in np.interp(np.arange(0.0, T, 0.02), np.arange(len(v)) * 0.25, v)]
+
+
+# rear wheel speed after StopReq in the logs
+FAILED = {  # route 0000024f, no car ahead: (speeds, latest trigger in s)
+  "B": ("0.79 0.70 0.65 0.61 0.59 0.57 0.54 0.52 0.49 0.47 0.45 0.43 0.42 0.40 0.38", 1.0),
+  "C": ("0.76 0.65 0.57 0.54 0.54 0.52 0.52 0.52 0.53 0.56 0.58 0.61 0.64 0.66 0.71 0.75 0.78 0.81 0.85 0.89 0.92", 1.0),
+  "D": ("0.27 0.18 0.10 0.06 0.04 0.03 0.03 0.04 0.06 0.09 0.11 0.14 0.17", 2.7),
+  "E": ("0.28 0.18 0.10 0.07 0.04 0.03 0.07 0.12 0.20 0.25 0.32 0.37 0.44", 1.8)}
+HELD_SIGN = ("0.30 0.27 0.23 0.16 0.08 0.05 0.04 0.04 0.03 0.03 0.02", "0.26 0.18 0.12 0.09 0.06 0.04 0.03 0.03 0.02", "0.28 0.13 0.07 0.05 0.04 0.03")
+HELD_CAR = ("0.85 0.79 0.70 0.62 0.49 0.36 0.22 0.13 0.08 0.04 0.03 0.03 0.02", "0.84 0.76 0.65 0.55 0.43 0.32 0.20 0.11 0.06 0.05 0.04 0.03")
+HELD_UNIT = ("0.37 0.28 0.22 0.19 0.20 0.22 0.24 0.26 0.29 0.30 0.28 0.25 0.21 0.16 0.11 0.06 0.04 0.03",  # the car's own cruise, light holds
+             "0.36 0.44 0.45 0.43 0.40 0.38 0.34 0.29 0.19 0.12 0.08 0.05 0.03", "0.47 0.43 0.37 0.33 0.29 0.26 0.22 0.20 0.16 0.13 0.10 0.07 0.04 0.03")
+
+
+class TestHoldWatch(unittest.TestCase):
+  def setUp(self):
+    patch = mock.patch.object(L.carlog, "info")
+    self.log = patch.start()
+    self.addCleanup(patch.stop)
+
+  def first(self, v, gap=math.inf):
+    w = HoldWatch()
+    gap = gap if callable(gap) else lambda i, g=gap: g
+    return next((round((i + 1) * 0.02, 2) for i, x in enumerate(v) if w.update(True, x, gap(i))), None)
+
+  def test_the_logged_holds(self):
+    for name, (text, latest) in FAILED.items():
+      t = self.first(speeds(text))
+      self.assertIsNotNone(t, name)
+      self.assertLessEqual(t, latest, name)
+    self.assertEqual(self.log.call_count, 4)  # one line per trigger
+    self.log.reset_mock()
+    for text in HELD_SIGN + HELD_CAR:
+      for gap in (math.inf, 5.0, 2.8):
+        self.assertIsNone(self.first(speeds(text), gap), (text, gap))
+    for text in HELD_UNIT:
+      self.assertIsNone(self.first(speeds(text), 3.6), text)
+    for v in (0.02, 0.04, 0.05):  # at rest on a slope the wheels can read this much
+      self.assertIsNone(self.first([v] * 5000), v)
+    self.log.assert_not_called()
+
+  def test_behind_a_car(self):
+    slow = speeds(HELD_UNIT[0])
+    self.assertIsNotNone(self.first(slow, 2.9))                                   # the same light hold, but close: it acts
+    self.assertIsNotNone(self.first(speeds(FAILED["D"][0]), 3.6))                 # it stood and rolls off: as without a car
+    self.assertAlmostEqual(self.first([0.5] * 400, 5.0), 1.5 / 0.5, delta=0.05)   # a steady roll: after 1.5 m
+    self.assertAlmostEqual(self.first([0.5] * 400, lambda i: 3.5 - 0.01 * i), 1.02, delta=0.05)  # or when the gap falls below 3 m
+    self.assertIsNotNone(self.first(slow, lambda i: 3.6 if i < 45 else math.inf))  # the target is lost while the car rolls: the strict rules
+
+  def law_step(self, law, n=1, v=0.27, target=None, bound=math.inf, stop=False, gas=False, enabled=True):
+    ego = Ego(v_ego=v, v_wheels_rear=v, v_cluster_mph=v / MPH, gas_pressed=gas)
+    for _ in range(n):
+      out = law.update(0.0, target or NO_TARGET, ego, Cruise(enabled=enabled, gap=3, main_on=True, set_speed_mph=40.0), 2.0, net_stop=stop, net_bound=bound)
+    return out
+
+  def test_off_the_flag_stays(self):
+    law = StockLikeLaw(UNIT)
+    self.law_step(law, bound=-0.7, stop=True)
+    for v in speeds(FAILED["E"][0]):
+      out = self.law_step(law, v=v, bound=-2.0, stop=True)
+      self.assertEqual((out.stop_req, out.a_req_raw, out.a_req_value), (True, 0.0, 0.0))
+    self.log.assert_not_called()
+
+  def test_a_failed_planner_hold_brakes_until_the_standstill(self):
+    law = StockLikeLaw(WATCH)
+    self.assertTrue(self.law_step(law, bound=-0.7, stop=True).stop_req)
+    out = next(o for v in speeds(FAILED["C"][0]) if not (o := self.law_step(law, v=v, bound=-1.5, stop=True)).stop_req)
+    self.assertEqual(out.a_req_raw, -1.5)
+    prev = 0.0
+    for _ in range(50):
+      self.assertAlmostEqual(out.a_req_value, max(prev - 2.0 * 0.02, -1.5), places=6)  # from 0 at 2 m/s^3: no step
+      prev = out.a_req_value
+      out = self.law_step(law, v=0.5, bound=-1.5, stop=True)
+      self.assertFalse(out.stop_req)
+    # the planner left its stopping state and asks for little: the hold is not over, so the law still brakes to the standstill
+    self.assertEqual(self.law_step(law, 50, v=0.5, bound=-0.1).a_req_value, -0.5)
+    self.assertEqual(self.law_step(law, 1, v=0.5, bound=-0.1).a_req_raw, -0.5)
+    self.assertFalse(self.law_step(law, L.WATCH_STAND_N - 1, v=0.05, bound=-0.1).stop_req)
+    out = self.law_step(law, v=0.05, bound=-0.1)
+    self.assertEqual((out.stop_req, out.a_req_raw, out.a_req_value), (True, 0.0, 0.0))
+    self.assertEqual(self.log.call_count, 1)
+    self.assertFalse(self.law_step(law, 5, v=0.12, bound=-0.1).stop_req)  # it creeps off again
+    self.assertEqual(self.log.call_count, 2)
+
+  def test_a_failed_hold_behind_a_car(self):
+    law = StockLikeLaw(WATCH)
+    car = lambda d, v, vl=0.0: Target(present=True, d_rel=d, v_rel=vl - v)  # noqa: E731
+    self.assertTrue(self.law_step(law, 10, v=0.5, target=car(3.9, 0.5)).stop_req)
+    out = self.law_step(law, 60, v=0.5, target=car(2.9, 0.5))
+    self.assertFalse(out.stop_req)
+    self.assertLess(out.a_req_value, -0.3)
+    # the target is lost: no other request is there, the law brakes on and does not move off
+    self.assertEqual(self.law_step(law, 100, v=0.5).a_req_value, -0.5)
+    self.assertTrue(self.law_step(law, L.WATCH_STAND_N, v=0.0).stop_req)
+
+  def test_the_end_of_a_hold_is_not_delayed(self):
+    car = lambda v, vl: Target(present=True, d_rel=5.0, v_rel=vl - v)  # noqa: E731
+    for rolls in (False, True):  # at rest, and while the watch brakes
+      laws = [StockLikeLaw(p) for p in (UNIT, WATCH)]
+      for law in laws:
+        self.law_step(law, 5, v=0.05, target=car(0.05, 0.0), bound=-0.5, stop=True)
+        for _ in range(100 if rolls else 0):
+          self.law_step(law, v=0.3, target=car(0.3, 0.0), bound=-0.5, stop=True)
+      self.assertEqual([law.no_hold for law in laws], [False, rolls])
+      v = 0.3 if rolls else 0.0
+      n = [next(i for i in range(200) if self.law_step(law, v=v, target=car(v, 3.0), bound=1.0).a_req_raw > 0.0) for law in laws]
+      self.assertEqual(n[0], n[1])
+      self.assertFalse(laws[1].no_hold and laws[1].model.stopreq)
+    for kw in (dict(gas=True), dict(enabled=False)):
+      law = StockLikeLaw(WATCH)
+      self.law_step(law, bound=-0.7, stop=True)
+      self.law_step(law, 80, v=0.5, bound=-2.0, stop=True)
+      self.assertTrue(law.no_hold)
+      out = self.law_step(law, v=0.5, bound=-2.0, stop=True, **kw)
+      self.assertEqual((law.no_hold, out.stop_req, out.a_req_value), (False, False, 0.0))
+
+  def test_a_hold_that_works_is_the_law_without_the_watch(self):
+    for text in HELD_SIGN + HELD_CAR:
+      a, b = StockLikeLaw(UNIT), StockLikeLaw(WATCH)
+      for v in speeds(text):
+        self.assertEqual(self.law_step(a, v=v, bound=-1.0, stop=True), self.law_step(b, v=v, bound=-1.0, stop=True))
 
 
 if __name__ == "__main__":

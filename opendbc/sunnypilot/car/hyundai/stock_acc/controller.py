@@ -56,8 +56,9 @@ eased: the planner's request (also the urgent one) stays the lower bound it is. 
 hold, when the target is gone or moves, on gas and on disengage. A stop with a lighter brake is as without it. Live tune key: hard_ease_j (0 = off,
 the kill switch). Rules: tuning.py hard_ease.
 Stops as the car's own unit makes them (item 12, the tuned controller only, all off by default; a test version of 12-30): unit_stop (law.py: StopReq by
-the unit's gap and lead-speed rule, items 4 and 11 off, item 5 not at the end of the stop), unit_389 and unit_421_398 (the encoding of three frames).
-Live tune keys of the same names (true = on).
+the unit's gap and lead-speed rule, items 4 and 11 off, item 5 not at the end of the stop), unit_389 and unit_421_398 (the encoding of three frames, only
+while the cruise frames carry a target: without one every byte is as with the switches off), hold_watch (law.py HoldWatch: ends a StopReq that does not hold
+the car, and brakes to the standstill). Live tune keys of the same names (true = on).
 The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
 acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its
 state. Live tune keys: release_start, raw_to_value (false = off, the kill switches).
@@ -169,6 +170,7 @@ class StockLikeAcc:
     self.side_cars: SideCars = NO_SIDE_CARS  # the pick at the latest radar cycle, held between cycles
 
     self.lead_data: LeadData = self._lead_data(NO_TARGET)
+    self.unit_target = False  # item 12: the cruise frames of the latest law step carry a target (stock_acc_unit_fields)
     self.tuning = LongitudinalState()
 
     self.selector = selector
@@ -297,6 +299,7 @@ class StockLikeAcc:
       self.lead_data = self._lead_data(target)
 
     if run_law:
+      self.unit_target = self.lead_data.lead_visible
       self.law_target = self.target  # no target while the radar is stale
       raw_upper = raw_upper_bound(p, radar_stale=self.radar_stale, force_decel=bool(CC.driverMonitoringEscalation),
                                   planner_accel=float(CC.actuators.accel))
@@ -437,9 +440,11 @@ class StockLikeAccCarController:
 
   def stock_acc_unit_fields(self) -> tuple[bool, bool]:
     """item 12, (unit_389, unit_421_398): the fields of these frames are encoded as the car's own unit encodes them (hyundaican.py,
-    hyundaicanfd.py). False, False = today's bytes: the mode or the switches are off, or the mode is faulted."""
+    hyundaicanfd.py). False, False = today's bytes: the mode or the switches are off, the mode is faulted, or there is no target. The unit's content
+    without an object together with StopReq loses the car's hold (route 0000024f). This is the one place of the condition, for all three frames: it is set in
+    the step that sends 0x421 and 0x389 (50 Hz), so a 0x398 sent in between agrees with the last pair."""
     acc = self.stock_acc
-    if acc is None or acc.faulted:
+    if acc is None or acc.faulted or not acc.unit_target:
       return False, False
     return acc.params.unit_389, acc.params.unit_421_398
 

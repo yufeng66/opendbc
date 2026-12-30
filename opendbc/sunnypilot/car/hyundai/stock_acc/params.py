@@ -212,6 +212,9 @@ class StockAccParams:
   unit_stop: bool = False
   unit_389: bool = False
   unit_421_398: bool = False
+  # hold_watch: after StopReq the law checks that the car comes to rest and stays there (law.py HoldWatch). If it does not, StopReq ends and the law
+  # brakes again until the car stands; then StopReq is set again. Off: StopReq stays and the request stays 0, whatever the car does.
+  hold_watch: bool = False
 
   # the last step before the cruise frame (shaping.py; the tuned set only, decided 12-21). raw_to_value: the sent aReqRaw is never above the sent
   # aReqValue (the car speeds up toward aReqRaw). release_start: after an accelerator release aReqValue continues from the car's own acceleration
@@ -360,6 +363,7 @@ TUNABLE: dict[str, Callable[[Any], Any]] = {
   "unit_stop": _bool(),  # item 12
   "unit_389": _bool(),
   "unit_421_398": _bool(),
+  "hold_watch": _bool(),
   # the last step before the cruise frame (shaping.py)
   "raw_to_value": _bool(),
   "release_start": _bool(),
@@ -375,7 +379,7 @@ class PlannerSwitches:
   stop_target: bool = True     # the stop-point target (stock_acc_stop_target.py)
   early_brake: bool = True     # the gentle early braking (the same file)
   steady_stop: bool = True     # the end of a stop at the target: one steady release (the same file); road tested 2026-12-29 (6 stops), kill switch: false
-  # test version of 12-30, off by default. (The car side's unit_stop, unit_389 and unit_421_398 are StockAccParams fields: TUNABLE)
+  # test version of 12-30, off by default. (The car side's unit_stop, unit_389, unit_421_398 and hold_watch are StockAccParams fields: TUNABLE)
   unit_profile: bool = False   # a stop with no car ahead follows the stopping profile of the car's own cruise unit (the same file)
   unit_early: bool = False     # ... and the early braking may go down to 0.85 instead of 0.7 m/s^2; no effect without unit_profile
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)

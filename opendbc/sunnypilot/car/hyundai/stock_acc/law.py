@@ -53,6 +53,7 @@ from abc import ABC, abstractmethod
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 
+from opendbc.car.carlog import carlog
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law_fit import FIT
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, StockAccParams
@@ -107,6 +108,20 @@ STOP_D = 8.0                    # m: StopReq needs a target closer than this
 UNIT_STOP_D = 4.15              # m, on the law's scale: the center of the reported 0.1 m step 4.1 is 4.1, so 4.15 is its upper edge
 UNIT_STOP_LEAD_V = 0.25         # m/s
 UNIT_STOP_STAND_V = 0.1         # m/s: the car stands farther back (another request than the law's stopped it): the hold is set as without the rule
+# hold_watch (not in the reference): the limits of HoldWatch, from the logged holds (its docstring)
+WATCH_STAND_V = UNIT_STOP_STAND_V  # m/s: at or above this speed the car is not at rest (a held car reads at most 0.05 after its halt)
+WATCH_STAND_N = 15              # frames (0.3 s): after a failed hold the car must read below that speed this long before StopReq comes back
+WATCH_RISE = 0.05               # m/s: the speed is this far above its lowest value since StopReq: the car rolls off
+WATCH_RISE_NEAR = 0.2           # m/s: ... behind a car ahead, before the car has stood
+WATCH_SLOW_N = 15               # frames (0.3 s): over this time ...
+WATCH_SLOW_DV = 0.06            # m/s: ... the speed fell by less than this (0.2 m/s^2): the car does not slow
+WATCH_SLOW_V = 0.15             # m/s: ... counted above this speed only (just before the halt every hold slows less)
+WATCH_GRACE_N = 40              # frames (0.8 s): ... and not before this time after StopReq
+WATCH_LONG_N = 150              # frames (3 s): the car still rolls this long after StopReq
+WATCH_GAP = 3.0                 # m: the car ahead is closer than this (the radar's distance)
+WATCH_TRAVEL = 1.5              # m: the car rolled this far after StopReq
+WATCH_BRAKE = 0.5               # m/s^2: the least braking of the request after the watch ended StopReq
+WATCH_JL = 2.0                  # m/s^3: the least lower jerk limit of that request
 # --- input stage: turns the raw radar track of the target into the values the unit reports, which the law was
 #     fitted on (relmap.txt / rawinput.txt). The unit's relative speed is the track's REL_SPEED cut toward zero to 0.1 m/s (code =
 #     164 + trunc(10 x REL_SPEED); the opendbc scale 0.1025 / offset -16.8 then decodes it; the law's tables use that decoding);
@@ -264,6 +279,83 @@ def distance_law(d, rel, v, ref, al, axf, fit=None, hard=False):
   return _distance_law(d, rel, v, ref, al, axf, fit or _FIT, hard)[0]
 
 
+class HoldWatch:
+  """hold_watch: does the car come to rest after StopReq, and does it stay there? The car's brake controller has to hold the car then: the law sends
+  request 0. In route 0000024f it did not (4 stops with no car ahead: it rolled on at 0.5 m/s, or stood and crept off), and no later request got through.
+
+  When the hold fails, update() returns True until the car stands (below WATCH_STAND_V for WATCH_STAND_N). Meanwhile the law sends no StopReq and brakes: its
+  request as without the hold (the law's own behind a target, the planner's bound in its stopping state), at least WATCH_BRAKE. At the standstill StopReq
+  comes back and the watch starts again. The law's own rules for the end of a hold (gas, the car ahead or the planner moves off) act as without the watch.
+
+  The hold has failed, with no car ahead within STOP_D, when one of these is true at or above WATCH_STAND_V:
+    - the speed is more than 0.05 m/s above its lowest value since StopReq;
+    - from 0.8 s after StopReq on, above 0.15 m/s: it fell by less than 0.06 m/s in the last 0.3 s;
+    - the car still rolls 3 s after StopReq.
+  Behind a car (within STOP_D), until the hold has failed once, a light hold is normal (the car's own unit: it slows by 0 to 0.2 m/s^2 for a
+  second or more, once the speed rose from 0.19 to 0.30 m/s). There it has failed when
+    - the car stood (0.05 m/s or less) and the speed is more than 0.05 m/s above the lowest value;
+    - the speed is more than 0.2 m/s above the lowest value;
+    - the first or second rule above is true and the gap is below 3 m;
+    - the car rolled more than 1.5 m since StopReq.
+  The data (12-30). 51 flags of our frames that held: slowest slowing after 0.8 s 0.36 m/s^2, rise 0.00, below 0.1 m/s after 2.0 s at most, travel at most
+  1.01 m. The unit's 48 flags: rise at most 0.13 (0.01 after the halt), travel at most 1.11 m, smallest gap 3.1 m. The four that failed: 0.15 m/s^2 and less
+  at 0.8 s (two), a rise of 0.11 and 0.78 after the halt (two)."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self) -> None:
+    """a new hold"""
+    self.again = False    # this hold failed before: behind a car the rules without one act too
+    self._start()
+
+  def _start(self) -> None:
+    self.failed = False
+    self.stand = 0        # frames in a row at rest, while the law brakes
+    self.n = 0            # frames since StopReq
+    self.travel = 0.0     # m since StopReq
+    self.low = math.inf   # the lowest speed since StopReq
+    self.hist = []        # the last WATCH_SLOW_N + 1 speeds
+
+  def update(self, hold: bool, v: float, gap: float) -> bool:
+    """Once per law step. hold: the law holds the car since the last step and nothing ends it (no gas, engaged). v: the speed. gap: the distance to the car
+    ahead, inf = none. Returns True while the law must brake instead of StopReq."""
+    if not hold:
+      if self.n:
+        self.reset()
+      return False
+    if self.failed:
+      self.stand = self.stand + 1 if v < WATCH_STAND_V else 0
+      if self.stand < WATCH_STAND_N:
+        return True
+      self._start()
+    self.n += 1
+    self.travel += v * DT
+    self.hist.append(v)
+    if len(self.hist) > WATCH_SLOW_N + 1:
+      self.hist.pop(0)
+    rise = v - self.low if self.n > 1 else 0.0
+    stood = self.low <= 0.05
+    self.low = min(self.low, v)
+    if v < WATCH_STAND_V:
+      return False
+    slow = self.n >= WATCH_GRACE_N and v > WATCH_SLOW_V and self.hist[0] - v < WATCH_SLOW_DV
+    if gap >= STOP_D or self.again:
+      why = "rises" if rise > WATCH_RISE else "does not slow" if slow else "still rolls" if self.n >= WATCH_LONG_N else None
+    elif rise > (WATCH_RISE if stood else WATCH_RISE_NEAR):
+      why = "rises"
+    elif gap < WATCH_GAP and (rise > WATCH_RISE or slow):
+      why = "gap"
+    else:
+      why = "travel" if self.travel > WATCH_TRAVEL else None
+    if why is None:
+      return False
+    self.failed = self.again = True
+    carlog.info({"event": "stock-like cruise hold watch", "why": why, "v": round(v, 2), "s_after_stopreq": round(self.n * DT, 2),
+                 "travel": round(self.travel, 2), "gap": round(gap, 1) if gap < math.inf else None})
+    return True
+
+
 class StockAccel:
   """Call update() once per 50 Hz frame. Returns a dict with every field of 0x420 plus stopreq, status and ref."""
 
@@ -352,7 +444,7 @@ class StockAccel:
     return round(ju, 1), round(jl, 1)
 
   def update(self, engaged, v, vclu_mph, ax, vset_mph, gap_level, target, d, rel, gas=False, raw_max=math.inf, ax_valid=True, net_stop=False,
-             net_max=math.inf, urgency=0.0):
+             net_max=math.inf, urgency=0.0, no_hold=False):
     """engaged: cruise active (ACCMode 1 or 2); v: mean rear wheel speed m/s; vclu_mph: CLU11 Vanz; ax: ESP12 LONG_ACCEL m/s^2;
     vset_mph: set speed; gap_level 1-4; target: a target is present; d (m), rel (m/s, lead minus ego): the target - the
     raw radar track's LONG_DIST and REL_SPEED of the latest radar cycle (call at 50 Hz, hold the cycle's values between cycles);
@@ -370,7 +462,9 @@ class StockAccel:
     With no target, below the StopReq speed and a request below 0 it sets the stop hold; that hold ends on gas, or when net_stop is False
     and the request is above RESTART_A. A hold set by a target ends by the target rule as before.
     urgency (not in the reference; 0 = the reference): item 8, urgent braking (StockAccParams.urgent, Stock+Model): 0 to 1, from the planner. While it
-    is above 0 and the request falls below 0, the lower jerk limit is the table's raised toward urgent_jl by it. Not used without tn.urgent."""
+    is above 0 and the request falls below 0, the lower jerk limit is the table's raised toward urgent_jl by it. Not used without tn.urgent.
+    no_hold (not in the reference; False = the reference): the car's hold failed (HoldWatch). The stop hold stays as the law's state and ends by the
+    same rules, but no StopReq is sent and the request brakes: raw, at most -WATCH_BRAKE."""
     f = self.f
     d, rel = self._input_stage(target, d, rel)
     self.axf += (ax - self.axf) * (DT / AXF_TAU)
@@ -543,8 +637,8 @@ class StockAccel:
     self.engaged_prev = True
 
     # stop and go
-    if gas or (target and raw > RESTART_A):
-      self.near_stop = False  # (as the hold below ends)
+    if gas or (target and raw > RESTART_A) or v > V_STOPREQ:
+      self.near_stop = False  # (as the hold below ends; above the StopReq speed there is no hold to wait for)
     if self.stopreq:
       # a hold set by the planner's stopping state ends when the planner leaves it and the request is above RESTART_A (item 6; a target
       # alone does not end it); otherwise, hold_without_target (not in the reference): without a target only gas ends the hold
@@ -565,8 +659,10 @@ class StockAccel:
     elif net_stop and not target and v < V_STOPREQ and raw < 0:
       self.stopreq = True
       self.net_hold = True
+    hold = self.stopreq and not no_hold  # what is sent; self.stopreq is the law's state
+    brake = self.stopreq and no_hold
     if self.stopreq:
-      raw = 0.0
+      raw = 0.0 if hold else min(raw, -WATCH_BRAKE)
       raw_np = False
       self.ant_active = False
       self.hard_armed = False
@@ -575,6 +671,8 @@ class StockAccel:
     urg = urgency > 0.0 and tn is not None and tn.urgent  # item 8
     if urg:
       jl = _urgent_jl(jl, raw, self.areq, urgency, tn.urgent_jl)
+    if brake:
+      jl = max(jl, WATCH_JL)
     lift_was = self.lift
     self.lift = False
     self.lift_need = math.inf
@@ -668,7 +766,7 @@ class StockAccel:
         if lo < min(b, 0.0):
           lo, lo_np = min(b, 0.0), b_np
       self.areq, self.areq_np = lo, lo_np
-    if self.stopreq:
+    if hold:
       self.areq = 0.0
       self.areq_np = False
     if self.areq < 0.0:
@@ -684,7 +782,7 @@ class StockAccel:
     if self.brk_fall:
       jl = max(jl, TN.BRK_WIRE_JL)  # the car's own lowest JerkLowerLimit is sent; the request's own fall (the internal jl above) is slower
     out.update(aReqRaw=_round2(raw, raw_np), aReqValue=_round2(self.areq, self.areq_np), JerkUpperLimit=ju, JerkLowerLimit=jl,
-               ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(self.stopreq))
+               ComfortBandUpper=0.0, ComfortBandLower=round(cbl / 0.02) * 0.02, stopreq=int(hold))
     return out
 
 
@@ -779,6 +877,8 @@ class StockLikeLaw(AccLaw):
     # _follow() makes the sent request catch up with the twin's.
     self.twin = self.twin_shadow = None
     self.params = params
+    self.watch = HoldWatch() if params.hold_watch else None  # one watch for all models: they brake and hold again in the same step
+    self.no_hold = False
     if params.decel_soft and any(x > 0.0 for x in params.brk_k + params.brk_jl):
       twin_params = replace(params, decel_soft=False)
       self.twin = build(twin_params)
@@ -803,6 +903,7 @@ class StockLikeLaw(AccLaw):
       self.y_prev = None
       self.need_hold = 0
       self.last = None
+      self._watch_reset()
       return MAIN_OFF_OUTPUT
     gap = cruise.gap
     default_gap = False
@@ -814,6 +915,17 @@ class StockLikeLaw(AccLaw):
       gap = self.DEFAULT_GAP
       default_gap = True
     vset_mph = cruise.set_speed_mph if cruise.set_speed_valid else ego.v_cluster_mph
+    if self.watch is not None:
+      models = [x for x in (m, sh, tw, self.twin_shadow) if x is not None]
+      was = self.no_hold
+      sent = was or (self.last is not None and bool(self.last['stopreq']))  # StopReq in the last frame, or the watch brakes instead of it
+      self.no_hold = self.watch.update(sent and cruise.enabled and not ego.gas_pressed and any(x.stopreq for x in models), ego.v_wheels_rear,
+                                       target.d_rel if target.present else math.inf)
+      if self.no_hold and not was:
+        for x in models:  # StopReq was sent with request 0: every ramp starts from there (a model without a hold of its own can be elsewhere)
+          x.areq = 0.0
+          x.areq_np = False
+          x.rel_peak = 0.0
     o = self._pair(m, sh, target, ego, cruise, vset_mph, gap, raw_upper, net_stop, net_bound, urgency)
     if tw is not None:
       ou = self._pair(tw, self.twin_shadow, target, ego, cruise, vset_mph, gap, raw_upper, net_stop, net_bound, urgency)
@@ -833,7 +945,7 @@ class StockLikeLaw(AccLaw):
     o = m.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                  vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
                  gas=ego.gas_pressed, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, net_stop=net_stop,
-                 net_max=net_bound, urgency=urgency)
+                 net_max=net_bound, urgency=urgency, no_hold=self.no_hold)
     if sh is not None:
       if was_net_hold and not m.stopreq:
         # The network hold ended in this step (the planner left stopping and the request is above RESTART_A, or gas). The second model's
@@ -846,7 +958,7 @@ class StockLikeLaw(AccLaw):
       sh.hard_armed = sh.hard_armed or m.hard_armed
       s = sh.update(engaged=cruise.enabled, v=ego.v_wheels_rear, vclu_mph=ego.v_cluster_mph, ax=ego.a_long_esp,
                     vset_mph=vset_mph, gap_level=gap, target=target.present, d=target.d_rel, rel=target.v_rel,
-                    gas=ego.gas_pressed, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, urgency=urgency)
+                    gas=ego.gas_pressed, raw_max=raw_upper, ax_valid=ego.a_long_esp_valid, urgency=urgency, no_hold=self.no_hold)
       o = self._lower_of(o, s)
     return o
 
@@ -925,7 +1037,13 @@ class StockLikeLaw(AccLaw):
                JerkLowerLimit=max(o['JerkLowerLimit'], s['JerkLowerLimit']))
     return out
 
+  def _watch_reset(self) -> None:
+    self.no_hold = False
+    if self.watch is not None:
+      self.watch.reset()
+
   def reset(self) -> None:
+    self._watch_reset()
     # the ramp only: the model's filters and the gap-change memory stay (the reference zeroes the ramp itself on gas and when
     # not engaged; this covers the frames where openpilot is engaged but its longitudinal control is not active)
     self.y_prev = None
