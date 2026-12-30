@@ -1,5 +1,5 @@
 """
-The keys of the live tune HyundaiStockAccTune that openpilot's planner reads at its start (planner_switches_from_tune): eight switches, no
+The keys of the live tune HyundaiStockAccTune that openpilot's planner reads at its start (planner_switches_from_tune): ten switches, no
 numbers. The car side must accept the planner's keys without an error line (and without a change of its own parameters); a wrong type is an error
 line, and a key that is not a switch (also the number keys of earlier builds) is an unknown key: one error line, and the rest of the tune applies.
 """
@@ -13,8 +13,10 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import PLANNER_KEYS, TUNED_
                                                            urgent_from_tune
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
-SWITCHES = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "curve_speed", "glide")
-DEFAULTS = dict.fromkeys(SWITCHES, True)
+ON = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "curve_speed", "glide")
+OFF = ("unit_profile", "unit_early")  # off by default
+SWITCHES = ON + OFF
+DEFAULTS = {**dict.fromkeys(ON, True), **dict.fromkeys(OFF, False)}
 # keys that earlier builds read, with a value that they accepted
 REMOVED_KEYS = {"glide_a": 0.4, "curve_drop_frac": 0.1, "curve_drop_lat": 2.0, "curve_lat_only": True, "curve_speed_lat": 2.0, "curve_speed_cap": 1.5,
                 "curve_speed_jerk": 0.5, "curve_speed_share": 0.9, "curve_speed_tol": 0.0, "curve_speed_steer": False}
@@ -77,6 +79,14 @@ class TestPlannerSwitches(unittest.TestCase):
           out = apply_live_tune(C4, json.dumps({key: value}))
         err.assert_not_called()
         self.assertEqual(out, C4)  # nothing of its own changes
+
+  def test_the_five_unit_keys_together(self):
+    # one tune string for both sides: each reader takes its own keys, and neither writes an error line for the other's
+    text = json.dumps(dict.fromkeys(("unit_stop", "unit_389", "unit_421_398", "unit_profile", "unit_early"), True))
+    self.assertEqual(read(text), ({**DEFAULTS, "unit_profile": True, "unit_early": True}, []))
+    with mock.patch.object(P.carlog, 'error') as err:
+      self.assertEqual(apply_live_tune(C4, text), dataclasses.replace(C4, unit_stop=True, unit_389=True, unit_421_398=True))
+    err.assert_not_called()
 
   def test_a_wrong_type_is_one_error_line_and_changes_nothing(self):
     with mock.patch.object(P.carlog, 'error') as err:

@@ -375,6 +375,9 @@ class PlannerSwitches:
   stop_target: bool = True     # the stop-point target (stock_acc_stop_target.py)
   early_brake: bool = True     # the gentle early braking (the same file)
   steady_stop: bool = True     # the end of a stop at the target: one steady release (the same file); road tested 2026-12-29 (6 stops), kill switch: false
+  # test version of 12-30, off by default. (The car side's unit_stop, unit_389 and unit_421_398 are StockAccParams fields: TUNABLE)
+  unit_profile: bool = False   # a stop with no car ahead follows the stopping profile of the car's own cruise unit (the same file)
+  unit_early: bool = False     # ... and the early braking may go down to 0.85 instead of 0.7 m/s^2; no effect without unit_profile
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
   curve_speed: bool = True     # the curve speed rule (stock_acc_curve_speed.py)
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
