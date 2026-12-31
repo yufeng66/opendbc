@@ -18,7 +18,7 @@ from opendbc.car import structs
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAcc
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, RadarFrame
 from opendbc.sunnypilot.car.hyundai.stock_acc import law as L
-from opendbc.sunnypilot.car.hyundai.stock_acc.law import GO_CONFIRM_N, GO_TIMEOUT_N, RESTART_A, V_STOPREQ, StockLikeLaw
+from opendbc.sunnypilot.car.hyundai.stock_acc.law import GO_CONFIRM_N, GO_JUMP_D, GO_LOST_N, GO_TIMEOUT_N, RESTART_A, V_STOPREQ, StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNABLE, TUNED_PARAMS, apply_live_tune
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import raw_upper_bound
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, TargetSource
@@ -395,8 +395,8 @@ GO = dataclasses.replace(C4, copy_go=True)
 STOPPING = dict(lcs=LongCtrlState.stopping, accel=-2.0, v=0.0)  # the planner stops the car; its request has fallen
 
 
-def car_ahead(d, v=0.0):
-  return Target(True, TargetSource.RADAR, 1, d, v)
+def car_ahead(d, v=0.0, track_id=1):
+  return Target(True, TargetSource.RADAR, track_id, d, v)
 
 
 class TestCopyGo(unittest.TestCase):
@@ -461,7 +461,7 @@ class TestCopyGo(unittest.TestCase):
   def test_it_needs_the_request_for_five_steps(self):
     r = self.held()
     go = r.acc.law.go
-    kw = dict(engaged=True, hold=True, net_stop=True, allowed=True, gas=False, gap=6.0, v_lead=1.0, v=0.0)
+    kw = dict(engaged=True, hold=True, net_stop=True, allowed=True, gas=False, gap=6.0, track_id=1, v_lead=1.0, v=0.0)
     for _ in range(20):
       self.assertFalse(any(go.update(req=0.5, **kw) for _ in range(GO_CONFIRM_N - 1)))
       self.assertFalse(go.update(req=RESTART_A, **kw))
@@ -475,6 +475,47 @@ class TestCopyGo(unittest.TestCase):
       self.assertEqual(self.goes(r, 100, target=car_ahead(d + 0.4, 0.2)), 0)
       self.assertGreater(self.goes(r, 100, target=car_ahead(d + 0.6)), 0)  # it moved 0.6 m and stands again
     self.assertGreater(self.goes(self.held(d=6.0), 100, target=car_ahead(6.0, 0.35)), 0)
+
+  def test_the_growth_of_the_gap_counts_for_one_target_only(self):
+    for name, before, target in (("jump", 0, car_ahead(12.0)), ("jump on another track", 0, car_ahead(12.0, track_id=2)),
+                                 ("another track", 0, car_ahead(6.6, track_id=2)),
+                                 ("after a step without a target", 1, car_ahead(6.6))):
+      with self.subTest(name):
+        r = self.held(d=6.0)
+        if name == "another track":  # each change is less than a jump
+          self.assertEqual(self.goes(r, 10, target=car_ahead(6.3)), 0)
+        r.run(before, target=NO_TARGET, **STOPPING)
+        self.assertEqual(self.goes(r, 500, target=target), 0)
+        self.assertGreater(r.acc.law.shadow.req, RESTART_A)
+        self.assertEqual(self.goes(r, 50, target=dataclasses.replace(target, d_rel=target.d_rel + GO_JUMP_D - 0.1)), 0)
+        self.assertEqual(self.goes(r, 100, target=dataclasses.replace(target, d_rel=target.d_rel + GO_JUMP_D)), GO_TIMEOUT_N)  # this one moves off
+
+  def test_the_car_of_the_hold_is_gone(self):
+    for n, goes in ((GO_LOST_N, GO_TIMEOUT_N), (GO_LOST_N + 1, 0)):
+      r = self.held()
+      self.assertEqual(self.goes(r, n, target=NO_TARGET), 0)
+      self.assertEqual(self.goes(r, 300, target=car_ahead(14.0, 1.0)), goes)
+    self.assertEqual(self.goes(r, 300, target=car_ahead(5.0, 1.0)), 0)
+    r.step(target=car_ahead(4.0), accel=0.0, v=0.0)  # the planner out of its stopping state clears it, the accelerator too
+    r.run(30, target=car_ahead(4.0), **STOPPING)
+    self.assertEqual(self.goes(r), GO_TIMEOUT_N)
+    r = self.held()
+    r.run(GO_LOST_N + 1, target=NO_TARGET, **STOPPING)
+    r.step(target=car_ahead(4.0), gas=True, **STOPPING)
+    r.run(30, target=car_ahead(4.0), **STOPPING)
+    self.assertEqual(self.goes(r), GO_TIMEOUT_N)
+
+  def test_another_target_during_a_go(self):
+    for target, ended in ((car_ahead(12.0), "another target"), (car_ahead(9.0, track_id=2), "another target"), (car_ahead(9.4, 0.25), "planner did not follow"),
+                          (car_ahead(12.0, 1.0, track_id=2), "planner did not follow")):
+      r = self.held()
+      while not r.acc.law.go.on:
+        r.step(target=car_ahead(9.0, 1.0), **STOPPING)
+      r.run(10, target=car_ahead(9.0, 1.0), **STOPPING)
+      r.run(200, target=target, **STOPPING)
+      self.assertTrue(r.out.stop_req)
+      self.assertEqual(self.log()[-1]["ended"], ended)
+    self.assertEqual(len(self.log()), 4)
 
   def test_the_planner_never_follows_one_attempt_then_the_hold(self):
     for tune in (GO, dataclasses.replace(GO, unit_stop=True, hold_watch=True)):
@@ -543,7 +584,7 @@ class TestCopyGo(unittest.TestCase):
         while not r.acc.law.go.on:
           r.step(target=car_ahead(9.0, 1.0), **STOPPING)
         r.run(20, target=car_ahead(9.0, 1.0), **STOPPING)
-        kw = {"target": NO_TARGET, "far": car_ahead(25.0, 1.0), "request": car_ahead(3.0)}
+        kw = {"target": NO_TARGET, "far": car_ahead(25.0, 1.0), "request": car_ahead(3.0, 0.2)}
         kw = dict(target=kw[name]) if name in kw else {"disengage": dict(long_active=False), "gas": dict(gas=True)}.get(name) or self.block(r, name)
         n = len(self.log())
         out = r.run(12, **{**STOPPING, "v": 0.2, "target": car_ahead(9.0, 1.0), **kw})
