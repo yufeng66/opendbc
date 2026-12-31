@@ -476,9 +476,9 @@ class TestHyundaiCanCanfdBlendedLong(hyundai_common.HyundaiLongitudinalBase, Tes
   SAFETY_PARAM = HyundaiSafetyFlags.CAN_CANFD_BLENDED | HyundaiSafetyFlags.LONG
   SAFETY_PARAM_SP = HyundaiSafetyFlagsSP.HAS_LDA_BUTTON
 
-  TX_MSGS = [[0x50, 0], [0x4F1, 1], [0x2A4, 0], [0x51, 0], [0x730, 1], [0x340, 1], [0x485, 1], [0x420, 1], [0x421, 1],
+  TX_MSGS = [[0x50, 0], [0x4F1, 1], [0x2A4, 0], [0x51, 0], [0x51, 2], [0x730, 1], [0x340, 1], [0x485, 1], [0x420, 1], [0x421, 1],
              [0x389, 1], [0x38D, 1], [0x363, 1], [0x398, 1], [0x399, 1], [0x39A, 1], [0x39B, 1], [0x39C, 1], [0x43A, 1]]
-  TX_CONFIG = [(0x50, 0, 16, True), (0x4F1, 1, 4, False), (0x2A4, 0, 24, True), (0x51, 0, 32, False), (0x730, 1, 8, False),
+  TX_CONFIG = [(0x50, 0, 16, True), (0x4F1, 1, 4, False), (0x2A4, 0, 24, True), (0x51, 0, 32, False), (0x51, 2, 32, False), (0x730, 1, 8, False),
                (0x340, 1, 8, False), (0x485, 1, 8, False), (0x420, 1, 8, False), (0x421, 1, 8, False), (0x389, 1, 8, False),
                (0x38D, 1, 8, False), (0x363, 1, 8, False), (0x398, 1, 8, False), (0x399, 1, 8, False), (0x39A, 1, 8, False),
                (0x39B, 1, 8, False), (0x39C, 1, 8, False), (0x43A, 1, 8, False)]
@@ -595,7 +595,7 @@ class TestHyundaiCanCanfdBlendedLong(hyundai_common.HyundaiLongitudinalBase, Tes
     # the HUD, radar replacement and ADRV messages pass with any content, also without controls
     self.safety.set_controls_allowed(False)
     for addr, bus, length in ((0x485, 1, 8), (0x389, 1, 8), (0x363, 1, 8), (0x398, 1, 8), (0x399, 1, 8), (0x39A, 1, 8),
-                              (0x39B, 1, 8), (0x39C, 1, 8), (0x43A, 1, 8), (0x51, 0, 32)):
+                              (0x39B, 1, 8), (0x39C, 1, 8), (0x43A, 1, 8), (0x51, 0, 32), (0x51, 2, 32)):
       for dat in (bytes(length), b"\xff" * length):
         self.assertTrue(self._tx(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr))
 
@@ -615,19 +615,59 @@ class TestHyundaiCanCanfdBlendedLong(hyundai_common.HyundaiLongitudinalBase, Tes
         dat[4], dat[5] = 0x80, 0x45 | bar << 3
         self.assertTrue(self._tx(libsafety_py.make_CANPacket(0x398, 1, bytes(dat))), (controls, bar))
 
-  def test_fca11_not_checked(self):
-    # pins present behavior: FCA11 0x38D on bus 1 is not content-checked in blended mode (`&& !blended`).
-    # It passes without controls, with the classic AEB fields (byte 1, bits 20 and 31) and with the Palisade DBC's
-    # aeb_cmd_act, fca_cmd_act and cr_vsm_deccmd set
-    self.safety.set_controls_allowed(False)
-    classic = bytearray(8)
-    classic[1] = 0xFF
-    classic[2] |= 1 << 4  # bit 20, FCA_CmdAct
-    classic[3] |= 1 << 7  # bit 31, CF_VSM_DecCmdAct
-    palisade = self._msg("FCA11", 1, {"aeb_cmd_act": 1, "fca_cmd_act": 1, "cr_vsm_deccmd": 255})
-    for msg in (libsafety_py.make_CANPacket(0x38D, 1, bytes(classic)), palisade,
-                libsafety_py.make_CANPacket(0x38D, 1, b"\xff" * 8)):
-      self.assertTrue(self._tx(msg))
+  def test_fca11_only_idle(self):
+    # FCA11 0x38D can command emergency braking: only the idle frame of the car's own unit passes (bytes 2-7 are 00 00 c0 3f 7f 00, byte 1 is
+    # the counter in the high nibble), on bus 1 with 8 bytes. The decision does not depend on controls
+    def tx(dat, bus=1):
+      return self._tx(libsafety_py.make_CANPacket(0x38D, bus, bytes(dat)))
+
+    idle = bytes.fromhex("8d000000c03f7f00")
+    for controls in (False, True):
+      self.safety.set_controls_allowed(controls)
+      for byte_0 in (0x00, 0x8D, 0xFF):  # the checksum is not checked
+        for counter in range(16):
+          self.assertTrue(tx([byte_0, counter << 4, *idle[2:]]))
+      for bit in list(range(8, 12)) + list(range(16, 64)):  # each single bit outside the checksum and the counter
+        dat = bytearray(idle)
+        dat[bit // 8] ^= 1 << (bit % 8)
+        self.assertFalse(tx(dat), bit)
+      for byte in range(2, 8):  # each byte with every other value
+        for value in set(range(256)) - {idle[byte]}:
+          dat = bytearray(idle)
+          dat[byte] = value
+          self.assertFalse(tx(dat), (byte, value))
+      for hexdat in ("0000000000000000", "ffffffffffffffff",
+                     "8d000000c03f7f10",  # the car's own frame with the side object bit 60
+                     "00000900c03f7f42", "00000800c03f7f40",  # byte 2 and byte 7 as in the car's own braking events
+                     "8d000000c03f7e00"):  # get_fca11_values() in hyundaican.py
+        self.assertFalse(tx(bytes.fromhex(hexdat)), hexdat)
+      for bus in (0, 2, 3):
+        self.assertFalse(tx(idle, bus))
+      for length in (4, 16, 32):
+        self.assertFalse(tx((idle + bytes(32))[:length]))
+    self.assertFalse(self._tx(self._msg("FCA11", 1, {"aeb_cmd_act": 1, "fca_cmd_act": 1, "cr_vsm_deccmd": 255})))
+
+  def test_adrv_0x51_to_the_camera(self):
+    # openpilot sends 0x51 on bus 0 (radar) and bus 2 (front camera), 32 bytes only; stock longitudinal: test_no_longitudinal_msgs
+    for bus in range(4):
+      for length in (8, 24, 32, 48):
+        self.assertEqual(bus in (0, 2) and length == 32, self._tx(make_msg(bus, 0x51, length)), (bus, length))
+
+  def test_adrv_0x51_is_forwarded_and_no_relay_malfunction(self):
+    # the TX entry on bus 2 blocks no forwarding, and 0x51 on any bus is no relay malfunction, with and without openpilot longitudinal
+    for param in (HyundaiSafetyFlags.CAN_CANFD_BLENDED, self.SAFETY_PARAM):
+      with self.subTest(param=param):
+        self._set_param(param, self.SAFETY_PARAM_SP)
+        self.safety.set_timer(0)
+        for _ in range(3):  # past the relay transition time
+          self.safety.safety_tick()
+        for bus, dest in ((0, 2), (2, 0), (1, -1)):
+          self.assertEqual(dest, self.safety.safety_fwd_hook(bus, 0x51))
+          self._rx(make_msg(bus, 0x51, 32))
+          self.assertFalse(self.safety.get_relay_malfunction())
+        self._rx(make_msg(0, 0x50, 16))  # the relay check itself is live
+        self.assertTrue(self.safety.get_relay_malfunction())
+    self._set_param(self.SAFETY_PARAM, self.SAFETY_PARAM_SP)
 
   def test_lkas11_bus_1_not_checked(self):
     # pins present behavior: LKAS11 0x340 on bus 1 is not torque-checked in blended mode (`&& !blended`).

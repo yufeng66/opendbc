@@ -135,6 +135,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_hyundai_radar_radius_smoothing(CP, CP_SP, params_dict)
   _initialize_hyundai_cluster_side_cars(CP, CP_SP, params_dict)
   _initialize_hyundai_engine_rpm(CP, CP_SP, params_dict)
+  _initialize_hyundai_camera_fault_test(CP, CP_SP, params_dict)
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
@@ -236,6 +237,25 @@ def _initialize_hyundai_engine_rpm(CP: structs.CarParams, CP_SP: structs.CarPara
     on = False
   if on and CP.carFingerprint == HYUNDAI_CAR.HYUNDAI_PALISADE_2023:
     CP_SP.flags |= HyundaiFlagsSP.ENGINE_RPM.value
+
+
+HYUNDAI_CAMERA_FAULT_TEST_PARAMS = {
+  "HyundaiSendFcaIdle": HyundaiFlagsSP.SEND_FCA_IDLE,
+  "HyundaiSendCameraMotion": HyundaiFlagsSP.SEND_CAMERA_MOTION,
+}
+
+
+def _initialize_hyundai_camera_fault_test(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # fork (pal23sp), test: the front camera goes into a fault state 0.5 s after openpilot mutes the driving unit. Two frames of that unit no longer
+  # reach the camera then: 0x38d on bus 1 and 0x51 on bus 2. Each param makes openpilot send one of them. Both off by default, independent of each
+  # other. Only on the CAN/CAN FD blended car under openpilot longitudinal: otherwise the unit is alive and sends them itself.
+  for param, flag in HYUNDAI_CAMERA_FAULT_TEST_PARAMS.items():
+    try:
+      on = int(params_dict.get(param, 0)) == 1  # a bool, or "1" / b"1"
+    except (TypeError, ValueError):
+      on = False
+    if on and CP.brand == 'hyundai' and CP.openpilotLongitudinalControl and CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+      CP_SP.flags |= flag.value
 
 
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

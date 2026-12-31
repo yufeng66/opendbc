@@ -271,6 +271,13 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // blended FCA11, another layout: only the idle frame passes, bytes 2-7 are 00 00 c0 3f 7f 00 and byte 1 is the counter in the high nibble
+  if ((msg->addr == 0x38DU) && blended) {
+    if (((msg->data[1] & 0xFU) != 0U) || (GET_BYTES_64_LE(msg, 2, 6) != 0x007F3FC00000ULL)) {
+      tx = false;
+    }
+  }
+
   // the blended SCC12 carries the main cruise state, SCC11 on all others
   if ((msg->addr == 0x421U) && blended) {
     safety.hyundai_acc_main_on_tx = GET_BIT(msg, 27U);
@@ -378,6 +385,7 @@ static safety_config hyundai_init(uint16_t param) {
     {0x4F1, 1, 4, .check_relay = false},
     {0x2A4, 0, 24, .check_relay = true},
     {0x51, 0, 32, .check_relay = false},
+    {0x51, 2, 32, .check_relay = false},  // the same frame for the front camera
     {0x730, 1, 8, .check_relay = false},
     {0x340, 1, 8, .check_relay = false},
     {0x485, 1, 8, .check_relay = false},

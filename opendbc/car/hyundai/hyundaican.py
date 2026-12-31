@@ -252,6 +252,18 @@ def create_acc_commands_can_canfd_blended(packer, enabled, accel, upper_jerk, id
   return commands
 
 
+# FCA11 0x38d of the blended cars, the front collision frame of the car's own driving unit, with nothing detected and nothing requested: bytes 2-7 of
+# its idle frame, the same on the 2023 Palisade and the 2023 Telluride. This frame can command emergency braking: openpilot only ever sends this content,
+# and the panda blocks any other (safety/modes/hyundai.h). Raw bytes, not the DBC signals: get_fca11_values() above packs byte 6 as 0x7e
+BLENDED_FCA11_IDLE = bytes.fromhex("0000c03f7f00")
+
+
+def create_fca11_idle_can_canfd_blended(CAN, idx):
+  # byte 0 checksum over bytes 1-7, byte 1 counter 0-14 in the high nibble
+  dat = bytes([(idx % 0xF) << 4]) + BLENDED_FCA11_IDLE
+  return 0x38D, bytes([hyundai_checksum(dat)]) + dat, CAN.ECAN
+
+
 def create_acc_commands(packer, enabled, accel, upper_jerk, idx, lead_data: LeadData,
                         hud_control, set_speed, stopping, long_override, use_fca, CP,
                         main_cruise_enabled, tuning, ESCC: EnhancedSmartCruiseControl | None = None):

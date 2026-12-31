@@ -245,9 +245,15 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
         # blended cars: ego data for the front radar; engaged as in the SCC12 openpilot sends (ACCMode).
         # With an ESCC board the ADRV is not muted and sends its own frame: keep the empty frame (no CarState)
         adrv_cs = CS if can_canfd_blended and not self.ESCC.enabled else None
-        can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, can_canfd_blended, adrv_cs, CC.enabled,
-                                                           bool(self.CP_SP.flags & HyundaiFlagsSP.RADAR_RADIUS_SMOOTHING)))
+        adrv_msgs = hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, can_canfd_blended, adrv_cs, CC.enabled,
+                                                      bool(self.CP_SP.flags & HyundaiFlagsSP.RADAR_RADIUS_SMOOTHING))
+        can_sends.extend(adrv_msgs)
         if can_canfd_blended and not self.ESCC.enabled:
+          # test switches, off by default: two frames the front camera no longer gets while the ADRV is muted
+          if self.CP_SP.flags & HyundaiFlagsSP.SEND_CAMERA_MOTION:  # the same 0x51 frame to the camera, as the panda forwards the ADRV's own
+            can_sends.extend((addr, dat, self.CAN.CAM) for addr, dat, _ in adrv_msgs if addr == 0x51)
+          if self.CP_SP.flags & HyundaiFlagsSP.SEND_FCA_IDLE and self.frame % 2 == 0:
+            can_sends.append(hyundaican.create_fca11_idle_can_canfd_blended(self.CAN, self.frame // 2))
           can_sends.extend(hyundaicanfd.create_radar_aux_messages(self.packer, self.CAN, self.frame, distance_bar,
                                                                   StockLikeAccCarController.stock_acc_side_cars(self, CS), unit_398=unit_421_398))
       elif not self.ccnc_lfa_steering:
