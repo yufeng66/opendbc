@@ -255,7 +255,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
                                                       bool(self.CP_SP.flags & HyundaiFlagsSP.RADAR_RADIUS_SMOOTHING))
         can_sends.extend(adrv_msgs)
         if can_canfd_blended and not self.ESCC.enabled:
-          # test switches, off by default: two frames the front camera no longer gets while the ADRV is muted
+          # test switches: two frames the front camera no longer gets while the ADRV is muted
           if self.camera_fault_test and self.frame > CAMERA_FAULT_TEST_GRACE_FRAMES and CS.fca11_received:
             self.camera_fault_test = False
             carlog.error("camera fault test frames stopped: the driving unit sends 0x38d")

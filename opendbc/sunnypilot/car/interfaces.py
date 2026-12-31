@@ -247,7 +247,7 @@ HYUNDAI_CAMERA_FAULT_TEST_PARAMS = {
 
 def _initialize_hyundai_camera_fault_test(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   # fork (pal23sp), test: the front camera goes into a fault state 0.5 s after openpilot mutes the driving unit. Two frames of that unit no longer
-  # reach the camera then: 0x38d on bus 1 and 0x51 on bus 2. Each param makes openpilot send one of them. Both off by default, independent of each
+  # reach the camera then: 0x38d on bus 1 and 0x51 on bus 2. Each param makes openpilot send one of them. A missing param is off. Independent of each
   # other. Only on the CAN/CAN FD blended car under openpilot longitudinal: otherwise the unit is alive and sends them itself.
   for param, flag in HYUNDAI_CAMERA_FAULT_TEST_PARAMS.items():
     try:
