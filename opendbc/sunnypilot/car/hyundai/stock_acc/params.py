@@ -391,6 +391,9 @@ class PlannerSwitches:
   unit_early: bool = False     # ... and the early braking may go down to 0.85 instead of 0.7 m/s^2; no effect without unit_profile
   copy_go: bool = False        # the copy decides the go behind a car (the model gate's go latch, stock_acc_model_gate.py); the car controller reads it too
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
+  # plan_drop: test version of 12-31, off by default: the model's request counts when its plan drops by more than 5 mph (trigger 'plan drop', the same
+  # file). The gate's triggers 'curve' and 'curve drop' are then off; the curve speed rule keeps its own key curve_speed
+  plan_drop: bool = False
   curve_speed: bool = True     # the curve speed rule (stock_acc_curve_speed.py)
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
 
