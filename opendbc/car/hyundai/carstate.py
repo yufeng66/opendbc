@@ -13,7 +13,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.sunnypilot.car.hyundai.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.hyundai.escc import EsccCarStateBase
 from opendbc.sunnypilot.car.hyundai.mads import MadsCarState
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.sunnypilot.car.hyundai.values import CAMERA_FAULT_TEST_FLAGS, HyundaiFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -365,6 +365,8 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     pt_msgs = []
     if CP_SP.flags & HyundaiFlagsSP.ENGINE_RPM:
       pt_msgs.append(("EMS_366", math.nan))  # display only: nan = no alive check, so this message can't make canValid false
+    if CP_SP.flags & CAMERA_FAULT_TEST_FLAGS:
+      pt_msgs.append(("FCA11", math.nan))  # only to see whether the driving unit is alive (update_ext): no alive check either
 
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_msgs, CanBus(CP).ECAN if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 0),

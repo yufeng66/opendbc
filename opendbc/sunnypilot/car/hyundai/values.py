@@ -56,3 +56,6 @@ class HyundaiFlagsSP(IntFlag):
   ENGINE_RPM = 2 ** 24  # engine speed from EMS_366 in carState.deprecated.engineRpm, display only (param RoundGauges)
   SEND_FCA_IDLE = 2 ** 23  # test: the muted driving unit's idle front collision frame 0x38d on bus 1 (param HyundaiSendFcaIdle)
   SEND_CAMERA_MOTION = 2 ** 22  # test: the motion frame 0x51 also to the front camera on bus 2 (param HyundaiSendCameraMotion)
+
+
+CAMERA_FAULT_TEST_FLAGS = HyundaiFlagsSP.SEND_FCA_IDLE | HyundaiFlagsSP.SEND_CAMERA_MOTION

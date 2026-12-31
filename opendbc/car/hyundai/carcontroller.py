@@ -1,6 +1,7 @@
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaicanfd, hyundaican
@@ -15,7 +16,7 @@ from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalC
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import LeadDataCarController
 from opendbc.sunnypilot.car.hyundai.mads import MadsCarController
 from opendbc.sunnypilot.car.hyundai.stock_acc.controller import StockLikeAccCarController
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.sunnypilot.car.hyundai.values import CAMERA_FAULT_TEST_FLAGS, HyundaiFlagsSP
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -34,6 +35,10 @@ CANCEL_BUTTON_DELAY_FRAMES = 10
 # RES copies per CLU11 burst on CAN-FD blended cars. On a busy bus 1, 25 copies took ~20 ms to drain, i.e. a whole
 # cluster CLU11 period, so they always overlapped the cluster's next frame. 8 drain in ~6 ms, inside the gap.
 BLENDED_RES_COPIES = 8
+
+# The camera fault test frames stop for good when the driving unit itself sends 0x38d later than this after the first control frame: it is not muted then,
+# and its frame can carry a braking command. Its last frames before the mute arrive up to 0.03 s after our first one
+CAMERA_FAULT_TEST_GRACE_FRAMES = 50
 
 
 def process_hud_alert(enabled, fingerprint, hud_control):
@@ -81,6 +86,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     self.car_fingerprint = CP.carFingerprint
     self.last_button_frame = 0
     self.cancel_counter = 0
+    self.camera_fault_test = bool(CP_SP.flags & CAMERA_FAULT_TEST_FLAGS)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     EsccCarController.update_escc(self, CS)
@@ -250,9 +256,13 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
         can_sends.extend(adrv_msgs)
         if can_canfd_blended and not self.ESCC.enabled:
           # test switches, off by default: two frames the front camera no longer gets while the ADRV is muted
-          if self.CP_SP.flags & HyundaiFlagsSP.SEND_CAMERA_MOTION:  # the same 0x51 frame to the camera, as the panda forwards the ADRV's own
+          if self.camera_fault_test and self.frame > CAMERA_FAULT_TEST_GRACE_FRAMES and CS.fca11_received:
+            self.camera_fault_test = False
+            carlog.error("camera fault test frames stopped: the driving unit sends 0x38d")
+          # the same 0x51 frame to the camera, as the panda forwards the ADRV's own
+          if self.camera_fault_test and self.CP_SP.flags & HyundaiFlagsSP.SEND_CAMERA_MOTION:
             can_sends.extend((addr, dat, self.CAN.CAM) for addr, dat, _ in adrv_msgs if addr == 0x51)
-          if self.CP_SP.flags & HyundaiFlagsSP.SEND_FCA_IDLE and self.frame % 2 == 0:
+          if self.camera_fault_test and self.CP_SP.flags & HyundaiFlagsSP.SEND_FCA_IDLE and self.frame % 2 == 0:
             can_sends.append(hyundaican.create_fca11_idle_can_canfd_blended(self.CAN, self.frame // 2))
           can_sends.extend(hyundaicanfd.create_radar_aux_messages(self.packer, self.CAN, self.frame, distance_bar,
                                                                   StockLikeAccCarController.stock_acc_side_cars(self, CS), unit_398=unit_421_398))

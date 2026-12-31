@@ -11,7 +11,7 @@ from enum import StrEnum
 from opendbc.car import Bus, structs
 from opendbc.can.parser import CANParser
 from opendbc.car.hyundai.values import HyundaiFlags, CAR
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.sunnypilot.car.hyundai.values import CAMERA_FAULT_TEST_FLAGS, HyundaiFlagsSP
 
 
 class CarStateExt:
@@ -26,6 +26,7 @@ class CarStateExt:
     self.msg_162 = {}
     self.mdps = {}
     self.cruise_buttons_msg = {}
+    self.fca11_received = False  # the car's driving unit sent 0x38d since the last step, only read with the camera fault test switches
 
   def update_speed_limit(self, cp, cp_cam) -> float:
     speed_limit = 0
@@ -60,6 +61,10 @@ class CarStateExt:
     # fork (pal23sp): display only. get_can_parsers has added the message without the alive check under the same flag: this read must not add it
     if self.CP_SP.flags & HyundaiFlagsSP.ENGINE_RPM:
       ret.deprecated.engineRpm = cp.vl["EMS_366"]["N"]
+
+    # fork (pal23sp), test: only frames from the car, the parser does not read the ones openpilot sent. Added in get_can_parsers as above
+    if self.CP_SP.flags & CAMERA_FAULT_TEST_FLAGS:
+      self.fca11_received = len(cp.vl_all["FCA11"]["CHECKSUM"]) > 0
 
     if self.CP_SP.flags & HyundaiFlagsSP.NON_SCC:
       cruise_msg = "LABEL11" if self.CP.flags & HyundaiFlags.EV else \
