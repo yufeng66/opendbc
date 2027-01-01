@@ -36,7 +36,9 @@ from opendbc.sunnypilot.car.hyundai.tests.test_stock_acc_tuned import make_car
 MPH = 0.44704
 KEYS = ("unit_stop", "unit_389", "unit_421_398", "hold_watch")
 ALL_ON = json.dumps(dict.fromkeys(KEYS, True))
-C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)
+ALL_OFF = json.dumps(dict.fromkeys(KEYS, False))
+DEFAULT_C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 as it starts without a tune (the four keys are on)
+C4 = dataclasses.replace(DEFAULT_C4, **dict.fromkeys(KEYS, False))  # without the four
 UNIT = dataclasses.replace(C4, unit_stop=True)
 WATCH = dataclasses.replace(UNIT, hold_watch=True)
 
@@ -51,20 +53,25 @@ def step(m, n=1, **kw):
 
 
 class TestKeys(unittest.TestCase):
-  def test_off_by_default_and_switched_by_the_tune(self):
+  def test_on_by_default_in_controller_4_alone_and_switched_by_the_tune(self):
     for key in KEYS:
       self.assertIs(getattr(DEFAULT_PARAMS, key), False)
-      self.assertIs(getattr(TUNED_PARAMS, key), False)
+      self.assertIs(getattr(TUNED_PARAMS, key), True)
       for on in (True, False):
         with mock.patch.object(P.carlog, "error") as err:
-          self.assertEqual(apply_live_tune(C4, json.dumps({key: on})), dataclasses.replace(C4, **{key: on}))
+          for base in (C4, DEFAULT_C4):
+            self.assertEqual(apply_live_tune(base, json.dumps({key: on})), dataclasses.replace(base, **{key: on}))
           self.assertEqual(planner_switches_from_tune(json.dumps({key: on})), PlannerSwitches())  # the planner takes the key without an error line
         err.assert_not_called()
       for bad in (1, "true", None):
         with mock.patch.object(P.carlog, "error") as err:
-          self.assertEqual(apply_live_tune(C4, json.dumps({key: bad})), C4)
+          self.assertEqual(apply_live_tune(DEFAULT_C4, json.dumps({key: bad})), DEFAULT_C4)
         self.assertEqual(err.call_count, 1)
         self.assertRaises(ValueError, TUNABLE[key], bad)
+
+  def test_the_kill_switch_of_all_four(self):
+    self.assertEqual(make_car("3").CC.stock_acc.params, DEFAULT_C4)
+    self.assertEqual(make_car("3", ALL_OFF).CC.stock_acc.params, C4)
 
   def test_items_4_and_11_are_off_in_the_law_with_unit_stop(self):
     for params in (UNIT, C4):
@@ -77,11 +84,12 @@ class TestKeys(unittest.TestCase):
   def test_the_copy_never_gets_them(self):
     data = np.load(freeze.INPUTS)
     out = {}
-    for mode, tune in (("1", None), ("1", ALL_ON), ("3", None), ("3", ALL_ON)):
+    for mode, tune in (("1", None), ("1", ALL_ON), ("3", None), ("3", ALL_OFF), ("3", ALL_ON)):
       with mock.patch.object(freeze, "make_car", lambda mode=mode, tune=tune: make_car(mode, tune)):
         out[mode, tune] = freeze.pack_output(freeze.run_window(freeze.window_steps(data, "stop")))["scc_dat"]
     self.assertTrue(np.array_equal(out["1", None], out["1", ALL_ON]))
-    self.assertFalse(np.array_equal(out["3", None], out["3", ALL_ON]))
+    self.assertFalse(np.array_equal(out["3", ALL_OFF], out["3", ALL_ON]))
+    self.assertTrue(np.array_equal(out["3", None], out["3", ALL_ON]))
 
 
 class TestStopFlag(unittest.TestCase):
@@ -245,7 +253,7 @@ class TestFrames(unittest.TestCase):
   def test_only_with_a_target_and_all_three_together(self):
     # the frames of the whole car controller, target on for a while: without one every byte is as with the switches off
     CC = structs.CarControl().as_reader()
-    cis = [make_car("3", tune) for tune in (None, ALL_ON)]
+    cis = [make_car("3", tune) for tune in (ALL_OFF, ALL_ON)]
     for ci in cis:
       ci.CS.lfa_block_msg = defaultdict(int)
     seen = {}  # the last frames: address -> (off, on)
@@ -341,7 +349,9 @@ class TestFrames(unittest.TestCase):
     self.assertEqual(ci.CC.stock_acc_unit_fields(), (True, True))
     ci.CC.stock_acc.latch_fault("test")
     self.assertEqual(ci.CC.stock_acc_unit_fields(), (False, False))
-    self.assertEqual(make_car("3").CC.stock_acc_unit_fields(), (False, False))
+    ci = make_car("3", ALL_OFF)
+    ci.CC.stock_acc.unit_target = True
+    self.assertEqual(ci.CC.stock_acc_unit_fields(), (False, False))
     self.assertEqual(make_car("1", ALL_ON).CC.stock_acc_unit_fields(), (False, False))
 
 

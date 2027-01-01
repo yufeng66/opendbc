@@ -14,9 +14,10 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS
 
 MPH = 0.44704
+SOFT = dataclasses.replace(TUNED_PARAMS, unit_stop=False)  # item 4 (the soft stop) acts only with item 12's unit_stop off (the tune {"unit_stop": false})
 OFF = dict(accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), accel_start_jerk=(), accel_launch_v=0.0, accel_launch_snap=0.0,
            accel_liftoff_s=0.0, accel_liftoff_need=0.0, accel_liftoff_n=1, ant_k=0.0,
-           stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0)
+           stop_end_a=0.0, stop_ref_shift=0.0, rel_jerk=0.0, unit_stop=False)
 TUNED_OFF = dataclasses.replace(TUNED_PARAMS, **OFF)
 ITEMS_235_OFF = dataclasses.replace(TUNED_PARAMS, accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), ant_k=0.0, rel_jerk=0.0)
 
@@ -315,11 +316,11 @@ class TestClosedLoopStops(unittest.TestCase):
   def scenes(self):
     return sim.stop_scenes() + sim.low_speed_scenes()
 
-  def check(self, base_params, plants):
+  def check(self, base_params, plants, params=SOFT):
     for pname, plant in plants:
       for scene in self.scenes():
         for model_ in ("keep", "fixed"):
-          c, t = sim.run_stop(base_params, scene, model_, **plant), sim.run_stop(TUNED_PARAMS, scene, model_, **plant)
+          c, t = sim.run_stop(base_params, scene, model_, **plant), sim.run_stop(params, scene, model_, **plant)
           tag = (scene[0], pname, model_)
           self.assertIsNotNone(t, tag)
           if c is None or c["gap_min"] < 0.5:
@@ -335,13 +336,15 @@ class TestClosedLoopStops(unittest.TestCase):
 
   def test_every_plant_against_the_items_off(self):
     self.check(TUNED_OFF, sim.PLANTS)
+    # with unit_stop (the default; item 4 off): against the same set with the items 2 and 3 off
+    self.check(dataclasses.replace(TUNED_OFF, unit_stop=True), sim.PLANTS, TUNED_PARAMS)
 
   def test_the_end_of_the_stop_is_gentler_on_average(self):
     """touch deceleration and deceleration at 1 m/s: the mean over the scenes is lower than the copy's, no scene is harder than -1.2 at
     the touch; the deepest braking is at most 0.35 m/s^2 more than the copy's"""
     c, t = [], []
     for scene in sim.stop_scenes():
-      cm, tm = sim.run_stop(DEFAULT_PARAMS, scene, "keep"), sim.run_stop(TUNED_PARAMS, scene, "keep")
+      cm, tm = sim.run_stop(DEFAULT_PARAMS, scene, "keep"), sim.run_stop(SOFT, scene, "keep")
       c.append((cm["a_touch"], cm["a_at_1"]))
       t.append((tm["a_touch"], tm["a_at_1"]))
       self.assertGreater(tm["a_touch"], -1.2, scene[0])
@@ -360,7 +363,7 @@ class TestBasePlantGaps(unittest.TestCase):
     scenes.append(("lead 3->0 at 4", ("lead 3->0 at 4", sim.scene_stop(3, 4.0, t_brake=8.0), 3.0, 35.0, None)))
     for name, sc in scenes:
       for model_ in ("keep", "fixed"):
-        c, t = sim.run_stop(DEFAULT_PARAMS, sc, model_), sim.run_stop(TUNED_PARAMS, sc, model_)
+        c, t = sim.run_stop(DEFAULT_PARAMS, sc, model_), sim.run_stop(SOFT, sc, model_)
         self.assertIsNotNone(c, name)
         self.assertIsNotNone(t, name)
         tol = 0.3 if c["gap_final"] < 3.5 else 0.6  # 0.5 before accel_start_jerk (the slower climb ends 'standing 60 m, ego 10' 0.505 m closer)

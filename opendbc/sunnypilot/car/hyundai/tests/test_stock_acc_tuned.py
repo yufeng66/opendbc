@@ -49,7 +49,7 @@ OFF_SET = dataclasses.replace(
   accel_ju_scale=1.0, accel_snap=0.0, accel_cap=(), accel_start_jerk=(), accel_launch_v=0.0, accel_launch_snap=0.0, accel_liftoff_s=0.0,
   accel_liftoff_need=0.0, accel_liftoff_n=1, ant_k=0.0, ant_start=0.25, ant_jerk=0.7, ant_hold_s=0.0, stop_end_a=0.0, stop_hi_a=1.4, stop_soft_v=3.0,
   stop_d_floor=3.0, stop_lag_s=0.5, stop_plan=1.2, stop_ref_shift=0.0, stop_shift_v=3.0, rel_jerk=0.0, net_stop_hold=False, band_cap=(), band_ju=(),
-  raw_to_value=False, release_start=False)
+  unit_stop=False, unit_389=False, unit_421_398=False, hold_watch=False, copy_go=False, raw_to_value=False, release_start=False)
 # the keys of the live tune: true / false, or the off value alone
 BOOL_KEYS = ("fuse_cameras", "fuse_car_camera", "fuse_stand_confirm", "net_stop_hold", "urgent", "decel_soft", "raw_to_value", "release_start",
              "unit_stop", "unit_389", "unit_421_398", "hold_watch", "copy_go")
@@ -154,7 +154,7 @@ class TestTunedSet(unittest.TestCase):
                     "ant_start", "ant_jerk", "ant_hold_s",
                     "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time", "net_mode", "net_stop_hold",
                     "jerk_lower_max", "band_cap", "band_ju", "decel_soft", "brk_k", "brk_jl", "hard_ease_j",
-                    "raw_to_value", "release_start"}
+                    "unit_stop", "unit_389", "unit_421_398", "hold_watch", "raw_to_value", "release_start"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)

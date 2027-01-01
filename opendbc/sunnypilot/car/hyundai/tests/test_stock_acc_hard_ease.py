@@ -18,7 +18,7 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, Target, T
 
 DT = 0.02
 MPH = 0.44704
-C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 as it runs (item 11 on)
+C4 = dataclasses.replace(TUNED_PARAMS, urgent=True, unit_stop=False)  # item 11 acts only with item 12's unit_stop off (the tune {"unit_stop": false})
 OFF = dataclasses.replace(C4, hard_ease_j=0.0)
 HARD = (13.4, 50.0)      # m/s, m: a standing target seen late, the request reaches -3.5 and there is room for the ease
 ORDINARY = (13.4, 90.0)  # the same speed with room
@@ -85,6 +85,13 @@ class TestSwitch(unittest.TestCase):
     self.assertEqual(apply_live_tune(TUNED_PARAMS, '{"hard_ease_j": 0}'), dataclasses.replace(TUNED_PARAMS, hard_ease_j=0.0))
     for text in ('{"hard_ease_j": 1.0}', '{"hard_ease_j": false}', '{"hard_ease_d": 6.5}'):
       self.assertEqual(apply_live_tune(TUNED_PARAMS, text), TUNED_PARAMS, text)
+
+  def test_off_while_unit_stop_is_on(self):
+    r = Rig(dataclasses.replace(C4, unit_stop=True), *HARD)
+    for _ in range(1000):
+      r.step()
+      self.assertFalse(r.law.model.hard_armed or r.law.shadow.hard_armed)
+    self.assertLess(r.v, 0.05)
 
   def test_switch_off_is_the_law_without_the_item(self):
     # G1: with the switch at 0 the other field has no effect, no model is ever armed, and a set without the item at all gives the same frames

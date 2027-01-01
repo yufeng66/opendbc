@@ -29,6 +29,8 @@ DT = 0.02
 NET_OFF = dataclasses.replace(TUNED_PARAMS, net_mode=0, net_stop_hold=False)  # the tuned law without item 6
 NET_MIN = TUNED_PARAMS  # the tuned law with item 6 (controller 4's: the plain minimum and the network's stop hold)
 C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 as it starts without a tune
+WATCH_OFF = dataclasses.replace(NET_MIN, hold_watch=False)  # a hold that stays whatever the car does
+SOFT = dict(unit_stop=False)  # item 4 (the soft stop) acts only with item 12's unit_stop off (the tune {"unit_stop": false})
 NO_BOUND = 4.0  # a planner request above accel_max: the minimum with it never binds
 LEAD = Target(True, TargetSource.RADAR, 1, 30.0, -1.0)
 
@@ -333,15 +335,17 @@ class TestStopHold(unittest.TestCase):
 
   def test_a_hold_set_by_a_target_is_the_target_rule_alone(self):
     # a close standing target sets the hold as before; the planner's stopping state does not extend it
-    close = Target(True, TargetSource.RADAR, 1, 5.0, -0.2)
-    r = Rig(NET_MIN, v=0.5)
-    r.run(10, accel=0.0, target=close, v=0.5, lead1=True)
-    self.assertTrue(r.out.stop_req)
-    self.assertFalse(r.hold)
-    # the target pulls away: released by the target rule (raw above 0.05), while the planner says stopping (its request lets the law move)
-    for _ in range(200):
-      r.step(accel=0.5, lcs=LongCtrlState.stopping, v=0.0, target=Target(True, TargetSource.RADAR, 1, 12.0, 3.0), lead1=True)
-    self.assertFalse(r.out.stop_req)
+    # (with unit_stop the target must be nearer and nearly still)
+    for params, d, rel in ((NET_MIN, 4.0, -0.5), (make_params(**SOFT), 5.0, -0.2)):
+      close = Target(True, TargetSource.RADAR, 1, d, rel)
+      r = Rig(params, v=0.5)
+      r.run(10, accel=0.0, target=close, v=0.5, lead1=True)
+      self.assertTrue(r.out.stop_req)
+      self.assertFalse(r.hold)
+      # the target pulls away: released by the target rule (raw above 0.05), while the planner says stopping (its request lets the law move)
+      for _ in range(200):
+        r.step(accel=0.5, lcs=LongCtrlState.stopping, v=0.0, target=Target(True, TargetSource.RADAR, 1, 12.0, 3.0), lead1=True)
+      self.assertFalse(r.out.stop_req)
 
   def test_the_hold_without_net_stop_is_unchanged(self):
     # the same input sequences with net_stop never true and a planner request that never binds: the law's output equals that of the tuned
@@ -374,8 +378,12 @@ class TestStopHold(unittest.TestCase):
       self.assertFalse(r2.step(accel=-2.0, lcs=LongCtrlState.stopping, v=0.2, gas=True).stop_req)
 
   def test_never_holds_with_the_planner_out_of_stopping_and_the_request_above_the_restart_value(self):
+    self.never_holds(WATCH_OFF)
+    self.never_holds(NET_MIN)
+
+  def never_holds(self, params):
     rng = random.Random(3)
-    r = Rig(NET_MIN, v=0.4)
+    r = Rig(params, v=0.4)
     held_by_net = 0
     for _ in range(20000):
       lcs = rng.choice((LongCtrlState.stopping, LongCtrlState.pid, LongCtrlState.pid))
@@ -384,7 +392,12 @@ class TestStopHold(unittest.TestCase):
                    gas=rng.random() < 0.01, long_active=rng.random() < 0.98)
       if r.hold:
         held_by_net += 1
-        self.assertTrue(out.stop_req)
+        if r.acc.law.no_hold:  # the speed jumps in this test: hold_watch sees a car that rolls and brakes in place of StopReq
+          self.assertTrue(params.hold_watch)
+          self.assertLess(out.a_req_raw, 0.0)
+          self.assertLessEqual(out.a_req_value, 0.0)
+        else:
+          self.assertTrue(out.stop_req)
         # a network hold with the planner out of stopping needs a request not above the restart value
         if lcs != LongCtrlState.stopping:
           self.assertLessEqual(r.acc.law.last['aReqRaw'] if r.acc.law.last else 0.0, 0.0 + RESTART_A + 1e-9)
@@ -701,7 +714,7 @@ class TestScenes(unittest.TestCase):
     seen = eased = 0
     for v in (2.8, 2.0, 1.4, 1.0):
       for d in (4.0, 6.0, 9.0):
-        alone, item = Rig(NET_OFF, v=v), Rig(NET_MIN, v=v)
+        alone, item = Rig(dataclasses.replace(NET_OFF, **SOFT), v=v), Rig(make_params(**SOFT), v=v)
         item.run(5, accel=-2.5, v=v)  # no lead
         self.assertEqual(item.acc.net_bound, -2.5)
         tg = Target(True, TargetSource.RADAR, 3, d, -v)
@@ -729,8 +742,9 @@ class TestScenes(unittest.TestCase):
 
   def test_the_end_of_a_stop_with_the_request_near_the_restart_value(self):
     # v 0.4, the planner out of stopping and its request just below / at / above RESTART_A (0.05)
+    # (WATCH_OFF: the car rolls at 0.4 for 2 s in this test. With hold_watch the law brakes instead: test_stock_acc_unit_stop.py)
     for a, holds in ((-0.12, True), (0.0, True), (RESTART_A, True), (RESTART_A + 0.01, False)):
-      r = self.red_light()
+      r = self.red_light(WATCH_OFF)
       for _ in range(100):
         out = r.step(accel=a, lcs=LongCtrlState.pid, v=0.4)
       self.assertEqual(out.stop_req, holds, a)
@@ -838,7 +852,8 @@ class TestNeverWeaker(unittest.TestCase):
     """The tuned law without item 6 (NET_OFF) and with it, the same random inputs. At every step both outputs are compared:
       - gas or no long control: both are 0;
       - the law alone holds (StopReq): the item holds too (a hold is kept, never dropped), except after the one named exception;
-      - the item holds and the law alone does not: not compared (the car's hold at a stop, aReq 0, is not a request);
+      - the item holds and the law alone does not: not compared (the car's hold at a stop, aReq 0, is not a request); the same while hold_watch
+        brakes in place of a hold that failed (the speed jumps in these drives): then the request must be a brake;
       - else aReqRaw and aReqValue with the item are not above the law alone's.
     The named exception: on the step where the network's stop hold ends (the planner left stopping and the request is above 0.05) the
     item also drops a target hold that it set while the network held (a car pulled up and left); the law alone keeps that hold until
@@ -864,7 +879,13 @@ class TestNeverWeaker(unittest.TestCase):
         continue
       if oa.stop_req:
         held += 1
-        self.assertTrue(ob.stop_req, (seed, i, kw, oa, ob))
+        self.assertTrue(ob.stop_req or b.acc.law.no_hold, (seed, i, kw, oa, ob))
+      if b.acc.law.no_hold:
+        self.assertTrue(params_with.hold_watch)
+        self.assertLess(ob.a_req_raw, 0.0, (seed, i, kw, oa, ob))
+        self.assertLessEqual(ob.a_req_value, 0.0, (seed, i, kw, oa, ob))
+        continue
+      if oa.stop_req:
         continue
       if ob.stop_req:
         held += 1
@@ -887,13 +908,14 @@ class TestNeverWeaker(unittest.TestCase):
 
   def test_never_weaker_over_random_drives_with_the_stop_hold(self):
     # controller 4's item 6 as installed (minimum and stop hold)
-    lowered = held = 0
-    for seed in range(300, 316):
-      r = self.run_pair(NET_MIN, seed)
-      lowered += r[1]
-      held += r[2]
-    self.assertGreater(lowered, 2000)
-    self.assertGreater(held, 500)  # the drives do hold at a stop
+    for params in (NET_MIN, WATCH_OFF):
+      lowered = held = 0
+      for seed in range(300, 316):
+        r = self.run_pair(params, seed)
+        lowered += r[1]
+        held += r[2]
+      self.assertGreater(lowered, 2000)
+      self.assertGreater(held, 500)  # the drives do hold at a stop
 
   def test_the_item_without_a_bound_is_the_tuned_law_exactly(self):
     # while the planner's request never binds (above accel_max) and the planner never stops, the output is the tuned law's, every field

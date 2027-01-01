@@ -505,8 +505,8 @@ class TestEveryOtherBoundIsRespected(unittest.TestCase):
   D = TestInTheLaw.D
   REL = TestInTheLaw.REL
 
-  def steps_to(self, level, net=math.inf, raw_max=None, ant=None, floor=None):
-    r = Rig(C4)
+  def steps_to(self, level, net=math.inf, raw_max=None, ant=None, floor=None, params=C4):
+    r = Rig(params)
     r.run(300, self.D, 0.0)
     n0 = len(r.log)
     with contextlib.ExitStack() as st:
@@ -533,7 +533,7 @@ class TestEveryOtherBoundIsRespected(unittest.TestCase):
     self.assertLessEqual(self.steps_to(-0.27, raw_max=-0.27), 10)
 
   def test_the_soft_stops_floor_above_the_law(self):
-    self.assertLessEqual(self.steps_to(-0.2, floor=-0.2), 5)
+    self.assertLessEqual(self.steps_to(-0.2, floor=-0.2, params=dataclasses.replace(C4, unit_stop=False)), 5)  # (with unit_stop there is no soft stop)
 
 
 class TestLiftOff(unittest.TestCase):

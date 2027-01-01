@@ -55,10 +55,10 @@ rate (hard_ease_j = 1.7 m/s^3, more where the speed left is short) instead of be
 eased: the planner's request (also the urgent one) stays the lower bound it is. Below 3 m/s the request is never above item 4's floor. It ends at the stop
 hold, when the target is gone or moves, on gas and on disengage. A stop with a lighter brake is as without it. Live tune key: hard_ease_j (0 = off,
 the kill switch). Rules: tuning.py hard_ease.
-Stops as the car's own unit makes them (item 12, the tuned controller only, all off by default; a test version of 12-30): unit_stop (law.py: StopReq by
+Stops as the car's own unit makes them (item 12, the tuned controller only, all on by default): unit_stop (law.py: StopReq by
 the unit's gap and lead-speed rule, items 4 and 11 off, item 5 not at the end of the stop), unit_389 and unit_421_398 (the encoding of three frames, only
 while the cruise frames carry a target, and during StopReq only a near one: else every byte is as with the switches off), hold_watch (law.py HoldWatch:
-ends a StopReq that does not hold the car, and brakes to the standstill). Live tune keys of the same names (true = on).
+ends a StopReq that does not hold the car, and brakes to the standstill). Live tune keys of the same names (false = off, the kill switches).
 The copy decides the go (copy_go, Stock+Model only, off by default; a test version, user decision of 12-30): the law may end its stop hold behind a car
 that moves off while the planner still reports a stop. Then the planner's stopping state and its falling request do not count for at most 1.0 s; the
 planner sees the start in carOutput and lets go of its stop (stock_acc_model_gate.py). Never for a stop without a target, during a forced deceleration,

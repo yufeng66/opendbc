@@ -202,7 +202,7 @@ class StockAccParams:
   hard_ease_j: float = 0.0
   hard_ease_d: float = 6.5
 
-  # item 12, stops as the car's own unit makes them (test version of 12-30, off by default, live tune keys of the same names; the tuned set only).
+  # item 12, stops as the car's own unit makes them (the tuned set only, on there since 2027-01-01; live tune keys of the same names, false = off).
   # unit_stop: the end of a stop behind a car ahead. StopReq is set by the unit's rule (law.py UNIT_STOP_*: the gap at most 4.1 m and the car ahead
   # nearly still, on top of the copy's speed rule; or the planner is stopping the car, or it stands) instead of anywhere below 8 m. Items 4 and 11 (which
   # ease the brake before the stop) are off and item 5 (slow release) does not act at the end of the stop, so the law's request before StopReq and
@@ -315,6 +315,12 @@ TUNED_PARAMS = replace(
   # times this rate); 6.5 m: the grid value whose stops end nearest to those without the item
   hard_ease_j=1.7,
   hard_ease_d=6.5,
+  # item 12: stops behind a car as the car's own unit makes them, and the watch over the stop hold. On by default since 2027-01-01 (on the owner's car
+  # since 12-31). While unit_stop is on, items 4 and 11 above have no effect (law.py); with {"unit_stop": false} they act again
+  unit_stop=True,
+  unit_389=True,
+  unit_421_398=True,
+  hold_watch=True,
   # the last step before the cruise frame (shaping.py)
   raw_to_value=True,
   release_start=True,
