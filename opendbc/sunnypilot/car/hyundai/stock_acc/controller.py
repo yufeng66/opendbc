@@ -59,10 +59,10 @@ Stops as the car's own unit makes them (item 12, the tuned controller only, all 
 the unit's gap and lead-speed rule, items 4 and 11 off, item 5 not at the end of the stop), unit_389 and unit_421_398 (the encoding of three frames, only
 while the cruise frames carry a target, and during StopReq only a near one: else every byte is as with the switches off), hold_watch (law.py HoldWatch:
 ends a StopReq that does not hold the car, and brakes to the standstill). Live tune keys of the same names (false = off, the kill switches).
-The copy decides the go (copy_go, Stock+Model only, off by default; a test version, user decision of 12-30): the law may end its stop hold behind a car
+The copy decides the go (copy_go, Stock+Model only, on by default; user decision of 12-30): the law may end its stop hold behind a car
 that moves off while the planner still reports a stop. Then the planner's stopping state and its falling request do not count for at most 1.0 s; the
 planner sees the start in carOutput and lets go of its stop (stock_acc_model_gate.py). Never for a stop without a target, during a forced deceleration,
-urgent braking or with a stale radar. Rules: law.py CopyGo. Live tune key: copy_go (true = on), else the user setting
+urgent braking or with a stale radar. Rules: law.py CopyGo. Live tune key: copy_go (false = off), else the user setting
 HyundaiStockAccCopyGo; the planner reads both too (params.py stock_model_params).
 The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
 acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its

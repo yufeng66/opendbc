@@ -176,7 +176,7 @@ class TestTunedSet(unittest.TestCase):
                     "ant_start", "ant_jerk", "ant_hold_s",
                     "stop_end_a", "stop_hi_a", "stop_plan", "stop_lag_s", "stop_ref_shift", "rel_jerk", "rel_time", "net_mode", "net_stop_hold",
                     "jerk_lower_max", "band_cap", "band_ju", "decel_soft", "brk_k", "brk_jl", "hard_ease_j",
-                    "unit_stop", "unit_389", "unit_421_398", "hold_watch", "raw_to_value", "release_start"}
+                    "unit_stop", "unit_389", "unit_421_398", "hold_watch", "copy_go", "raw_to_value", "release_start"}
     a, b = dataclasses.asdict(TUNED_PARAMS), dataclasses.asdict(DEFAULT_PARAMS)
     self.assertEqual({k for k in a if a[k] != b[k]}, tuned_fields)
     self.assertEqual(DEFAULT_PARAMS.gap_mix, IDENTITY_GAP_MIX)

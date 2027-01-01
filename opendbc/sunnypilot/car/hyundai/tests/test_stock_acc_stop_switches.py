@@ -13,8 +13,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import PLANNER_KEYS, TUNED_
                                                            stock_model_params, urgent_from_tune, user_settings
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
-ON = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "plan_drop", "plan_drop_curve", "glide")
-OFF = ("copy_go", "curve_speed")  # off by default
+ON = ("urgent", "copy_go", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "plan_drop", "plan_drop_curve", "glide")
+OFF = ("curve_speed",)  # off by default
 SWITCHES = ON + OFF
 DEFAULTS = {**dict.fromkeys(ON, True), **dict.fromkeys(OFF, False)}
 # keys that earlier builds read, with a value that they accepted
@@ -108,7 +108,7 @@ class TestPlannerSwitches(unittest.TestCase):
       self.assertEqual((urgent_from_tune(text), planner_switches_from_tune(text).urgent), (on, on), text)
 
   def test_copy_go_is_the_same_for_the_planner_and_the_car_controller(self):
-    for text, on in ((None, False), ("{}", False), ('{"copy_go": true}', True), ('{"copy_go": false}', False), ('{"copy_go": 1}', False), ("not json", False)):
+    for text, on in ((None, True), ("{}", True), ('{"copy_go": true}', True), ('{"copy_go": false}', False), ('{"copy_go": 0}', True), ("not json", True)):
       self.assertEqual((apply_live_tune(C4, text).copy_go, planner_switches_from_tune(text).copy_go), (on, on), text)
 
 

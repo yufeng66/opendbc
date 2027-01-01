@@ -436,7 +436,7 @@ class TestCopyGo(unittest.TestCase):
     return sum(out)
 
   def test_off_the_planner_alone_decides(self):
-    r = self.held(C4)
+    r = self.held(dataclasses.replace(C4, copy_go=False))
     self.assertEqual(self.goes(r), 0)
     self.assertIsNone(r.acc.law.go)
     self.assertIsNone(StockLikeLaw(dataclasses.replace(NET_OFF, copy_go=True)).go)  # never without the planner's bound (net_mode)

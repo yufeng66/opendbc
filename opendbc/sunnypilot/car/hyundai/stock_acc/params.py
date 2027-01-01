@@ -218,9 +218,9 @@ class StockAccParams:
   # brakes again until the car stands; then StopReq is set again. Off: StopReq stays and the request stays 0, whatever the car does.
   hold_watch: bool = False
 
-  # copy_go (test version of 12-30, off by default, user decision of 12-30; Stock+Model only): the copy of the car's cruise decides the go when the car
-  # ahead moves off. While the law holds the car behind a target and the planner is in its stopping state, the law's own request can end the hold and
-  # start the car (law.py CopyGo). The planner reads the same key: it sees the start in the request that was sent and lets go of the stop
+  # copy_go (user decision of 12-30; Stock+Model only, on there; also a user setting, HyundaiStockAccCopyGo): the copy of the car's cruise decides
+  # the go when the car ahead moves off. While the law holds the car behind a target and the planner is in its stopping state, the law's own request
+  # can end the hold and start the car (law.py CopyGo). The planner reads the same key: it sees the start in the request that was sent and lets go of the stop
   # (stock_acc_model_gate.py). It needs net_mode and net_stop_hold.
   copy_go: bool = False
 
@@ -323,6 +323,8 @@ TUNED_PARAMS = replace(
   unit_389=True,
   unit_421_398=True,
   hold_watch=True,
+  # copy_go: on by default since 2027-01-01. The same default is in PlannerSwitches and in openpilot's params_keys.h (HyundaiStockAccCopyGo)
+  copy_go=True,
   # the last step before the cruise frame (shaping.py)
   raw_to_value=True,
   release_start=True,
@@ -394,7 +396,7 @@ class PlannerSwitches:
   stop_target: bool = True     # the stop-point target (stock_acc_stop_target.py)
   early_brake: bool = True     # the gentle early braking (the same file)
   steady_stop: bool = True     # the end of a stop at the target: one steady release (the same file); road tested 2026-12-29 (6 stops), kill switch: false
-  copy_go: bool = False        # the copy decides the go behind a car (the model gate's go latch, stock_acc_model_gate.py); the car controller reads it too
+  copy_go: bool = True         # the copy decides the go behind a car (the model gate's go latch, stock_acc_model_gate.py); the car controller reads it too
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
   # plan_drop: the model's request counts when its plan drops by more than 5 mph (trigger 'plan drop', the same file). The gate's triggers 'curve' and
   # 'curve drop' are then off. On since 2027-01-01, and the older curve speed rule (curve_speed) off. The kill switch {"plan_drop": false} brings back the
