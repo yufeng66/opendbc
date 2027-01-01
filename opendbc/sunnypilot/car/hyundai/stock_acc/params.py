@@ -400,7 +400,9 @@ class PlannerSwitches:
   # 'curve drop' are then off. On since 2027-01-01, and the older curve speed rule (curve_speed) off. The kill switch {"plan_drop": false} brings back the
   # two triggers alone; the curve behavior of before is {"plan_drop": false, "curve_speed": true}
   plan_drop: bool = True
-  plan_drop_curve: bool = False  # ... with a small slowdown (at most 0.5 m/s^2) for curves above 1.8 m/s^2 (the same file); no effect without plan_drop
+  # plan_drop_curve: ... with a small slowdown (at most 0.5 m/s^2) for curves above 1.8 m/s^2 (the same file); no effect without plan_drop. It also has a
+  # user setting (HyundaiStockAccCurveSlowdown, stock_model_params); this default is the param's default in openpilot's params_keys.h
+  plan_drop_curve: bool = True
   curve_speed: bool = False    # the curve speed rule (stock_acc_curve_speed.py), off since plan_drop is on
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
 

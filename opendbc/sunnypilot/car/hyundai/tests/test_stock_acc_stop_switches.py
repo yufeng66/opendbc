@@ -13,8 +13,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import PLANNER_KEYS, TUNED_
                                                            stock_model_params, urgent_from_tune, user_settings
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
-ON = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "plan_drop", "glide")
-OFF = ("copy_go", "plan_drop_curve", "curve_speed")  # off by default
+ON = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "plan_drop", "plan_drop_curve", "glide")
+OFF = ("copy_go", "curve_speed")  # off by default
 SWITCHES = ON + OFF
 DEFAULTS = {**dict.fromkeys(ON, True), **dict.fromkeys(OFF, False)}
 # keys that earlier builds read, with a value that they accepted
