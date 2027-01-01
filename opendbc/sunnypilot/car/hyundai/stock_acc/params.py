@@ -394,11 +394,12 @@ class PlannerSwitches:
   steady_stop: bool = True     # the end of a stop at the target: one steady release (the same file); road tested 2026-12-29 (6 stops), kill switch: false
   copy_go: bool = False        # the copy decides the go behind a car (the model gate's go latch, stock_acc_model_gate.py); the car controller reads it too
   curve_drop: bool = True      # the model gate's trigger 'curve drop' (stock_acc_model_gate.py)
-  # plan_drop: test version of 12-31, off by default: the model's request counts when its plan drops by more than 5 mph (trigger 'plan drop', the same
-  # file). The gate's triggers 'curve' and 'curve drop' are then off; the curve speed rule keeps its own key curve_speed
-  plan_drop: bool = False
+  # plan_drop: the model's request counts when its plan drops by more than 5 mph (trigger 'plan drop', the same file). The gate's triggers 'curve' and
+  # 'curve drop' are then off. On since 2027-01-01, and the older curve speed rule (curve_speed) off. The kill switch {"plan_drop": false} brings back the
+  # two triggers alone; the curve behavior of before is {"plan_drop": false, "curve_speed": true}
+  plan_drop: bool = True
   plan_drop_curve: bool = False  # ... with a small slowdown (at most 0.5 m/s^2) for curves above 1.8 m/s^2 (the same file); no effect without plan_drop
-  curve_speed: bool = True     # the curve speed rule (stock_acc_curve_speed.py)
+  curve_speed: bool = False    # the curve speed rule (stock_acc_curve_speed.py), off since plan_drop is on
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
 
 

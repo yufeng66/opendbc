@@ -13,8 +13,8 @@ from opendbc.sunnypilot.car.hyundai.stock_acc.params import PLANNER_KEYS, TUNED_
                                                            urgent_from_tune
 
 C4 = dataclasses.replace(TUNED_PARAMS, net_mode=2, urgent=True)
-ON = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "curve_speed", "glide")
-OFF = ("copy_go", "plan_drop", "plan_drop_curve")  # off by default
+ON = ("urgent", "urgent_release", "stop_target", "early_brake", "steady_stop", "curve_drop", "plan_drop", "glide")
+OFF = ("copy_go", "plan_drop_curve", "curve_speed")  # off by default
 SWITCHES = ON + OFF
 DEFAULTS = {**dict.fromkeys(ON, True), **dict.fromkeys(OFF, False)}
 # keys that earlier builds read, with a value that they accepted
@@ -65,8 +65,8 @@ class TestPlannerSwitches(unittest.TestCase):
   def test_a_removed_key_is_an_unknown_key(self):
     for key, value in {**REMOVED_KEYS, "stop_targt": False}.items():
       with self.subTest(key=key):
-        out, lines = read(json.dumps({key: value, "curve_speed": False, "glide": True}))
-        self.assertEqual(out, {**DEFAULTS, "curve_speed": False, "glide": True})  # the rest of the tune applies
+        out, lines = read(json.dumps({key: value, "curve_speed": True, "glide": False}))
+        self.assertEqual(out, {**DEFAULTS, "curve_speed": True, "glide": False})  # the rest of the tune applies
         self.assertEqual(lines, [key])
         with mock.patch.object(P.carlog, 'error') as err:
           self.assertEqual(apply_live_tune(C4, json.dumps({key: value, "urgent": False})), dataclasses.replace(C4, urgent=False))
