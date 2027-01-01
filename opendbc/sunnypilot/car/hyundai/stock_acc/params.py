@@ -394,7 +394,7 @@ class PlannerSwitches:
   # plan_drop: test version of 12-31, off by default: the model's request counts when its plan drops by more than 5 mph (trigger 'plan drop', the same
   # file). The gate's triggers 'curve' and 'curve drop' are then off; the curve speed rule keeps its own key curve_speed
   plan_drop: bool = False
-  plan_drop_curve: bool = False  # ... with a small slowdown (at most 0.5 m/s^2) for curves above 2.0 m/s^2 (the same file); no effect without plan_drop
+  plan_drop_curve: bool = False  # ... with a small slowdown (at most 0.5 m/s^2) for curves above 1.8 m/s^2 (the same file); no effect without plan_drop
   curve_speed: bool = True     # the curve speed rule (stock_acc_curve_speed.py)
   glide: bool = True           # the glide before a planned slowdown (stock_acc_glide.py)
 
