@@ -14,6 +14,12 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 # INT: 0 openpilot's own cruise, 1 Stock Copy (the frozen copy of the car's cruise), 3 Stock+Model (the tuned controller); 2 is retired
 PARAM_KEY = "HyundaiStockLikeAcc"
 TUNE_PARAM_KEY = "HyundaiStockAccTune"  # STRING: JSON object with the live tuning of the tuned controller (params.py)
+# the keys of the live tune that also have a user setting: key -> its param (BOOL). Stock+Model only, read where the live tune is read. Which one counts:
+# params.py user_settings() and the functions that take its result
+USER_SETTING_PARAMS = {
+  "copy_go": "HyundaiStockAccCopyGo",  # the car controller and the planner
+  "plan_drop_curve": "HyundaiStockAccCurveSlowdown",  # the planner
+}
 
 MODE_OFF, MODE_COPY, MODE_MODEL = 0, 1, 3  # value 2 is retired: a stored 2 reads as MODE_OFF
 
@@ -28,18 +34,24 @@ def stock_like_acc_mode(value) -> int:
   return mode if mode in (MODE_COPY, MODE_MODEL) else MODE_OFF
 
 
-# The JSON text of the live tuning, handed from setup_interfaces to the car controller of the same process (CarParamsSP has no field
-# for it). Set only when the mode is MODE_MODEL; the copy never gets it.
+# The JSON text of the live tuning and the user settings (params.py user_settings()), handed from setup_interfaces to the car controller of the same
+# process (CarParamsSP has no field for them). Set only when the mode is MODE_MODEL; the copy never gets them.
 _live_tune: str | None = None
+_user_settings: dict[str, bool] = {}
 
 
-def set_live_tune(text) -> None:
-  global _live_tune
+def set_live_tune(text, settings: dict[str, bool] | None = None) -> None:
+  global _live_tune, _user_settings
   _live_tune = text if isinstance(text, (str, bytes)) else None
+  _user_settings = dict(settings or {})
 
 
 def get_live_tune():
   return _live_tune
+
+
+def get_user_settings() -> dict[str, bool]:
+  return _user_settings
 
 
 def stock_like_acc_allowed(CP, CP_SP) -> bool:

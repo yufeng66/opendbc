@@ -25,6 +25,7 @@ from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuni
 from opendbc.sunnypilot.car.hyundai.stock_acc import MODE_MODEL, PARAM_KEY as HYUNDAI_STOCK_LIKE_ACC_PARAM, \
                                                       TUNE_PARAM_KEY as HYUNDAI_STOCK_ACC_TUNE_PARAM, set_live_tune, stock_like_acc_allowed, \
                                                       stock_like_acc_mode
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import user_settings as hyundai_stock_acc_user_settings
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP, RadarType
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
@@ -177,7 +178,8 @@ def _initialize_hyundai_stock_like_acc(CP: structs.CarParams, CP_SP: structs.Car
       CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC.value
       if mode == MODE_MODEL:
         CP_SP.flags |= HyundaiFlagsSP.STOCK_LIKE_ACC_MODEL.value
-        set_live_tune(params_dict.get(HYUNDAI_STOCK_ACC_TUNE_PARAM))  # only the tuned controller reads the live tuning
+        # only the tuned controller reads the live tuning and the user settings
+        set_live_tune(params_dict.get(HYUNDAI_STOCK_ACC_TUNE_PARAM), hyundai_stock_acc_user_settings(params_dict.get))
 
 
 HYUNDAI_STOCK_CRUISE_BUTTONS_PARAM = "StockCruiseButtons"

@@ -12,8 +12,9 @@ import numpy as np
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.hyundai.values import CAR
-from opendbc.sunnypilot.car.hyundai.stock_acc import controller as stock_controller
-from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_mode, stock_like_acc_model
+from opendbc.sunnypilot.car.hyundai.stock_acc import params as stock_params
+from opendbc.sunnypilot.car.hyundai.stock_acc import USER_SETTING_PARAMS, get_live_tune, get_user_settings, stock_like_acc_enabled, \
+                                                    stock_like_acc_mode, stock_like_acc_model
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import Cruise, Ego
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import StockLikeLaw, gap_policy, gap_policy_mix
 from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, IDENTITY_GAP_MIX, TUNABLE, TUNED_PARAMS, apply_live_tune, \
@@ -27,7 +28,7 @@ PALISADE = CAR.HYUNDAI_PALISADE_2023
 C4 = dataclasses.replace(TUNED_PARAMS, urgent=True)  # controller 4 as it starts without a tune (urgent braking on, controller.py)
 
 
-def make_car(mode, tune=None, alpha_long=True, radar_tracks=RadarType.FULL_RADAR, radar_frames=True):
+def make_car(mode, tune=None, alpha_long=True, radar_tracks=RadarType.FULL_RADAR, radar_frames=True, settings=None):
   fp = gen_empty_fingerprint()
   if radar_frames:
     fp[0].update(dict.fromkeys(range(0x210, 0x220), 32))
@@ -38,6 +39,7 @@ def make_car(mode, tune=None, alpha_long=True, radar_tracks=RadarType.FULL_RADAR
   params = [{"RadarTracks": str(radar_tracks)}, {"HyundaiStockLikeAcc": mode}]
   if tune is not None:
     params.append({"HyundaiStockAccTune": tune})
+  params.extend({USER_SETTING_PARAMS[key]: value} for key, value in (settings or {}).items())
   setup_interfaces(CarInterface, CP, CP_SP, params, None, None)
   return CarInterface(CP, CP_SP)
 
@@ -129,9 +131,29 @@ class TestSwitch(unittest.TestCase):
     make_car("1", tune='{"ant_k": 0}')
     self.assertIsNone(get_live_tune())  # the next start cannot inherit it
 
+  def test_the_user_settings_reach_controller_4_only(self):
+    for on in (True, False, "1", "0"):
+      want = on in (True, "1")
+      settings = {"copy_go": on, "plan_drop_curve": on}
+      ci = make_car("3", settings=settings)
+      self.assertEqual(get_user_settings(), {"copy_go": want, "plan_drop_curve": want})
+      self.assertEqual(ci.CC.stock_acc.params, dataclasses.replace(C4, copy_go=want))
+      self.assertEqual(ci.CC.stock_acc.law.go is not None, want)
+      self.assertIs(make_car("3", tune=json.dumps({"copy_go": not want}), settings=settings).CC.stock_acc.params.copy_go, not want)  # the kill switch
+      for mode in ("1", "0", "2"):  # also right after a start of controller 4
+        ci = make_car(mode, settings=settings)
+        self.assertEqual(get_user_settings(), {})
+        if mode == "1":
+          self.assertEqual(ci.CC.stock_acc.params, DEFAULT_PARAMS)
+        else:
+          self.assertIsNone(ci.CC.stock_acc)
+      self.assertEqual(make_car("3").CC.stock_acc.params, C4)  # no setting: the code default
+
   def test_the_copy_reads_no_tune_param(self):
-    with mock.patch("opendbc.sunnypilot.car.hyundai.stock_acc.controller.get_live_tune", side_effect=AssertionError("read")):
-      ci = make_car("1", tune='{"ant_k": 0}')
+    with mock.patch("opendbc.sunnypilot.car.hyundai.stock_acc.controller.get_live_tune", side_effect=AssertionError("read")), \
+         mock.patch("opendbc.sunnypilot.car.hyundai.stock_acc.controller.get_user_settings", side_effect=AssertionError("read")), \
+         mock.patch("opendbc.sunnypilot.car.interfaces.hyundai_stock_acc_user_settings", side_effect=AssertionError("read")):
+      ci = make_car("1", tune='{"ant_k": 0}', settings={"copy_go": True})
     self.assertEqual(ci.CC.stock_acc.params, DEFAULT_PARAMS)
 
   def test_start_log_names_the_controller_and_its_set(self):
@@ -168,7 +190,7 @@ class TestTunedSet(unittest.TestCase):
     # request that never binds: same cruise frames, targets and state as the stored copy
     data = np.load(freeze.INPUTS)
     expected = freeze.load_expected()
-    with mock.patch.object(stock_controller, "TUNED_PARAMS", OFF_SET), mock.patch.object(freeze, "make_car", lambda: make_car("3")):
+    with mock.patch.object(stock_params, "TUNED_PARAMS", OFF_SET), mock.patch.object(freeze, "make_car", lambda: make_car("3")):
       for name in freeze.WINDOWS:
         out = freeze.pack_output(freeze.run_window(unbound(freeze.window_steps(data, name))))
         for key, arr in out.items():

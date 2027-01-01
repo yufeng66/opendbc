@@ -62,7 +62,8 @@ ends a StopReq that does not hold the car, and brakes to the standstill). Live t
 The copy decides the go (copy_go, Stock+Model only, off by default; a test version, user decision of 12-30): the law may end its stop hold behind a car
 that moves off while the planner still reports a stop. Then the planner's stopping state and its falling request do not count for at most 1.0 s; the
 planner sees the start in carOutput and lets go of its stop (stock_acc_model_gate.py). Never for a stop without a target, during a forced deceleration,
-urgent braking or with a stale radar. Rules: law.py CopyGo. Live tune key: copy_go (true = on; the planner reads it too).
+urgent braking or with a stale radar. Rules: law.py CopyGo. Live tune key: copy_go (true = on), else the user setting
+HyundaiStockAccCopyGo; the planner reads both too (params.py stock_model_params).
 The last step before the frame (the tuned controller only; shaping.py): with StockAccParams.release_start aReqValue continues from the car's own
 acceleration after an accelerator release, and with raw_to_value the sent aReqRaw is never above the sent aReqValue. Neither changes the law or its
 state. Live tune keys: release_start, raw_to_value (false = off, the kill switches).
@@ -113,11 +114,11 @@ from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData, CanLeadData, LeadData
 from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalState
-from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, stock_like_acc_enabled, stock_like_acc_model
+from opendbc.sunnypilot.car.hyundai.stock_acc import get_live_tune, get_user_settings, stock_like_acc_enabled, stock_like_acc_model
 from opendbc.sunnypilot.car.hyundai.stock_acc.fusion import FusedTargetSelector, read_comma_lead
 from opendbc.sunnypilot.car.hyundai.stock_acc.inputs import CamFrame, Cruise, Ego, RadarFrame, StockAccInputs
 from opendbc.sunnypilot.car.hyundai.stock_acc.law import STOP_D, AccLaw, AccOutput, StockLikeLaw
-from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, TUNED_PARAMS, StockAccParams, apply_live_tune
+from opendbc.sunnypilot.car.hyundai.stock_acc.params import DEFAULT_PARAMS, StockAccParams, stock_model_params
 from opendbc.sunnypilot.car.hyundai.stock_acc.shaping import ReleaseStart, raw_upper_bound, shape_output
 from opendbc.sunnypilot.car.hyundai.stock_acc.side_cars import NO_SIDE_CARS, SideCars, pick_side_cars
 from opendbc.sunnypilot.car.hyundai.stock_acc.target import NO_TARGET, StockTargetSelector, Target, TargetSelector
@@ -417,14 +418,14 @@ class StockLikeAccCarController:
     self.stock_acc: StockLikeAcc | None = None
     if stock_like_acc_enabled(CP, CP_SP):
       # Stock Copy (frozen) runs DEFAULT_PARAMS; Stock+Model (the tuned controller) runs TUNED_PARAMS with the live tuning
-      # (HyundaiStockAccTune) and the plain minimum of its own request and the planner's request (in this mode the planner's
+      # (HyundaiStockAccTune) and the user settings (stock_model_params),
+      # and the plain minimum of its own request and the planner's request (in this mode the planner's
       # request is the cruise law, lowered by the driving model's request only while the planner's model gate is open, see
       # longitudinal_planner.py). One target selector and one law per card start (the law keeps the gap-level changes of the drive)
       model = stock_like_acc_model(CP, CP_SP)
       params = DEFAULT_PARAMS
       if model:
-        # Stock+Model starts with urgent braking on (the tune's "urgent": false turns it off); Stock Copy never has it
-        params = apply_live_tune(dataclasses.replace(TUNED_PARAMS, urgent=True), get_live_tune())  # (never raises)
+        params = stock_model_params(get_live_tune(), get_user_settings())  # (never raises; the planner uses the same function)
       # for the side-by-side comparison of drives: the set of the controller that runs, in the log of this start
       carlog.info({"event": "stock-like cruise start", "controller": "tuned+model" if model else "copy",
                    "params": dataclasses.asdict(params)})

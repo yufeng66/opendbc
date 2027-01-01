@@ -13,6 +13,7 @@ RULE for every tuning feature: it is a new field of StockAccParams whose DEFAULT
 code path of the copy stays what it was (identity, None, 0, off). TUNED_PARAMS then turns it on. A feature that cannot be written
 that way is a change of the copy and needs the user's decision first. The field that switches the feature also gets an entry in TUNABLE, so
 the live tuning (HyundaiStockAccTune) can switch it off for the tuned controller. Numbers change only with the code (user decision 12-23).
+Two keys of the live tuning also have a user setting (USER_SETTING_PARAMS): stock_model_params() says which value counts.
 """
 import json
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from typing import Any
 
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.values import CarControllerParams
+from opendbc.sunnypilot.car.hyundai.stock_acc import USER_SETTING_PARAMS
 
 
 # gap_mix of the copy: tuned level i uses stock level i alone (row i = the weights over the stock levels 1-4)
@@ -423,14 +425,40 @@ def _load_tune(text: str | bytes | None) -> dict[str, Any]:
   return tune
 
 
-def planner_switches_from_tune(text: str | bytes | None) -> PlannerSwitches:
-  """The planner's switches for this live-tune text. The planner asks this of the param HyundaiStockAccTune at its start. An invalid or missing
-  tune gives the defaults, a value that is not true / false the default of its key. Never raises."""
-  car = apply_live_tune(replace(TUNED_PARAMS, urgent=True), text)  # the keys that both sides read (this also writes the error lines for the whole text)
-  out = PlannerSwitches(urgent=car.urgent, copy_go=car.copy_go)
+def user_settings(read: Callable[[str], Any]) -> dict[str, bool]:
+  """The user settings of Stock+Model as tune keys, for example {"copy_go": True}. read(param) returns the value of a param (a bool, or the text
+  "1" / "0"). A param that is missing or cannot be read is left out: its key then has the code default. Never raises."""
+  out = {}
+  for key, param in USER_SETTING_PARAMS.items():
+    try:
+      value = read(param)
+    except Exception as e:  # the car must start
+      carlog.error({"event": "stock-like cruise setting unreadable", "key": param, "reason": f"{type(e).__name__}: {str(e)[:100]}"})
+      continue
+    if isinstance(value, bytes):
+      value = value.decode("utf-8", errors="replace")
+    if isinstance(value, bool) or value in ("0", "1"):
+      out[key] = value in (True, "1")
+  return out
+
+
+def stock_model_params(text: str | bytes | None, settings: dict[str, bool] | None = None) -> StockAccParams:
+  """The parameter set of Stock+Model for this live-tune text and these user settings (user_settings()). The car controller runs it, and the planner
+  takes the keys that both sides read from it, so they agree. For a key with a user setting: the live tune if it names the key with true or false (the
+  kill switch, both ways), else the setting, else the code default. Starts with urgent braking on (the tune's "urgent": false turns it off; Stock Copy
+  never has it). Never raises."""
+  base = replace(TUNED_PARAMS, urgent=True, **{key: on for key, on in (settings or {}).items() if key in TUNABLE})
+  return apply_live_tune(base, text)
+
+
+def planner_switches_from_tune(text: str | bytes | None, settings: dict[str, bool] | None = None) -> PlannerSwitches:
+  """The planner's switches for this live-tune text and these user settings, by the rule of stock_model_params(). The planner asks this of the params at
+  its start. An invalid or missing tune gives the settings and the defaults, a value that is not true / false those of its key. Never raises."""
+  car = stock_model_params(text, settings)  # the keys that both sides read (this also writes the error lines for the whole text)
+  out = PlannerSwitches(urgent=car.urgent, copy_go=car.copy_go, **{key: on for key, on in (settings or {}).items() if key in PLANNER_KEYS})
   try:
     tune = _load_tune(text)
-  except Exception:  # RecursionError and others: the defaults
+  except Exception:  # RecursionError and others: no tune
     return out
   return replace(out, **{key: tune[key] for key in PLANNER_KEYS if isinstance(tune.get(key), bool)})
 
@@ -438,7 +466,7 @@ def planner_switches_from_tune(text: str | bytes | None) -> PlannerSwitches:
 def urgent_from_tune(text: str | bytes | None) -> bool:
   """Whether Stock+Model's urgent braking is on for this live-tune text: on unless the tune says {"urgent": false}. The planner and the car
   controller both ask this of the param HyundaiStockAccTune at their start, so they agree. An invalid or missing tune gives the default (on)."""
-  return apply_live_tune(replace(TUNED_PARAMS, urgent=True), text).urgent
+  return stock_model_params(text).urgent
 
 
 def apply_live_tune(base: StockAccParams, text: str | bytes | None) -> StockAccParams:
